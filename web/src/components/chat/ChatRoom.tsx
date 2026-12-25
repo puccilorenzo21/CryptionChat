@@ -32,14 +32,26 @@ import { Modal } from '../common/Modal';
 import { MessageBubble } from './MessageBubble';
 import { MessageComposer } from './MessageComposer';
 
+export interface OutboxBubbleItem {
+  id: string;
+  text: string;
+  createdAt: number;
+  status: 'queued' | 'sending' | 'failed';
+  error?: string | null;
+}
+
 interface ChatRoomProps {
   chat: ChatSummary;
   groupInfo: GroupInfo | null;
   members: GroupMember[];
   messages: Message[];
+  outboxItems?: OutboxBubbleItem[];
+  onRetryOutboxItem?: (id: string) => void;
+  onCancelOutboxItem?: (id: string) => void;
   typingUsers: string[];
   currentUserId: number;
   currentUsername: string;
+  userCoords?: { lat: number; lng: number } | null;
   trustState?: TrustState;
   backgroundUrl?: string | null;
   backgroundIsVideo?: boolean;
@@ -57,6 +69,7 @@ interface ChatRoomProps {
   onSendMessage: (text: string, opts: { replyToMessageId?: number | null; isViewOnce?: boolean; mentionedUserIds?: number[] }) => void;
   onEditMessage: (messageId: number, newText: string) => void;
   onDeleteMessage: (messageId: number, forEveryone: boolean) => void;
+  onDeleteZkMessage?: (messageId: number) => void;
   onReact: (messageId: number, emoji: string) => void;
   onFetchReadReceipts: (messageId: number) => Promise<ReadReceipt[]>;
   onForwardMessage: (msg: Message, targetGroupId: number) => void;
@@ -65,6 +78,7 @@ interface ChatRoomProps {
   onCopyMessage: (msg: Message) => void;
   onTranslateMessage: (msg: Message) => void;
   onTranscribeMessage: (msg: Message) => void;
+  onSaveTranscript?: (msg: Message, text: string) => void;
   onOpenMedia: (msg: Message, url: string | null) => void;
   onRequestDownloadMedia: (msg: Message) => void;
   onOpenViewOnce: (msg: Message) => void;
@@ -85,11 +99,15 @@ interface ChatRoomProps {
   onClearChat: () => void;
   onSaveDraft: (text: string) => void;
   callsDisabled?: boolean;
+  dictating?: boolean;
+  onToggleDictation?: () => void;
   recording: {
     active: boolean;
+    locked?: boolean;
     durationMs: number;
     levels: number[];
     onStart: () => void;
+    onLock?: () => void;
     onStopSend: (isViewOnce: boolean) => void;
     onCancel: () => void;
   };
@@ -100,9 +118,13 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
   groupInfo,
   members,
   messages,
+  outboxItems = [],
+  onRetryOutboxItem,
+  onCancelOutboxItem,
   typingUsers,
   currentUserId,
   currentUsername,
+  userCoords = null,
   trustState = 'UNVERIFIED',
   backgroundUrl = null,
   backgroundIsVideo = false,
@@ -120,6 +142,7 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
   onSendMessage,
   onEditMessage,
   onDeleteMessage,
+  onDeleteZkMessage,
   onReact,
   onFetchReadReceipts,
   onForwardMessage,
@@ -128,6 +151,7 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
   onCopyMessage,
   onTranslateMessage,
   onTranscribeMessage,
+  onSaveTranscript,
   onOpenMedia,
   onRequestDownloadMedia,
   onOpenViewOnce,
@@ -148,6 +172,8 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
   onClearChat,
   onSaveDraft,
   callsDisabled = false,
+  dictating = false,
+  onToggleDictation,
   recording,
 }) => {
   const [text, setText] = useState(chat.draftText || '');
@@ -190,7 +216,7 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
     if (el.scrollHeight - el.scrollTop - el.clientHeight < 220) {
       el.scrollTop = el.scrollHeight;
     }
-  }, [messages.length, chat.id]);
+  }, [messages.length, outboxItems.length, chat.id]);
 
   const pinnedMsg = useMemo(
     () => messages.find((m) => pinnedLocalIds.includes(m.id)) || null,
@@ -212,17 +238,21 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
     }
   };
 
-  const subtitle = typingUsers.length === 1
-    ? `${typingUsers[0]} is typing...`
-    : typingUsers.length > 1
-      ? 'Multiple people are typing...'
-      : chat.is_private_chat
-        ? (groupInfo?.other_user_is_online || chat.is_online)
-          ? 'Online'
-          : groupInfo?.other_user_last_seen
-            ? `Last seen ${groupInfo.other_user_last_seen.slice(11, 16)} UTC`
-            : 'End-to-End Encrypted'
-        : `${members.length || ''} ${members.length ? 'members • ' : ''}Group E2EE v${groupInfo?.e2ee_version ?? chat.e2ee_version}`;
+  const subtitle =
+    typingUsers.length === 1
+      ? l(`${typingUsers[0]} is typing...`, `${typingUsers[0]} sta scrivendo...`)
+      : typingUsers.length > 1
+        ? l('Multiple people are typing...', 'Più persone stanno scrivendo...')
+        : chat.is_private_chat
+          ? (groupInfo?.other_user_is_online || chat.is_online)
+            ? l('Online', 'Online')
+            : groupInfo?.other_user_last_seen
+              ? l(
+                  `Last seen ${groupInfo.other_user_last_seen.slice(11, 16)} UTC`,
+                  `Ultimo accesso ${groupInfo.other_user_last_seen.slice(11, 16)} UTC`,
+                )
+              : l('End-to-End Encrypted', 'Crittografia End-to-End')
+          : `${members.length || ''} ${members.length ? l('members • ', 'membri • ') : ''}${l('Group', 'Gruppo')} E2EE v${groupInfo?.e2ee_version ?? chat.e2ee_version}`;
 
   const handleOpenReceipts = async (msg: Message) => {
     setReadReceiptsModal({ open: true, list: [], loading: true });
@@ -265,13 +295,13 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
       {dragging && (
         <div className="drop-overlay">
           <ImageIcon size={38} />
-          <span>Drop files to encrypt & send</span>
+          <span>{l('Drop files to encrypt & send', 'Rilascia i file per cifrarli e inviarli')}</span>
         </div>
       )}
 
       {/* Topbar */}
       <header className="chat-topbar">
-        <button type="button" className="icon-btn mobile-only" onClick={onBack} aria-label="Back">
+        <button type="button" className="icon-btn mobile-only" onClick={onBack} aria-label={l('Back', 'Indietro')}>
           <ArrowLeft size={21} />
         </button>
 
@@ -303,7 +333,7 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
             type="button"
             className="icon-btn"
             onClick={onOpenSafetyModal}
-            title={`Security & Safety (${trustState})`}
+            title={l(`Security & Safety (${trustState})`, `Sicurezza e Verifica (${trustState})`)}
           >
             {trustState === 'VERIFIED' ? (
               <ShieldCheck size={19} color="var(--cc-verified)" />
@@ -320,7 +350,7 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
               className="icon-btn"
               disabled={callsDisabled || tofuBlocked}
               onClick={() => setCallDialogOpen(true)}
-              title="Voice Call"
+              title={callsDisabled ? t('call_error_tor_enabled') : l('Voice Call', 'Chiamata Vocale')}
             >
               <Phone size={19} />
             </button>
@@ -330,12 +360,12 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
             type="button"
             className={`icon-btn ${searchOpen ? 'active' : ''}`}
             onClick={() => setSearchOpen((s) => !s)}
-            title="Search in chat"
+            title={l('Search in chat', 'Cerca in chat')}
           >
             <Search size={19} />
           </button>
 
-          <button type="button" className="icon-btn" onClick={() => setMenuOpen((m) => !m)} title="Chat menu">
+          <button type="button" className="icon-btn" onClick={() => setMenuOpen((m) => !m)} title={l('Chat menu', 'Menu chat')}>
             <MoreVertical size={19} />
           </button>
 
@@ -346,19 +376,19 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
               onMouseLeave={() => setMenuOpen(false)}
             >
               <button type="button" className="popover-item" onClick={() => { setMenuOpen(false); onOpenGroupDrawer(); }}>
-                <Info size={15} /> {chat.is_private_chat ? 'Chat Info' : 'Group Info & Members'}
+                <Info size={15} /> {chat.is_private_chat ? l('Chat Info', 'Info Chat') : l('Group Info & Members', 'Info Gruppo e Membri')}
               </button>
               <button type="button" className="popover-item" onClick={() => { setMenuOpen(false); onOpenSafetyModal(); }}>
-                <ShieldCheck size={15} /> Safety Number & QR
+                <ShieldCheck size={15} /> {l('Safety Number & QR', 'Codice Sicurezza e QR')}
               </button>
               <button type="button" className="popover-item" onClick={() => { setMenuOpen(false); onOpenBackgroundModal(); }}>
-                <ImageIcon size={15} /> Chat Background
+                <ImageIcon size={15} /> {l('Chat Background', 'Sfondo Chat')}
               </button>
               <button type="button" className="popover-item" onClick={() => { setMenuOpen(false); onRotateKeys(); }}>
-                <RefreshCw size={15} /> Regenerate Chat Keys
+                <RefreshCw size={15} /> {l('Regenerate Chat Keys', 'Rigenera Chiavi Chat')}
               </button>
               <button type="button" className="popover-item danger" onClick={() => { setMenuOpen(false); onClearChat(); }}>
-                <Trash2 size={15} /> Clear Chat
+                <Trash2 size={15} /> {l('Clear Chat', 'Svuota Chat')}
               </button>
             </div>
           )}
@@ -370,10 +400,11 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
         <div className="chat-banner danger" role="alert">
           <ShieldAlert size={18} />
           <span style={{ flex: 1 }}>
-            <strong>Identity key changed!</strong> Messaging is paused until you verify this contact.
+            <strong>{l('Identity key changed!', 'Chiave identità cambiata!')}</strong>{' '}
+            {l('Messaging is paused until you verify this contact.', 'L’invio è sospeso finché non verifichi questo contatto.')}
           </span>
           <button type="button" className="btn btn-sm" style={{ background: '#fff', color: '#93000A' }} onClick={onOpenSafetyModal}>
-            Verify
+            {l('Verify', 'Verifica')}
           </button>
         </div>
       )}
@@ -383,7 +414,7 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
         <div className="chat-banner pin" onClick={() => jumpToMessage(pinnedMsg.id)}>
           <Pin size={15} color="var(--color-primary)" />
           <span className="truncate" style={{ flex: 1 }}>
-            <strong>Pinned:</strong> {pinnedMsg.decryptedText || pinnedMsg.message}
+            <strong>{l('Pinned', 'Fissato')}:</strong> {pinnedMsg.decryptedText || pinnedMsg.message}
           </span>
           <button
             type="button"
@@ -409,7 +440,7 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
             autoFocus
             value={searchTerm}
             onChange={(e) => setSearchTerm(e.target.value)}
-            placeholder="Search decrypted messages..."
+            placeholder={l('Search decrypted messages...', 'Cerca nei messaggi decifrati...')}
           />
           <span style={{ fontSize: 12, color: 'var(--color-on-surface-variant)' }}>
             {searchTerm ? `${visibleMessages.length}` : ''}
@@ -429,61 +460,133 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
           setShowScrollBtn(el.scrollHeight - el.scrollTop - el.clientHeight > 260);
         }}
       >
-        {visibleMessages.length === 0 ? (
+        {visibleMessages.length === 0 && outboxItems.length === 0 ? (
           <div className="flex-col items-center justify-center gap-2" style={{ flex: 1, opacity: 0.72, textAlign: 'center' }}>
             <Lock size={34} color="var(--color-primary)" />
-            <div style={{ fontWeight: 700 }}>End-to-End Encrypted</div>
+            <div style={{ fontWeight: 700 }}>{l('End-to-End Encrypted', 'Crittografia End-to-End')}</div>
             <div style={{ fontSize: 12.5, maxWidth: 320 }}>
-              Messages in this chat are secured with {chat.is_private_chat ? 'X3DH + Double Ratchet (DR1)' : 'Group Sender Keys (SK1)'}.
+              {l(
+                `Messages in this chat are secured with ${chat.is_private_chat ? 'X3DH + Double Ratchet (DR1)' : 'Group Sender Keys (SK1/SK2)'}.`,
+                `I messaggi in questa chat sono protetti con ${chat.is_private_chat ? 'X3DH + Double Ratchet (DR1)' : 'Sender Keys di gruppo (SK1/SK2)'}.`,
+              )}
             </div>
           </div>
         ) : (
-          visibleMessages.map((msg, idx) => {
-            const key = formatDateKey(msg.timestamp);
-            const prevKey = idx > 0 ? formatDateKey(visibleMessages[idx - 1].timestamp) : '';
-            const showDate = key && key !== prevKey;
+          <>
+            {visibleMessages.map((msg, idx) => {
+              const key = formatDateKey(msg.timestamp);
+              const prevKey = idx > 0 ? formatDateKey(visibleMessages[idx - 1].timestamp) : '';
+              const showDate = key && key !== prevKey;
 
-            return (
-              <React.Fragment key={msg.localClientId || msg.id}>
-                {showDate && <div className="date-pill">{formatDateLabel(msg.timestamp, t('date_today'), t('date_yesterday'))}</div>}
+              return (
+                <React.Fragment key={msg.localClientId || msg.id}>
+                  {showDate && <div className="date-pill">{formatDateLabel(msg.timestamp, t('date_today'), t('date_yesterday'))}</div>}
+                  <MessageBubble
+                    message={msg}
+                    isMine={msg.user_id === currentUserId}
+                    isGroup={!chat.is_private_chat}
+                    currentUserId={currentUserId}
+                    currentUsername={currentUsername}
+                    userCoords={userCoords}
+                    isPinnedLocal={pinnedLocalIds.includes(msg.id)}
+                    isStarredLocal={starredLocalIds.includes(msg.id)}
+                    highlighted={highlightedId === msg.id}
+                    mediaUrl={mediaUrls[msg.id] || null}
+                    downloadProgress={downloadProgress[msg.id] ?? null}
+                    transcript={transcripts[msg.id] || null}
+                    isTranscribing={!!transcribingIds[msg.id]}
+                    translation={translations[msg.id] || null}
+                    onReply={(m) => { setEditing(null); setReplyTo(m); }}
+                    onReact={(m, emoji) => onReact(m.id, emoji)}
+                    onOpenReactionDetails={(m) => setReactionDetailMsg(m)}
+                    onOpenReadReceipts={(m) => void handleOpenReceipts(m)}
+                    onJumpToMessage={jumpToMessage}
+                    onOpenMedia={onOpenMedia}
+                    onRequestDownloadMedia={onRequestDownloadMedia}
+                    onOpenViewOnce={onOpenViewOnce}
+                    onTranscribe={onTranscribeMessage}
+                    onSaveTranscript={onSaveTranscript}
+                    onTranslate={onTranslateMessage}
+                    onForward={(m) => setForwardMsg(m)}
+                    onPinLocal={(m) => onTogglePinLocal(m.id)}
+                    onStarLocal={(m) => onToggleStarLocal(m.id)}
+                    onCopy={onCopyMessage}
+                    onEdit={(m) => {
+                      setReplyTo(null);
+                      setEditing(m);
+                      setText(m.decryptedText || m.message);
+                    }}
+                    onDelete={(m, forEveryone) => onDeleteMessage(m.id, forEveryone)}
+                    onDeleteZk={onDeleteZkMessage ? (m) => onDeleteZkMessage(m.id) : undefined}
+                    onShareLocation={onShareLocation}
+                    onDeclineLocation={onDeclineLocation}
+                  />
+                </React.Fragment>
+              );
+            })}
+
+            {/* Pending / Failed Offline Outbox Bubbles */}
+            {!searchTerm && outboxItems.map((item) => {
+              const fakeMsg: Message = {
+                id: -item.createdAt,
+                localClientId: item.id,
+                group_id: chat.id,
+                user_id: currentUserId,
+                username: currentUsername,
+                message: item.text,
+                decryptedText: item.text,
+                message_type: 'text',
+                timestamp: new Date(item.createdAt).toISOString().slice(0, 19).replace('T', ' '),
+                isEdited: false,
+                status: -1,
+                replyToMessageId: null,
+                replyToUsername: null,
+                replyToMessageContent: null,
+                replyToMessageType: null,
+                replyToIsViewOnce: false,
+                profile_picture_url: null,
+                file_id: null,
+                file_url: null,
+                file_name: null,
+                file_mime_type: null,
+                file_size: null,
+                audio_duration: null,
+                reactions: [],
+                is_view_once: false,
+                is_viewed_by_me: false,
+                isLocalPending: true,
+              };
+              return (
                 <MessageBubble
-                  message={msg}
-                  isMine={msg.user_id === currentUserId}
+                  key={`outbox-${item.id}`}
+                  message={fakeMsg}
+                  isMine
                   isGroup={!chat.is_private_chat}
-                  isPinnedLocal={pinnedLocalIds.includes(msg.id)}
-                  isStarredLocal={starredLocalIds.includes(msg.id)}
-                  highlighted={highlightedId === msg.id}
-                  mediaUrl={mediaUrls[msg.id] || null}
-                  downloadProgress={downloadProgress[msg.id] ?? null}
-                  transcript={transcripts[msg.id] || null}
-                  isTranscribing={!!transcribingIds[msg.id]}
-                  translation={translations[msg.id] || null}
-                  onReply={(m) => { setEditing(null); setReplyTo(m); }}
-                  onReact={(m, emoji) => onReact(m.id, emoji)}
-                  onOpenReactionDetails={(m) => setReactionDetailMsg(m)}
-                  onOpenReadReceipts={(m) => void handleOpenReceipts(m)}
-                  onJumpToMessage={jumpToMessage}
-                  onOpenMedia={onOpenMedia}
-                  onRequestDownloadMedia={onRequestDownloadMedia}
-                  onOpenViewOnce={onOpenViewOnce}
-                  onTranscribe={onTranscribeMessage}
-                  onTranslate={onTranslateMessage}
-                  onForward={(m) => setForwardMsg(m)}
-                  onPinLocal={(m) => onTogglePinLocal(m.id)}
-                  onStarLocal={(m) => onToggleStarLocal(m.id)}
-                  onCopy={onCopyMessage}
-                  onEdit={(m) => {
-                    setReplyTo(null);
-                    setEditing(m);
-                    setText(m.decryptedText || m.message);
-                  }}
-                  onDelete={(m, forEveryone) => onDeleteMessage(m.id, forEveryone)}
-                  onShareLocation={onShareLocation}
-                  onDeclineLocation={onDeclineLocation}
+                  currentUserId={currentUserId}
+                  currentUsername={currentUsername}
+                  outboxStatus={item.status}
+                  outboxError={item.error}
+                  onRetryOutbox={onRetryOutboxItem ? () => onRetryOutboxItem(item.id) : undefined}
+                  onCancelOutbox={onCancelOutboxItem ? () => onCancelOutboxItem(item.id) : undefined}
+                  onReply={() => {}}
+                  onReact={() => {}}
+                  onOpenReactionDetails={() => {}}
+                  onOpenReadReceipts={() => {}}
+                  onJumpToMessage={() => {}}
+                  onOpenMedia={() => {}}
+                  onRequestDownloadMedia={() => {}}
+                  onOpenViewOnce={() => {}}
+                  onTranslate={() => {}}
+                  onForward={() => {}}
+                  onPinLocal={() => {}}
+                  onStarLocal={() => {}}
+                  onCopy={() => {}}
+                  onEdit={() => {}}
+                  onDelete={() => {}}
                 />
-              </React.Fragment>
-            );
-          })
+              );
+            })}
+          </>
         )}
       </div>
 
@@ -494,7 +597,7 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
           onClick={() => {
             if (listRef.current) listRef.current.scrollTop = listRef.current.scrollHeight;
           }}
-          aria-label="Scroll to bottom"
+          aria-label={l('Scroll to bottom', 'Scorri in fondo')}
         >
           <ArrowDown size={20} />
         </button>
@@ -544,6 +647,8 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
         onRequestLocation={onRequestLocation}
         members={members}
         isGroup={!chat.is_private_chat}
+        dictating={dictating}
+        onToggleDictation={onToggleDictation}
         recording={recording}
       />
 
@@ -564,7 +669,7 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
               onStartCall(false);
             }}
           >
-            <Phone size={16} /> Normal Call (Recommended)
+            <Phone size={16} /> {t('call_dialog_btn_normal')}
           </button>
           <button
             type="button"
@@ -574,10 +679,10 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
               onStartCall(true);
             }}
           >
-            <ShieldCheck size={16} /> IP-Protected Call (Relay Only)
+            <ShieldCheck size={16} /> {t('call_dialog_btn_protected')}
           </button>
           <button type="button" className="btn btn-ghost w-full" onClick={() => setCallDialogOpen(false)}>
-            Cancel
+            {t('call_dialog_btn_cancel')}
           </button>
         </div>
       </Modal>
@@ -586,7 +691,7 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
       <Modal
         open={!!reactionDetailMsg}
         onClose={() => setReactionDetailMsg(null)}
-        title="Reactions"
+        title={l('Reactions', 'Reazioni')}
         size="sm"
       >
         <div className="flex-col gap-2">
@@ -596,7 +701,7 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
               <div className="grouped-row-text">
                 <div className="grouped-row-title">{r.username}</div>
                 {r.reaction_emoji === '📋' && (
-                  <div className="grouped-row-sub">Copied message (audit)</div>
+                  <div className="grouped-row-sub">{l('Copied message (audit)', 'Messaggio copiato (audit)')}</div>
                 )}
               </div>
               <span style={{ fontSize: 22 }}>{r.reaction_emoji}</span>
@@ -636,7 +741,7 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
         onClose={() => setForwardMsg(null)}
         title={
           <span className="flex items-center gap-2">
-            <Forward size={18} /> Forward message
+            <Forward size={18} /> {l('Forward message', 'Inoltra messaggio')}
           </span>
         }
         size="sm"

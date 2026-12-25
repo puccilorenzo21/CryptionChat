@@ -40,7 +40,7 @@ android {
         minSdk = 29
         targetSdk = 34
         versionCode = 79
-        versionName = "79.4 (beta)"
+        versionName = "79.7 (beta)"
         multiDexEnabled = true
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"

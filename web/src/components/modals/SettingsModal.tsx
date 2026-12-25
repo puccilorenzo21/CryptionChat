@@ -1,15 +1,24 @@
 import React, { useState } from 'react';
 import {
+  Activity,
   Bell,
+  CheckCircle2,
+  Download,
   EyeOff,
   Flame,
+  Globe,
   KeyRound,
+  Loader2,
   LogOut,
   Mic,
   Palette,
+  QrCode,
   RefreshCw,
   Server,
   Shield,
+  ShieldAlert,
+  ShieldCheck,
+  Smartphone,
   Sparkles,
   Trash2,
 } from 'lucide-react';
@@ -21,10 +30,33 @@ import type {
   TranscriptionModelId,
 } from '../../types';
 import { DEFAULT_BACKEND_URL } from '../../api/client';
+import { isNeuralModelDownloadSupported, isWebSpeechSupported } from '../../services/transcriber';
+import { formatBytes } from '../common/format';
 import { Modal } from '../common/Modal';
 import { useI18n } from '../common/i18n';
 
-export type SettingsTabSection = 'appearance' | 'security' | 'emergency' | 'audio' | 'system';
+export type SettingsTabSection = 'devices' | 'appearance' | 'security' | 'emergency' | 'audio' | 'system';
+
+export interface LinkedDeviceEntry {
+  deviceNum: number;
+  platform: string;
+  deviceLabel: string;
+  isPrimary: boolean;
+  isCurrent: boolean;
+  isOnline: boolean;
+  lastSeen?: string | null;
+  certified: boolean;
+}
+
+export interface TranscriptionModelManagerProps {
+  selectedModel: TranscriptionModelId;
+  cachedBytes?: number | null;
+  downloading?: boolean;
+  downloadProgress?: number;
+  downloadedModels?: Record<string, boolean>;
+  onDownloadModel?: (modelId: TranscriptionModelId) => Promise<void>;
+  onDeleteModel?: (modelId: TranscriptionModelId) => Promise<void>;
+}
 
 interface SettingsModalProps {
   open: boolean;
@@ -43,11 +75,32 @@ interface SettingsModalProps {
   onOpenBackgroundModal: () => void;
   onOpenChangelog: () => void;
   onOpenBugReport: () => void;
+  onOpenDiagnostics?: () => void;
   onToggleCamouflage: () => void;
   onTriggerPanic: () => void;
   onClearCache: () => void;
   onDeleteAccount: () => void;
   onLogout: () => void;
+  // Multi-Device Linked Devices props
+  myDeviceNum?: number;
+  isPrimaryDevice?: boolean;
+  deviceCertified?: boolean;
+  devices?: LinkedDeviceEntry[];
+  devicesLoading?: boolean;
+  onRefreshDevices?: () => void;
+  onCertifyDevice?: (deviceNum: number) => Promise<boolean>;
+  onRevokeDevice?: (deviceNum: number) => Promise<void>;
+  onScanLinkQr?: () => void;
+  onSyncHistory?: () => Promise<void>;
+  // Beta / PWA / Notifications / Transcription props
+  onToggleBetaProgram?: (enabled: boolean) => Promise<void>;
+  onRequestNotificationPermission?: () => Promise<string>;
+  canInstallPwa?: boolean;
+  onInstallPwa?: () => void;
+  pwaUpdateReady?: boolean;
+  onCheckPwaUpdate?: () => Promise<void>;
+  onApplyPwaUpdate?: () => void;
+  transcriptionManager?: TranscriptionModelManagerProps;
 }
 
 const DEFAULT_GLASS = {
@@ -78,11 +131,30 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   onOpenBackgroundModal,
   onOpenChangelog,
   onOpenBugReport,
+  onOpenDiagnostics,
   onToggleCamouflage,
   onTriggerPanic,
   onClearCache,
   onDeleteAccount,
   onLogout,
+  myDeviceNum = 1,
+  isPrimaryDevice = false,
+  deviceCertified = false,
+  devices = [],
+  devicesLoading = false,
+  onRefreshDevices,
+  onCertifyDevice,
+  onRevokeDevice,
+  onScanLinkQr,
+  onSyncHistory,
+  onToggleBetaProgram,
+  onRequestNotificationPermission,
+  canInstallPwa = false,
+  onInstallPwa,
+  pwaUpdateReady = false,
+  onCheckPwaUpdate,
+  onApplyPwaUpdate,
+  transcriptionManager,
 }) => {
   const [section, setSection] = useState<SettingsTabSection>(initialSection);
   const [panicCodeDraft, setPanicCodeDraft] = useState('');
@@ -90,6 +162,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [pinDraft, setPinDraft] = useState('');
   const [serverDraft, setServerDraft] = useState(backendUrl);
   const [notice, setNotice] = useState<string | null>(null);
+  const [syncingHistory, setSyncingHistory] = useState(false);
+  const [checkingUpdate, setCheckingUpdate] = useState(false);
   const { t, l } = useI18n();
 
   React.useEffect(() => {
@@ -97,12 +171,13 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       setSection(initialSection);
       setServerDraft(backendUrl);
       setNotice(null);
+      if (initialSection === 'devices') onRefreshDevices?.();
     }
   }, [open, initialSection, backendUrl]);
 
   const showNotice = (msg: string) => {
     setNotice(msg);
-    window.setTimeout(() => setNotice(null), 3000);
+    window.setTimeout(() => setNotice(null), 3200);
   };
 
   const renderSwitch = (checked: boolean, onChange: () => void, label: string, desc?: string) => (
@@ -117,10 +192,18 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     </div>
   );
 
+  // Live Glassmorphism preview style calculations
+  const g = settings.glass;
+  const previewToolbarAlpha = Math.max(0.15, 1 - g.toolbarTransparency / 100);
+  const previewBubbleAlpha = Math.max(0.25, (100 - g.chatCardTransparency) / 100);
+  const previewInputAlpha = Math.max(0.15, (100 - g.chatInputTransparency) / 100);
+  const previewBorder = `${g.chatCardStrokeWidth}px solid rgba(255,255,255,${(g.chatCardReflection / 100) * 0.45})`;
+
   return (
     <Modal open={open} onClose={onClose} title={t('security_settings_title')} size="lg">
       <div className="flex gap-2" style={{ flexWrap: 'wrap', marginBottom: 16 }}>
         {([
+          ['devices', l('Devices', 'Dispositivi'), QrCode],
           ['security', t('sec_privacy_visibility'), Shield],
           ['emergency', t('sec_emergency_triggers'), Flame],
           ['appearance', l('Appearance', 'Aspetto'), Palette],
@@ -131,7 +214,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             key={key}
             type="button"
             className={`chip ${section === key ? 'active' : ''}`}
-            onClick={() => setSection(key)}
+            onClick={() => {
+              setSection(key);
+              if (key === 'devices') onRefreshDevices?.();
+            }}
           >
             <Icon size={13} /> {label}
           </button>
@@ -154,35 +240,164 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         </div>
       )}
 
+      {section === 'devices' && (
+        <div className="flex-col gap-3">
+          <div className="section-card flex-col gap-3">
+            <div className="flex items-center justify-between gap-2" style={{ flexWrap: 'wrap' }}>
+              <div>
+                <div className="field-label">{l('Linked Devices', 'Dispositivi collegati')}</div>
+                <div style={{ fontSize: 12, color: 'var(--color-on-surface-variant)' }}>
+                  {l(
+                    `This browser is Device #${myDeviceNum}${isPrimaryDevice ? ' (Primary)' : ' (Secondary)'}.`,
+                    `Questo browser è il Dispositivo #${myDeviceNum}${isPrimaryDevice ? ' (Principale)' : ' (Collegato)'}.`,
+                  )}
+                </div>
+              </div>
+              <div className="flex gap-2">
+                {onRefreshDevices && (
+                  <button type="button" className="btn btn-secondary btn-sm" onClick={onRefreshDevices} disabled={devicesLoading}>
+                    <RefreshCw size={14} className={devicesLoading ? 'spin' : undefined} /> {l('Refresh', 'Aggiorna')}
+                  </button>
+                )}
+                {isPrimaryDevice && onScanLinkQr && (
+                  <button type="button" className="btn btn-primary btn-sm" onClick={onScanLinkQr}>
+                    <QrCode size={14} /> {l('Link another device (Scan QR)', 'Collega dispositivo (Scansiona QR)')}
+                  </button>
+                )}
+              </div>
+            </div>
+
+            {onSyncHistory && (
+              <button
+                type="button"
+                className="btn btn-tonal btn-sm"
+                disabled={syncingHistory}
+                onClick={() => {
+                  setSyncingHistory(true);
+                  void onSyncHistory()
+                    .then(() => showNotice(l('History sync requested.', 'Sincronizzazione cronologia avviata.')))
+                    .finally(() => setSyncingHistory(false));
+                }}
+              >
+                {syncingHistory ? <Loader2 size={14} className="spin" /> : <RefreshCw size={14} />}
+                {l('Sync history with linked devices', 'Sincronizza cronologia con i dispositivi collegati')}
+              </button>
+            )}
+
+            {devicesLoading && devices.length === 0 ? (
+              <div className="flex justify-center" style={{ padding: 20 }}>
+                <Loader2 size={22} className="spin" />
+              </div>
+            ) : devices.length === 0 ? (
+              <div style={{ fontSize: 12.5, color: 'var(--color-on-surface-variant)', textAlign: 'center', padding: 14 }}>
+                {l('Only this device is currently registered.', 'Solo questo dispositivo risulta registrato al momento.')}
+              </div>
+            ) : (
+              <div className="flex-col gap-2">
+                {devices.map((d) => {
+                  const isWeb = d.platform?.toLowerCase() === 'web';
+                  return (
+                    <div key={d.deviceNum} className="linked-device-card">
+                      <div className="linked-device-icon">
+                        {isWeb ? <Globe size={18} /> : <Smartphone size={18} />}
+                      </div>
+                      <div style={{ flex: 1, minWidth: 0 }}>
+                        <div className="flex items-center gap-2" style={{ flexWrap: 'wrap' }}>
+                          <span className="truncate" style={{ fontWeight: 700, fontSize: 13.5 }}>
+                            {d.deviceLabel || `${isWeb ? 'Web Browser' : 'Android'} #${d.deviceNum}`}
+                          </span>
+                          <span className="mono" style={{ fontSize: 11, opacity: 0.72 }}>#{d.deviceNum}</span>
+                          {d.isCurrent && (
+                            <span className="badge badge-verified" style={{ padding: '1px 6px', fontSize: 10 }}>
+                              {l('This device', 'Questo')}
+                            </span>
+                          )}
+                          {d.certified || d.isPrimary ? (
+                            <span className="badge badge-verified" style={{ padding: '1px 6px', fontSize: 10 }}>
+                              <ShieldCheck size={10} /> {d.isPrimary ? l('Primary', 'Primario') : l('Certified', 'Certificato')}
+                            </span>
+                          ) : (
+                            <span className="badge badge-unverified" style={{ padding: '1px 6px', fontSize: 10 }}>
+                              <ShieldAlert size={10} /> {l('Uncertified', 'Non certificato')}
+                            </span>
+                          )}
+                        </div>
+                        <div style={{ fontSize: 11.5, color: 'var(--color-on-surface-variant)' }}>
+                          {d.isOnline
+                            ? l('Online now', 'Online ora')
+                            : d.lastSeen
+                              ? `${l('Last seen', 'Ultimo accesso')}: ${d.lastSeen}`
+                              : l('Offline', 'Offline')}
+                        </div>
+                      </div>
+                      <div className="flex items-center gap-1">
+                        {!d.certified && !d.isPrimary && isPrimaryDevice && onCertifyDevice && (
+                          <button
+                            type="button"
+                            className="btn btn-tonal btn-sm"
+                            onClick={() =>
+                              void onCertifyDevice(d.deviceNum).then((ok) => {
+                                if (ok) showNotice(l('Device certified!', 'Dispositivo certificato!'));
+                              })
+                            }
+                          >
+                            <CheckCircle2 size={13} /> {l('Approve', 'Approva')}
+                          </button>
+                        )}
+                        {(isPrimaryDevice || deviceCertified) && !d.isCurrent && (!d.isPrimary || isPrimaryDevice) && onRevokeDevice && (
+                          <button
+                            type="button"
+                            className="btn btn-danger btn-sm"
+                            onClick={() => void onRevokeDevice(d.deviceNum)}
+                          >
+                            <Trash2 size={13} /> {l('Revoke', 'Scollega')}
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
       {section === 'security' && (
         <div className="flex-col gap-3">
           <div className="section-card">
-            <div className="field-label" style={{ marginBottom: 8 }}>Privacy & Visibility</div>
+            <div className="field-label" style={{ marginBottom: 8 }}>{l('Privacy & Visibility', 'Privacy e Visibilità')}</div>
             {renderSwitch(
               settings.privacy.sendReadReceipts,
               () => onUpdateSettings({ privacy: { ...settings.privacy, sendReadReceipts: !settings.privacy.sendReadReceipts } }),
-              'Send read receipts',
-              'Ephemeral view-once items still notify when opened.',
+              t('read_receipts_title'),
+              l('Ephemeral view-once items still notify when opened.', 'I messaggi visualizzazione unica notificano sempre l’apertura.'),
             )}
             {renderSwitch(
               settings.privacy.hideOnlineStatus,
               () => onUpdateSettings({ privacy: { ...settings.privacy, hideOnlineStatus: !settings.privacy.hideOnlineStatus } }),
-              'Hide online status & last seen',
+              l('Hide online status & last seen', 'Nascondi stato online e ultimo accesso'),
             )}
             {renderSwitch(
               settings.privacy.disableTypingIndicator,
               () => onUpdateSettings({ privacy: { ...settings.privacy, disableTypingIndicator: !settings.privacy.disableTypingIndicator } }),
-              'Disable typing indicator',
+              l('Disable typing indicator', 'Disattiva indicatore di scrittura'),
+            )}
+            {renderSwitch(
+              settings.privacy.autoEnableZeroKnowledge,
+              () => onUpdateSettings({ privacy: { ...settings.privacy, autoEnableZeroKnowledge: !settings.privacy.autoEnableZeroKnowledge } }),
+              l('Auto-enable Zero Knowledge for new chats', 'Attiva Zero Knowledge automaticamente nelle nuove chat'),
+              l('Prefer ephemeral/strict E2EE mode whenever creating chats.', 'Predilige la modalità Zero-Knowledge/E2EE stretta per le nuove chat.'),
             )}
             {renderSwitch(
               settings.privacy.autoDownloadMedia,
               () => onUpdateSettings({ privacy: { ...settings.privacy, autoDownloadMedia: !settings.privacy.autoDownloadMedia } }),
-              'Auto-download encrypted media',
+              l('Auto-download encrypted media', 'Download automatico media cifrati'),
             )}
           </div>
 
           <div className="section-card">
-            <div className="field-label" style={{ marginBottom: 8 }}>App Lock & Browser Anti-Forensics</div>
+            <div className="field-label" style={{ marginBottom: 8 }}>{l('App Lock & Browser Anti-Forensics', 'Blocco App e Anti-Forensics')}</div>
             <div className="flex gap-2" style={{ marginBottom: 10 }}>
               <input
                 type="password"
@@ -190,7 +405,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 inputMode="numeric"
                 value={pinDraft}
                 onChange={(e) => setPinDraft(e.target.value)}
-                placeholder={settings.pinLockEnabled ? 'New PIN to change...' : 'Set 4–8 digit PIN'}
+                placeholder={settings.pinLockEnabled ? l('New PIN to change...', 'Nuovo PIN per cambiare...') : l('Set 4–8 digit PIN', 'Imposta PIN 4–8 cifre')}
               />
               <button
                 type="button"
@@ -199,10 +414,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 onClick={async () => {
                   await onSetupPin(pinDraft.trim());
                   setPinDraft('');
-                  showNotice('App Lock PIN updated.');
+                  showNotice(l('App Lock PIN updated.', 'PIN di blocco aggiornato.'));
                 }}
               >
-                Save PIN
+                {l('Save PIN', 'Salva PIN')}
               </button>
               {settings.pinLockEnabled && (
                 <button
@@ -210,10 +425,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   className="btn btn-danger btn-sm"
                   onClick={async () => {
                     await onSetupPin(null);
-                    showNotice('App Lock PIN disabled.');
+                    showNotice(l('App Lock PIN disabled.', 'PIN di blocco disattivato.'));
                   }}
                 >
-                  Disable
+                  {l('Disable', 'Disattiva')}
                 </button>
               )}
             </div>
@@ -222,37 +437,44 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               settings.biometricLockEnabled,
               async () => {
                 const res = await onToggleWebAuthn(!settings.biometricLockEnabled);
-                if (!res.ok) showNotice(res.error || 'WebAuthn unavailable');
+                if (!res.ok) showNotice(res.error || l('WebAuthn unavailable', 'WebAuthn non disponibile'));
               },
-              'WebAuthn Biometric Unlock',
-              'Use fingerprint / FaceID / platform passkey to unlock.',
+              l('WebAuthn Biometric Unlock', 'Sblocco Biometrico WebAuthn'),
+              l('Use fingerprint / FaceID / platform passkey to unlock.', 'Usa impronta / FaceID / passkey di sistema per sbloccare.'),
             )}
             {renderSwitch(
               settings.panic.blurOnUnfocus,
               () => onUpdateSettings({ panic: { ...settings.panic, blurOnUnfocus: !settings.panic.blurOnUnfocus } }),
-              'Blur-on-Blur Privacy Curtain',
-              'Blurs messages & hides tab title whenever window loses focus or PrintScreen is pressed.',
+              l('Blur-on-Unfocus Privacy Curtain', 'Tendina Privacy su perdita focus'),
+              l('Blurs messages & hides tab title whenever window loses focus or PrintScreen is pressed.', 'Sfoca le chat quando cambi finestra o premi Stamp.'),
             )}
             <button type="button" className="btn btn-secondary btn-sm" onClick={onToggleCamouflage} style={{ marginTop: 6 }}>
-              <EyeOff size={14} /> Activate Stealth Tab Camouflage (Calculator Decoy)
+              <EyeOff size={14} /> {l('Activate Stealth Tab Camouflage (Calculator Decoy)', 'Attiva Camouflage Calcolatrice')}
             </button>
           </div>
 
-          <div className="section-card">
-            <div className="field-label" style={{ marginBottom: 8 }}>E2EE Keys & Low-Leak Mode</div>
-            <div className="flex gap-2" style={{ flexWrap: 'wrap', marginBottom: 10 }}>
-              <button type="button" className="btn btn-tonal btn-sm" onClick={() => void onRotatePreKeys().then(() => showNotice('PreKeys rotated.'))}>
-                <RefreshCw size={14} /> Rotate Signed & One-Time PreKeys
+          <div className="section-card flex-col gap-2">
+            <div className="field-label">{l('E2EE Keys & Tor/VPN Guidance', 'Chiavi E2EE e Guida Tor/VPN')}</div>
+            <div className="flex gap-2" style={{ flexWrap: 'wrap', marginBottom: 4 }}>
+              <button type="button" className="btn btn-tonal btn-sm" onClick={() => void onRotatePreKeys().then(() => showNotice(l('PreKeys rotated.', 'PreKey ruotate.')))}>
+                <RefreshCw size={14} /> {l('Rotate Signed & One-Time PreKeys', 'Ruota PreKey firmate e one-time')}
               </button>
               <button type="button" className="btn btn-danger btn-sm" onClick={() => void onResetIdentityKeys()}>
-                <KeyRound size={14} /> Regenerate Full Identity Key
+                <KeyRound size={14} /> {l('Regenerate Full Identity Key', 'Rigenera chiave identità completa')}
               </button>
+            </div>
+            <div style={{ padding: '10px 12px', borderRadius: 12, background: 'var(--color-surface-high)', fontSize: 12, lineHeight: 1.5, color: 'var(--color-on-surface-variant)' }}>
+              <strong>{l('Tor / SOCKS5 Proxy on Web:', 'Tor / Proxy SOCKS5 su Web:')}</strong>{' '}
+              {l(
+                'Browsers cannot force a custom SOCKS5 socket like Android Orbot. For maximum anonymity, open CryptionChat Web inside Tor Browser or a system VPN with kill-switch, and enable Low-Leak Mode below.',
+                'I browser non permettono di forzare un socket SOCKS5 come Orbot su Android. Per il massimo anonimato usa Tor Browser o una VPN di sistema con kill-switch e attiva la modalità Low-Leak qui sotto.',
+              )}
             </div>
             {renderSwitch(
               settings.proxy.disableCallsLowLeakMode,
               () => onUpdateSettings({ proxy: { ...settings.proxy, disableCallsLowLeakMode: !settings.proxy.disableCallsLowLeakMode } }),
-              'Low-Leak Mode (Disable WebRTC Calls)',
-              'Recommended over Tor Browser / strict VPN to prevent IP leaks.',
+              l('Low-Leak Mode (Disable WebRTC Calls)', 'Modalità Low-Leak (Disattiva chiamate WebRTC)'),
+              l('Recommended over Tor Browser / strict VPN to prevent IP leaks.', 'Consigliata con Tor Browser o VPN per evitare leak IP WebRTC.'),
             )}
           </div>
         </div>
@@ -262,18 +484,18 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         <div className="flex-col gap-3">
           <div className="section-card danger-card flex-col gap-3">
             <div className="flex items-center gap-2" style={{ fontWeight: 700, fontSize: 15 }}>
-              <Flame size={18} /> Emergency Panic Triggers
+              <Flame size={18} /> {t('sec_emergency_triggers')}
             </div>
 
             <div className="field-group">
-              <label className="field-label">Panic Code (Login / Search / Lock Screen)</label>
+              <label className="field-label">{l('Panic Code (Login / Search / Lock Screen)', 'Panic Code (Login / Ricerca / Schermata Blocco)')}</label>
               <div className="flex gap-2">
                 <input
                   type="password"
                   className="input"
                   value={panicCodeDraft}
                   onChange={(e) => setPanicCodeDraft(e.target.value)}
-                  placeholder={settings.panic.panicCodeHash ? 'Configured (enter new to replace)' : 'Set secret wipe code'}
+                  placeholder={settings.panic.panicCodeHash ? l('Configured (enter new to replace)', 'Configurato (nuovo per sostituire)') : l('Set secret wipe code', 'Imposta codice distruzione')}
                 />
                 <button
                   type="button"
@@ -282,23 +504,23 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   onClick={async () => {
                     await onSetPanicCode(panicCodeDraft.trim());
                     setPanicCodeDraft('');
-                    showNotice('Panic Code saved (SHA-256 salted hash).');
+                    showNotice(l('Panic Code saved (PBKDF2 hashed).', 'Panic Code salvato (hash PBKDF2).'));
                   }}
                 >
-                  Save
+                  {l('Save', 'Salva')}
                 </button>
               </div>
             </div>
 
             <div className="field-group">
-              <label className="field-label">Remote Kill Switch Phrase (Via Chat)</label>
+              <label className="field-label">{t('remote_kill_code_title')}</label>
               <div className="flex gap-2">
                 <input
                   type="password"
                   className="input"
                   value={panicPhraseDraft}
                   onChange={(e) => setPanicPhraseDraft(e.target.value)}
-                  placeholder={settings.panic.remoteKillCodeHash ? 'Configured (enter new to replace)' : 'Incoming trigger phrase'}
+                  placeholder={settings.panic.remoteKillCodeHash ? l('Configured (enter new to replace)', 'Configurata (nuova per sostituire)') : l('Incoming trigger phrase', 'Frase trigger in arrivo')}
                 />
                 <button
                   type="button"
@@ -307,16 +529,16 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   onClick={async () => {
                     await onSetPanicPhrase(panicPhraseDraft.trim());
                     setPanicPhraseDraft('');
-                    showNotice('Remote Kill Switch saved.');
+                    showNotice(l('Remote Kill Switch saved.', 'Remote Kill Switch salvato.'));
                   }}
                 >
-                  Save
+                  {l('Save', 'Salva')}
                 </button>
               </div>
             </div>
 
             <div className="field-group">
-              <label className="field-label">Panic Hotkey</label>
+              <label className="field-label">{l('Panic Hotkey', 'Scorciatoia Panic')}</label>
               <input
                 type="text"
                 className="input mono"
@@ -329,20 +551,20 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             {renderSwitch(
               settings.panic.deleteAccountOnPanic,
               () => onUpdateSettings({ panic: { ...settings.panic, deleteAccountOnPanic: !settings.panic.deleteAccountOnPanic } }),
-              'Total Destruction (Delete Server Account)',
-              'When triggered, panic also deletes your account on the server.',
+              t('panic_delete_account_title'),
+              l('When triggered, panic also deletes your account on the server.', 'Quando attivato, il panic elimina anche l’account dal server.'),
             )}
 
             <button type="button" className="btn btn-danger-solid w-full" onClick={onTriggerPanic}>
-              <Flame size={16} /> Execute Emergency Wipe Now
+              <Flame size={16} /> {l('Execute Emergency Wipe Now', 'Esegui Wipe di Emergenza Ora')}
             </button>
           </div>
 
           <div className="section-card flex-col gap-2">
             <div className="flex justify-between">
-              <label className="field-label">Dead Man's Switch (Inactivity Auto-Wipe)</label>
+              <label className="field-label">{t('dead_man_switch_title')}</label>
               <span className="mono" style={{ fontSize: 12 }}>
-                {settings.panic.deadManSwitchDays === 0 ? 'Disabled' : `${settings.panic.deadManSwitchDays} days`}
+                {settings.panic.deadManSwitchDays === 0 ? l('Disabled', 'Disattivato') : `${settings.panic.deadManSwitchDays} ${l('days', 'giorni')}`}
               </span>
             </div>
             <input
@@ -357,7 +579,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               }
             />
             <div style={{ fontSize: 11.5, color: 'var(--color-on-surface-variant)' }}>
-              Evaluated on app launch in browsers (tabs cannot execute wipes while closed).
+              {l(
+                'Evaluated on app launch in browsers (tabs cannot execute wipes while closed).',
+                'Valutato all’apertura dell’app nel browser (le schede chiuse non possono eseguire wipe in background).',
+              )}
             </div>
           </div>
         </div>
@@ -366,7 +591,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       {section === 'appearance' && (
         <div className="flex-col gap-3">
           <div className="section-card flex-col gap-3">
-            <div className="field-label">Theme</div>
+            <div className="field-label">{l('Theme', 'Tema')}</div>
             <div className="flex gap-2">
               {(['dark', 'oled', 'light'] as ThemeMode[]).map((mode) => (
                 <button
@@ -376,12 +601,12 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   style={{ flex: 1, justifyContent: 'center' }}
                   onClick={() => onUpdateSettings({ theme: mode })}
                 >
-                  {mode === 'oled' ? 'OLED Black' : mode === 'dark' ? 'Dark' : 'Light'}
+                  {mode === 'oled' ? 'OLED Black' : mode === 'dark' ? l('Dark', 'Scuro') : l('Light', 'Chiaro')}
                 </button>
               ))}
             </div>
 
-            <div className="field-label">Language</div>
+            <div className="field-label">{l('Language', 'Lingua')}</div>
             <div className="flex gap-2">
               {([['it', 'Italiano'], ['en', 'English']] as Array<[LanguageCode, string]>).map(([code, label]) => (
                 <button
@@ -397,30 +622,68 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             </div>
 
             <button type="button" className="btn btn-tonal btn-sm" onClick={() => { onClose(); onOpenBackgroundModal(); }}>
-              <Sparkles size={14} /> Open Wallpaper & AI Background Picker
+              <Sparkles size={14} /> {l('Open Wallpaper & AI Background Picker', 'Apri Sfondo e Generatore AI')}
             </button>
           </div>
 
-          <div className="section-card flex-col gap-2">
+          <div className="section-card flex-col gap-3">
             <div className="flex items-center justify-between">
-              <span className="field-label">Glassmorphism Transparency Live Controls</span>
+              <span className="field-label">{l('Glassmorphism Live Preview & Controls', 'Anteprima Live Glassmorphism')}</span>
               <button
                 type="button"
                 className="btn btn-ghost btn-sm"
                 onClick={() => onUpdateSettings({ glass: { ...DEFAULT_GLASS } })}
               >
-                Reset Defaults
+                {l('Reset Defaults', 'Ripristina Default')}
               </button>
             </div>
+
+            {/* Live Fake-Chat Preview Card (parity with Android layout_fake_chat_preview.xml) */}
+            <div className="glass-preview-stage" style={{ backdropFilter: `blur(${g.bgBlurRadius}px)` }}>
+              <div
+                className="glass-preview-toolbar"
+                style={{ background: `rgba(17, 24, 39, ${previewToolbarAlpha})` }}
+              >
+                <span>Alice · E2EE</span>
+                <span style={{ opacity: 0.75, fontSize: 10.5 }}>● Online</span>
+              </div>
+              <div className="glass-preview-messages">
+                <div
+                  className="glass-preview-bubble in"
+                  style={{
+                    background: `rgba(30, 41, 59, ${previewBubbleAlpha})`,
+                    border: previewBorder,
+                  }}
+                >
+                  {l('Hey! Glass looks clean ✨', 'Ehi! Che bella questa trasparenza ✨')}
+                </div>
+                <div
+                  className="glass-preview-bubble out"
+                  style={{
+                    background: `rgba(174, 198, 255, ${previewBubbleAlpha})`,
+                    border: previewBorder,
+                  }}
+                >
+                  {l('100% live preview!', 'Anteprima in tempo reale!')}
+                </div>
+              </div>
+              <div
+                className="glass-preview-input"
+                style={{ background: `rgba(15, 23, 42, ${previewInputAlpha})` }}
+              >
+                {l('Type a message...', 'Scrivi un messaggio...')}
+              </div>
+            </div>
+
             {([
-              ['bgBlurRadius', 'Background Blur', 0, 30, 'px'],
-              ['homeCardTransparency', 'Home Card Transparency', 0, 90, '%'],
-              ['navBarTransparency', 'Bottom Nav Transparency', 0, 90, '%'],
-              ['chatInputTransparency', 'Chat Input Transparency', 0, 90, '%'],
-              ['toolbarTransparency', 'Toolbar Transparency', 0, 100, '%'],
-              ['chatCardTransparency', 'Message Bubble Transparency', 0, 70, '%'],
-              ['chatCardReflection', 'Glass Edge Reflection', 0, 100, '%'],
-              ['chatCardStrokeWidth', 'Bubble Border Width', 0, 4, 'px'],
+              ['bgBlurRadius', l('Background Blur', 'Sfocatura sfondo'), 0, 30, 'px'],
+              ['homeCardTransparency', l('Home Card Transparency', 'Trasparenza card home'), 0, 90, '%'],
+              ['navBarTransparency', l('Bottom Nav Transparency', 'Trasparenza barra inferiore'), 0, 90, '%'],
+              ['chatInputTransparency', l('Chat Input Transparency', 'Trasparenza barra scrittura'), 0, 90, '%'],
+              ['toolbarTransparency', l('Toolbar Transparency', 'Trasparenza barra superiore'), 0, 100, '%'],
+              ['chatCardTransparency', l('Message Bubble Transparency', 'Trasparenza fumetti chat'), 0, 70, '%'],
+              ['chatCardReflection', l('Glass Edge Reflection', 'Riflesso bordo vetro'), 0, 100, '%'],
+              ['chatCardStrokeWidth', l('Bubble Border Width', 'Spessore bordo fumetti'), 0, 4, 'px'],
             ] as const).map(([key, label, min, max, unit]) => (
               <div key={key} className="field-group">
                 <div className="flex justify-between" style={{ fontSize: 12 }}>
@@ -446,17 +709,24 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       {section === 'audio' && (
         <div className="flex-col gap-3">
           <div className="section-card flex-col gap-2">
-            <div className="field-label">Notifications</div>
+            <div className="field-label">{l('Notifications', 'Notifiche')}</div>
             {renderSwitch(
               settings.notifications.enableDesktopNotifications,
-              () =>
+              () => {
+                const next = !settings.notifications.enableDesktopNotifications;
                 onUpdateSettings({
                   notifications: {
                     ...settings.notifications,
-                    enableDesktopNotifications: !settings.notifications.enableDesktopNotifications,
+                    enableDesktopNotifications: next,
                   },
-                }),
-              'Desktop Notifications',
+                });
+                if (next && onRequestNotificationPermission) {
+                  void onRequestNotificationPermission().then((perm) =>
+                    showNotice(`${l('Notification permission', 'Permesso notifiche')}: ${perm}`),
+                  );
+                }
+              },
+              l('Desktop Notifications', 'Notifiche desktop'),
             )}
             {renderSwitch(
               settings.notifications.showNotificationContent,
@@ -467,12 +737,24 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     showNotificationContent: !settings.notifications.showNotificationContent,
                   },
                 }),
-              'Show message preview in notifications',
-              'Off by default for privacy ("Encrypted message").',
+              t('notification_show_content_title'),
+              l('Off by default for privacy ("Encrypted message").', 'Disattivato per privacy ("Messaggio cifrato").'),
+            )}
+            {renderSwitch(
+              settings.notifications.respectSilentMode,
+              () =>
+                onUpdateSettings({
+                  notifications: {
+                    ...settings.notifications,
+                    respectSilentMode: !settings.notifications.respectSilentMode,
+                  },
+                }),
+              t('notification_respect_dnd_title'),
+              l('Skip audio mention alarm when muted or focused.', 'Non riprodurre allarme sonoro se in silenzioso.'),
             )}
             <div className="field-group">
               <div className="flex justify-between" style={{ fontSize: 12 }}>
-                <span>Mention chime duration</span>
+                <span>{l('Mention chime duration', 'Durata suono menzione (@)')}</span>
                 <span className="mono">{settings.notifications.mentionSoundDurationSec}s</span>
               </div>
               <input
@@ -494,28 +776,117 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           </div>
 
           <div className="section-card flex-col gap-2">
-            <div className="field-label flex items-center gap-1"><Mic size={13} /> Audio Transcription & AI</div>
-            <select
-              className="select"
-              value={settings.transcriptionModel}
-              onChange={(e) => onUpdateSettings({ transcriptionModel: e.target.value as TranscriptionModelId })}
-            >
-              <option value="vosk">Vosk IT (~45 MB tier)</option>
-              <option value="whisper">Whisper Base (~148 MB tier)</option>
-              <option value="whisper_small_q5">Whisper Small Q5 (Recommended)</option>
-              <option value="whisper_small_q8">Whisper Small Q8</option>
-              <option value="whisper_small">Whisper Small Full</option>
-              <option value="whisper_turbo_q5">Whisper Large v3 Turbo Q5</option>
-              <option value="hybrid">Hybrid (Vosk + Whisper)</option>
-            </select>
+            <div className="field-label flex items-center gap-1">
+              <Mic size={13} /> {l('Audio Transcription & AI', 'Trascrizione Audio e AI')}
+            </div>
+
+            {isNeuralModelDownloadSupported() ? (
+              <>
+                <select
+                  className="select"
+                  value={settings.transcriptionModel}
+                  onChange={(e) => onUpdateSettings({ transcriptionModel: e.target.value as TranscriptionModelId })}
+                >
+                  <option value="vosk">{l('Vosk IT (~45 MB tier)', 'Vosk IT (~45 MB)')}</option>
+                  <option value="whisper">{l('Whisper Base (~148 MB tier)', 'Whisper Base (~148 MB)')}</option>
+                  <option value="whisper_small_q5">{l('Whisper Small Q5 (Recommended)', 'Whisper Small Q5 (Consigliato)')}</option>
+                  <option value="whisper_small_q8">Whisper Small Q8</option>
+                  <option value="whisper_small">{l('Whisper Small Full', 'Whisper Small Completo')}</option>
+                  <option value="whisper_turbo_q5">Whisper Large v3 Turbo Q5</option>
+                  <option value="hybrid">{l('Hybrid (Vosk + Whisper)', 'Ibrido (Vosk + Whisper)')}</option>
+                </select>
+
+                {transcriptionManager && (
+                  <div className="flex-col gap-2" style={{ padding: '8px 10px', borderRadius: 12, background: 'var(--color-surface-high)' }}>
+                    <div className="flex items-center justify-between gap-2" style={{ fontSize: 12 }}>
+                      <span>{l('Local model cache', 'Cache modello locale')}</span>
+                      <span className="mono">
+                        {transcriptionManager.cachedBytes ? formatBytes(transcriptionManager.cachedBytes) : '0 B'}
+                      </span>
+                    </div>
+                    {transcriptionManager.downloading && (
+                      <div className="update-progress-track">
+                        <div className="update-progress-fill" style={{ width: `${Math.round(transcriptionManager.downloadProgress ?? 0)}%` }} />
+                      </div>
+                    )}
+                    <div className="flex gap-2">
+                      {transcriptionManager.onDownloadModel && (
+                        <button
+                          type="button"
+                          className="btn btn-tonal btn-sm"
+                          style={{ flex: 1 }}
+                          disabled={transcriptionManager.downloading}
+                          onClick={() => void transcriptionManager.onDownloadModel?.(settings.transcriptionModel)}
+                        >
+                          {transcriptionManager.downloading ? <Loader2 size={14} className="spin" /> : <Download size={14} />}
+                          {transcriptionManager.downloadedModels?.[settings.transcriptionModel]
+                            ? l('Re-download Model', 'Riscarica modello')
+                            : l('Download Model', 'Scarica modello')}
+                        </button>
+                      )}
+                      {transcriptionManager.onDeleteModel && (
+                        <button
+                          type="button"
+                          className="btn btn-danger btn-sm"
+                          disabled={transcriptionManager.downloading}
+                          onClick={() => void transcriptionManager.onDeleteModel?.(settings.transcriptionModel)}
+                        >
+                          <Trash2 size={14} /> {l('Delete', 'Elimina')}
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                )}
+              </>
+            ) : (
+              <div
+                className="flex-col gap-2"
+                style={{
+                  padding: '10px 12px',
+                  borderRadius: 12,
+                  background: 'var(--color-surface-high)',
+                  fontSize: 12,
+                  lineHeight: 1.5,
+                  color: 'var(--color-on-surface-variant)',
+                }}
+              >
+                <div className="flex items-center justify-between gap-2" style={{ flexWrap: 'wrap' }}>
+                  <strong style={{ color: 'var(--color-on-surface)' }}>
+                    {l('Offline Whisper WASM not bundled', 'Motore Whisper WASM offline non incluso')}
+                  </strong>
+                  <span className={`badge ${isWebSpeechSupported() ? 'badge-verified' : 'badge-unverified'}`}>
+                    {isWebSpeechSupported()
+                      ? l('Live Dictation available', 'Dettatura Live disponibile')
+                      : l('Manual transcript mode', 'Modalità trascrizione manuale')}
+                  </span>
+                </div>
+                <div>
+                  {l(
+                    'To preserve strict Content-Security-Policy headers and fast loading without COOP/COEP restrictions, offline neural models are disabled in the browser build. Use Live Dictation (Web Speech API) or add/edit transcripts manually directly on any voice note.',
+                    'Per mantenere una Content-Security-Policy rigorosa e caricamento rapido senza vincoli COOP/COEP, i modelli neurali offline sono disabilitati nella versione web. Puoi usare la Dettatura Live (Web Speech API) oppure aggiungere/modificare la trascrizione manualmente direttamente su ogni vocale.',
+                  )}
+                </div>
+                {transcriptionManager && (transcriptionManager.cachedBytes ?? 0) > 0 && transcriptionManager.onDeleteModel && (
+                  <button
+                    type="button"
+                    className="btn btn-danger btn-sm"
+                    style={{ alignSelf: 'flex-start' }}
+                    onClick={() => void transcriptionManager.onDeleteModel?.(settings.transcriptionModel)}
+                  >
+                    <Trash2 size={14} /> {l('Clear old cached model', 'Rimuovi vecchia cache modello')} ({formatBytes(transcriptionManager.cachedBytes ?? 0)})
+                  </button>
+                )}
+              </div>
+            )}
+
             {renderSwitch(
               settings.allowWebSpeechFallback,
               () => onUpdateSettings({ allowWebSpeechFallback: !settings.allowWebSpeechFallback }),
-              'Allow Web Speech API fallback',
-              'Warning: may route audio through browser vendor servers.',
+              l('Allow Web Speech API fallback', 'Consenti fallback Web Speech API'),
+              l('Warning: may route audio through browser vendor servers.', 'Attenzione: può inviare audio ai server del produttore del browser.'),
             )}
             <div className="field-group">
-              <label className="field-label">Default Pollinations AI Model</label>
+              <label className="field-label">{l('Default Pollinations AI Model', 'Modello AI Pollinations predefinito')}</label>
               <select
                 className="select"
                 value={settings.pollinationsModel}
@@ -538,7 +909,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       {section === 'system' && (
         <div className="flex-col gap-3">
           <div className="section-card flex-col gap-2">
-            <label className="field-label">Proxy / Backend Server URL</label>
+            <label className="field-label">{l('Proxy / Backend Server URL', 'URL Server Backend / Proxy')}</label>
             <div className="flex gap-2">
               <input
                 type="text"
@@ -552,10 +923,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 className="btn btn-primary btn-sm"
                 onClick={() => {
                   onChangeBackendUrl(serverDraft.trim() || DEFAULT_BACKEND_URL);
-                  showNotice('Server URL saved.');
+                  showNotice(l('Server URL saved.', 'URL server salvato.'));
                 }}
               >
-                Save
+                {l('Save', 'Salva')}
               </button>
             </div>
             <div style={{ fontSize: 11.5, color: 'var(--color-on-surface-variant)' }}>
@@ -566,15 +937,68 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             </div>
           </div>
 
+          <div className="section-card flex-col gap-2">
+            <div className="field-label">{l('Updates & Beta Program', 'Aggiornamenti e Programma Beta')}</div>
+            {renderSwitch(
+              settings.isBetaChannel,
+              () => {
+                const next = !settings.isBetaChannel;
+                if (onToggleBetaProgram) {
+                  void onToggleBetaProgram(next).then(() =>
+                    showNotice(next ? l('Enrolled in Beta channel.', 'Iscritto al canale Beta.') : l('Switched to Stable channel.', 'Passato al canale Stabile.')),
+                  );
+                } else {
+                  onUpdateSettings({ isBetaChannel: next });
+                }
+              },
+              t('beta_enroll_title'),
+              l('Receive early multi-device & E2EE features before stable rollout.', 'Ricevi in anticipo le novità multi-dispositivo ed E2EE.'),
+            )}
+            <div className="flex gap-2" style={{ flexWrap: 'wrap' }}>
+              {onCheckPwaUpdate && (
+                <button
+                  type="button"
+                  className="btn btn-tonal btn-sm"
+                  disabled={checkingUpdate}
+                  onClick={() => {
+                    setCheckingUpdate(true);
+                    void onCheckPwaUpdate()
+                      .then(() => showNotice(l('Checked for updates.', 'Verifica aggiornamenti completata.')))
+                      .finally(() => setCheckingUpdate(false));
+                  }}
+                >
+                  <RefreshCw size={14} className={checkingUpdate ? 'spin' : undefined} />
+                  {l('Check Update', 'Controlla aggiornamenti')}
+                </button>
+              )}
+              {pwaUpdateReady && onApplyPwaUpdate && (
+                <button type="button" className="btn btn-primary btn-sm" onClick={onApplyPwaUpdate}>
+                  <Download size={14} /> {l('Apply PWA Update', 'Applica aggiornamento PWA')}
+                </button>
+              )}
+              {canInstallPwa && onInstallPwa && (
+                <button type="button" className="btn btn-secondary btn-sm" onClick={onInstallPwa}>
+                  <Download size={14} /> {l('Install App', 'Installa App')}
+                </button>
+              )}
+            </div>
+          </div>
+
           <div className="grouped-card">
+            {onOpenDiagnostics && (
+              <button type="button" className="grouped-row" onClick={() => { onClose(); onOpenDiagnostics(); }}>
+                <div className="grouped-row-icon"><Activity size={17} /></div>
+                <div className="grouped-row-text"><div className="grouped-row-title">{l('Web Diagnostics', 'Diagnostica Web')}</div></div>
+              </button>
+            )}
             <button type="button" className="grouped-row" onClick={onOpenChangelog}>
-              <div className="grouped-row-text"><div className="grouped-row-title">What's New & Changelog</div></div>
+              <div className="grouped-row-text"><div className="grouped-row-title">{l("What's New & Changelog", 'Novità e Changelog')}</div></div>
             </button>
             <button type="button" className="grouped-row" onClick={onOpenBugReport}>
-              <div className="grouped-row-text"><div className="grouped-row-title">Report a Problem / Suggest</div></div>
+              <div className="grouped-row-text"><div className="grouped-row-title">{l('Report a Problem / Suggest', 'Segnala un problema / Idea')}</div></div>
             </button>
             <button type="button" className="grouped-row" onClick={onClearCache}>
-              <div className="grouped-row-text"><div className="grouped-row-title">Clear Encrypted Media Cache</div></div>
+              <div className="grouped-row-text"><div className="grouped-row-title">{l('Clear Encrypted Media Cache', 'Svuota cache media cifrati')}</div></div>
             </button>
           </div>
 

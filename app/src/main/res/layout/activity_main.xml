@@ -294,6 +294,8 @@
                     <TextView android:id="@+id/btn_set_security" android:layout_width="match_parent" android:layout_height="wrap_content" android:text="@string/settings_account_privacy_security" android:drawablePadding="16dp" app:drawableStartCompat="@drawable/ic_lock" app:drawableTint="?attr/colorOnSurface" android:padding="16dp" android:background="?attr/selectableItemBackground" android:textAppearance="?attr/textAppearanceBodyLarge"/>
                     <View android:layout_width="match_parent" android:layout_height="1dp" android:background="?attr/colorOutlineVariant" android:alpha="0.3"/>
                     <TextView android:id="@+id/btn_set_biometric" android:layout_width="match_parent" android:layout_height="wrap_content" android:text="@string/settings_biometric_login" android:drawablePadding="16dp" app:drawableStartCompat="@drawable/ic_fingerprint" app:drawableTint="?attr/colorOnSurface" android:padding="16dp" android:background="?attr/selectableItemBackground" android:textAppearance="?attr/textAppearanceBodyLarge"/>
+                    <View android:layout_width="match_parent" android:layout_height="1dp" android:background="?attr/colorOutlineVariant" android:alpha="0.3"/>
+                    <TextView android:id="@+id/btn_set_linked_devices" android:layout_width="match_parent" android:layout_height="wrap_content" android:text="@string/linked_devices_title" android:drawablePadding="16dp" app:drawableStartCompat="@drawable/ic_qr_code" app:drawableTint="?attr/colorOnSurface" android:padding="16dp" android:background="?attr/selectableItemBackground" android:textAppearance="?attr/textAppearanceBodyLarge"/>
                 </LinearLayout>
             </com.google.android.material.card.MaterialCardView>
 

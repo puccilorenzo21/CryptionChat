@@ -1,7 +1,7 @@
-﻿/**
+/**
  * At-rest Encrypted Storage Cipher (`StorageCipherRecord`), `dr_vault` helpers,
  * PanicHelper SHA-256 / PBKDF2 hashing, and DeviceUtils persistent web device ID.
- * Strictly aligned with `SPEC-CRYPTO.md` Â§6.2â€“6.3.
+ * Strictly aligned with `SPEC-CRYPTO.md` §6.2–6.3.
  */
 
 import {
@@ -258,7 +258,7 @@ export async function verifyPanicCode(
 
 /**
  * Android-compatible `DeviceUtils` salted hardware ID hash:
- * `sha256Hex("${rawPersistentDeviceId}YOUR_STATIC_HARDWARE_SALT")`
+ * `sha256Hex("${rawPersistentDeviceId}_YOUR_STATIC_HARDWARE_SALT_")`
  */
 export async function computeDeviceIdHash(rawPersistentDeviceId: string): Promise<string> {
   return sha256Hex(`${rawPersistentDeviceId}${CRYPTO_CONSTANTS.DEVICE_ID_SALT}`);

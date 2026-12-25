@@ -27,7 +27,7 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
   onToggleSpeaker,
 }) => {
   const [elapsedSec, setElapsedSec] = useState(0);
-  const { t } = useI18n();
+  const { t, l } = useI18n();
 
   useEffect(() => {
     if (callState.status !== 'connected' || !callState.connectedAt) {
@@ -49,20 +49,20 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
   const statusText =
     callState.statusLabel ||
     (callState.status === 'ringing_incoming'
-      ? 'Incoming encrypted call...'
+      ? l('Incoming encrypted call...', 'Chiamata crittografata in arrivo...')
       : callState.status === 'ringing_outgoing'
-        ? 'Ringing...'
+        ? l('Ringing...', 'Squillando...')
         : callState.status === 'deriving_keys'
-          ? 'Deriving E2EE keys...'
+          ? l('Deriving E2EE keys...', 'Derivazione chiavi E2EE...')
           : callState.status === 'connecting'
-            ? 'Connecting...'
+            ? l('Connecting...', 'Connessione...')
             : callState.status === 'reconnecting'
-              ? 'Reconnecting...'
+              ? l('Reconnecting...', 'Riconnessione...')
               : callState.status === 'failed'
-                ? callState.error || 'Call failed'
+                ? callState.error || l('Call failed', 'Chiamata fallita')
                 : callState.status === 'ended'
-                  ? 'Call ended'
-                  : 'Connected');
+                  ? l('Call ended', 'Chiamata terminata')
+                  : l('Connected', 'Connesso'));
 
   return (
     <div className="call-overlay" role="dialog" aria-modal="true">
@@ -78,10 +78,10 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
 
       <div className="call-content">
         <div className={`call-avatar-ring ${isRingingIn || callState.status === 'ringing_outgoing' ? 'ringing' : ''}`}>
-          <Avatar name={callState.peerUsername || 'Contact'} url={callState.peerAvatarUrl} size={148} />
+          <Avatar name={callState.peerUsername || l('Contact', 'Contatto')} url={callState.peerAvatarUrl} size={148} />
         </div>
 
-        <h1 style={{ margin: '8px 0 0', fontSize: 30, fontWeight: 700 }}>{callState.peerUsername || 'Unknown'}</h1>
+        <h1 style={{ margin: '8px 0 0', fontSize: 30, fontWeight: 700 }}>{callState.peerUsername || l('Unknown', 'Sconosciuto')}</h1>
         <div style={{ fontSize: 15, color: 'rgba(255,255,255,0.82)' }}>{statusText}</div>
 
         {isActive && (
@@ -116,7 +116,7 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
             type="button"
             className={`call-ctrl-btn ${callState.isMuted ? 'active' : ''}`}
             onClick={onToggleMute}
-            aria-label={callState.isMuted ? 'Unmute' : 'Mute'}
+            aria-label={callState.isMuted ? l('Unmute', 'Attiva microfono') : l('Mute', 'Muta microfono')}
           >
             {callState.isMuted ? <MicOff size={26} /> : <Mic size={26} />}
           </button>
@@ -124,7 +124,7 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
             type="button"
             className={`call-ctrl-btn ${callState.isSpeakerOn ? 'active' : ''}`}
             onClick={onToggleSpeaker}
-            aria-label="Speaker"
+            aria-label={l('Speaker', 'Altoparlante')}
           >
             {callState.isSpeakerOn ? <Volume2 size={26} /> : <VolumeX size={26} />}
           </button>
@@ -139,18 +139,18 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
           >
             {outputDevices.map((d) => (
               <option key={d.deviceId} value={d.deviceId}>
-                {d.label || `Speaker ${d.deviceId.slice(0, 6)}`}
+                {d.label || `${l('Speaker', 'Uscita audio')} ${d.deviceId.slice(0, 6)}`}
               </option>
             ))}
           </select>
         )}
 
         <div className="flex items-center gap-6">
-          <button type="button" className="call-action-fab end" onClick={onEnd} aria-label="End call">
+          <button type="button" className="call-action-fab end" onClick={onEnd} aria-label={l('End call', 'Termina chiamata')}>
             <PhoneOff size={30} />
           </button>
           {isRingingIn && (
-            <button type="button" className="call-action-fab answer" onClick={onAnswer} aria-label="Answer call">
+            <button type="button" className="call-action-fab answer" onClick={onAnswer} aria-label={l('Answer call', 'Rispondi')}>
               <Phone size={30} />
             </button>
           )}

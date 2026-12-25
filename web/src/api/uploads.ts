@@ -6,7 +6,7 @@
 
 import type { ApiResponse, FileMetadataV2, MessageType } from '../types';
 import { ApiError } from './client';
-import { api, type CryptionChatApi } from './endpoints';
+import { api, type CryptionChatApi, type SendMessageResponseData } from './endpoints';
 import { getMediaCache, saveMediaCache } from '../storage/indexedDb';
 
 const DOWNLOAD_MAX_RETRIES = 6;
@@ -14,8 +14,14 @@ const DOWNLOAD_VIEW_ONCE_RETRIES = 3;
 const MIN_ENCRYPTED_FILE_BYTES = 16;
 
 export interface FileCryptoHooks {
-  /** Encrypt metadata JSON string via DR1 / SK1 / GCM1. */
+  /** Encrypt metadata JSON string via DR1 / SK1 / SK2 / GCM1. */
   encryptMetadata: (metadataJson: string) => Promise<string>;
+  /** Optional multi-device fan-out hook returning `envelopes_json` & `expected_devices`. */
+  encryptMetadataEnvelopes?: (metadataJson: string) => Promise<{
+    primaryEnvelope: string;
+    envelopesJson?: string;
+    expectedDevices?: string[];
+  }>;
   /** Encrypt raw attachment bytes (typically `CTR2` chunked Encrypt-then-MAC). */
   encryptStream: (plainBytes: Uint8Array, fileKeyHex: string, fileIvHex: string) => Promise<Uint8Array>;
 }
@@ -85,6 +91,7 @@ export interface SendEncryptedFileOptions {
   replyToMessageId?: number | null;
   isViewOnce?: boolean;
   mentionedUserIds?: number[];
+  clientMsgId?: string;
   /** Optional local cache key (e.g. `local_<clientId>`) to store self-sent bytes immediately. */
   localCacheKey?: string;
   /** Group key/iv used only for legacy E2EE v1 chats. */
@@ -96,7 +103,7 @@ export interface SendEncryptedFileOptions {
 }
 
 export interface SendEncryptedFileResult {
-  response: ApiResponse<null>;
+  response: ApiResponse<SendMessageResponseData>;
   metadata: FileMetadataV2;
   encryptedMetadata: string;
   cacheKey: string | null;
@@ -196,7 +203,21 @@ export async function sendEncryptedFile(
     msg_type: logicalType,
   };
 
-  const encryptedMetadata = await options.cryptoHooks.encryptMetadata(JSON.stringify(metadata));
+  const metaJson = JSON.stringify(metadata);
+  let encryptedMetadata: string;
+  let envelopesJson: string | undefined;
+  let expectedDevices: string | undefined;
+  if (options.cryptoHooks.encryptMetadataEnvelopes) {
+    const fanout = await options.cryptoHooks.encryptMetadataEnvelopes(metaJson);
+    encryptedMetadata = fanout.primaryEnvelope;
+    envelopesJson = fanout.envelopesJson;
+    expectedDevices =
+      fanout.expectedDevices && fanout.expectedDevices.length > 0
+        ? fanout.expectedDevices.join(',')
+        : undefined;
+  } else {
+    encryptedMetadata = await options.cryptoHooks.encryptMetadata(metaJson);
+  }
   const encryptedBytes = await options.cryptoHooks.encryptStream(plainBytes, fileKeyHex, fileIvHex);
   const encryptedCopy = new Uint8Array(encryptedBytes.byteLength);
   encryptedCopy.set(encryptedBytes);
@@ -209,6 +230,9 @@ export async function sendEncryptedFile(
     user_id: options.userId,
     group_id: options.groupId,
     encrypted_metadata: encryptedMetadata,
+    envelopes_json: envelopesJson,
+    client_msg_id: options.clientMsgId,
+    expected_devices: expectedDevices,
     encrypted_file: encryptedBlob,
     message_type: wireMessageType,
     reply_to_message_id: options.replyToMessageId,

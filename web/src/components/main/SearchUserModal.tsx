@@ -3,6 +3,7 @@ import { Loader2, Search } from 'lucide-react';
 import type { SearchUserResult } from '../../types';
 import { Avatar } from '../common/Avatar';
 import { Modal } from '../common/Modal';
+import { useI18n } from '../common/i18n';
 
 interface SearchUserModalProps {
   open: boolean;
@@ -19,8 +20,8 @@ export const SearchUserModal: React.FC<SearchUserModalProps> = ({
   onSearch,
   onSelectUser,
   onCheckPanicCode,
-  isItalian = false,
 }) => {
+  const { l } = useI18n();
   const [query, setQuery] = useState('');
   const [results, setResults] = useState<SearchUserResult[]>([]);
   const [loading, setLoading] = useState(false);
@@ -62,7 +63,7 @@ export const SearchUserModal: React.FC<SearchUserModalProps> = ({
   };
 
   return (
-    <Modal open={open} onClose={onClose} title={isItalian ? 'Cerca Utenti' : 'Search Users'} size="sm">
+    <Modal open={open} onClose={onClose} title={l('Search Users', 'Cerca Utenti')} size="sm">
       <form onSubmit={handleSubmit} className="input-with-icon input-with-icon-left" style={{ marginBottom: 14 }}>
         <Search size={16} className="input-leading" />
         <input
@@ -71,7 +72,7 @@ export const SearchUserModal: React.FC<SearchUserModalProps> = ({
           autoFocus
           value={query}
           onChange={(e) => setQuery(e.target.value)}
-          placeholder={isItalian ? 'Cerca username...' : 'Search username...'}
+          placeholder={l('Search username...', 'Cerca username...')}
         />
       </form>
 
@@ -106,7 +107,7 @@ export const SearchUserModal: React.FC<SearchUserModalProps> = ({
 
       {!loading && query.trim() && results.length === 0 && (
         <div style={{ textAlign: 'center', padding: 24, color: 'var(--color-on-surface-variant)' }}>
-          {isItalian ? 'Nessun utente trovato' : 'No users found'}
+          {l('No users found', 'Nessun utente trovato')}
         </div>
       )}
     </Modal>

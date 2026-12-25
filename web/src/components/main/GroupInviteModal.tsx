@@ -2,6 +2,7 @@ import React, { useEffect, useState } from 'react';
 import QRCode from 'qrcode';
 import { Copy, RefreshCw } from 'lucide-react';
 import { Modal } from '../common/Modal';
+import { useI18n } from '../common/i18n';
 
 interface GroupInviteModalProps {
   open: boolean;
@@ -20,6 +21,7 @@ export const GroupInviteModal: React.FC<GroupInviteModalProps> = ({
   onCreateOneTimeInvite,
   onCopy,
 }) => {
+  const { l } = useI18n();
   const [oneTimeCode, setOneTimeCode] = useState<string | null>(null);
   const [mode, setMode] = useState<'permanent' | 'onetime'>('permanent');
   const [qrUrl, setQrUrl] = useState<string | null>(null);
@@ -57,7 +59,7 @@ export const GroupInviteModal: React.FC<GroupInviteModalProps> = ({
   };
 
   return (
-    <Modal open={open} onClose={onClose} title={`Invite to ${groupName}`} size="sm">
+    <Modal open={open} onClose={onClose} title={l(`Invite to ${groupName}`, `Invita in ${groupName}`)} size="sm">
       <div className="flex-col items-center gap-4" style={{ textAlign: 'center' }}>
         <div className="flex gap-2">
           <button
@@ -66,20 +68,20 @@ export const GroupInviteModal: React.FC<GroupInviteModalProps> = ({
             onClick={() => setMode('permanent')}
             disabled={!permanentCode}
           >
-            Permanent Code
+            {l('Permanent Code', 'Codice Permanente')}
           </button>
           <button
             type="button"
             className={`chip ${mode === 'onetime' ? 'active' : ''}`}
             onClick={() => (oneTimeCode ? setMode('onetime') : void generateOneTime())}
           >
-            One-Time (24h)
+            {l('One-Time (24h)', 'Monouso (24h)')}
           </button>
         </div>
 
         {qrUrl && (
           <div style={{ padding: 12, borderRadius: 16, background: '#FFFFFF', display: 'inline-flex' }}>
-            <img src={qrUrl} alt="Invite QR" style={{ width: 184, height: 184 }} />
+            <img src={qrUrl} alt={l('Invite QR', 'QR invito')} style={{ width: 184, height: 184 }} />
           </div>
         )}
 
@@ -88,21 +90,24 @@ export const GroupInviteModal: React.FC<GroupInviteModalProps> = ({
             <div className="section-card flex items-center justify-between gap-2" style={{ marginBottom: 0 }}>
               <span className="mono truncate" style={{ fontSize: 16, fontWeight: 700 }}>{activeCode}</span>
               <button type="button" className="btn btn-tonal btn-sm" onClick={() => copyText(activeCode)}>
-                <Copy size={14} /> Code
+                <Copy size={14} /> {l('Code', 'Codice')}
               </button>
             </div>
             <button type="button" className="btn btn-outlined w-full" onClick={() => copyText(shareLink)}>
-              <Copy size={15} /> Copy Invite Link
+              <Copy size={15} /> {l('Copy Invite Link', 'Copia link invito')}
             </button>
           </div>
         ) : (
           <div style={{ fontSize: 13, color: 'var(--color-on-surface-variant)' }}>
-            Admin permissions required to view or generate invite codes.
+            {l(
+              'Admin permissions required to view or generate invite codes.',
+              'Servono permessi admin per vedere o generare codici invito.',
+            )}
           </div>
         )}
 
         <button type="button" className="btn btn-primary w-full" onClick={() => void generateOneTime()} disabled={busy}>
-          <RefreshCw size={15} className={busy ? 'spin' : undefined} /> Generate New 24h Invite
+          <RefreshCw size={15} className={busy ? 'spin' : undefined} /> {l('Generate New 24h Invite', 'Genera nuovo invito 24h')}
         </button>
       </div>
     </Modal>

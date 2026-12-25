@@ -193,7 +193,7 @@ object EncryptionHelper {
         if (value.startsWith(DoubleRatchetHelper.DR_PREFIX)) {
             return DoubleRatchetHelper.decryptMessage(keyHex, value)
         }
-        if (value.startsWith(SenderKeyHelper.SK_PREFIX)) {
+        if (value.startsWith(SenderKeyHelper.SK_PREFIX) || value.startsWith(SenderKeyHelper.SK2_PREFIX)) {
             return SenderKeyHelper.decryptGroupMessage(value)
         }
 

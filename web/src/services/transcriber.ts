@@ -81,6 +81,162 @@ interface SpeechRecognitionLike {
 }
 
 const LEGACY_TRANSCRIPTS_STORAGE_KEY = 'cc_transcripts_v1';
+const TRANSCRIPTION_MODEL_CACHE_NAME = 'cryptionchat-whisper-models-v1';
+
+export interface TranscriptionModelDescriptor {
+  id: TranscriptionModelId;
+  label: string;
+  sizeMb: number;
+  url: string;
+  accuracy: string;
+  speed: string;
+  /** True only when a compatible local WASM inference engine is registered. */
+  runtimeSupported?: boolean;
+}
+
+export const TRANSCRIPTION_MODEL_CATALOG: ReadonlyArray<TranscriptionModelDescriptor> = [
+  {
+    id: 'vosk',
+    label: 'Vosk Small IT',
+    sizeMb: 45,
+    url: 'https://alphacephei.com/vosk/models/vosk-model-small-it-0.22.zip',
+    accuracy: '2/5',
+    speed: '5/5',
+  },
+  {
+    id: 'whisper',
+    label: 'Whisper Base',
+    sizeMb: 148,
+    url: 'https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base.bin',
+    accuracy: '3/5',
+    speed: '4/5',
+  },
+  {
+    id: 'whisper_small_q5',
+    label: 'Whisper Small Q5 (Recommended)',
+    sizeMb: 190,
+    url: 'https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-small-q5_1.bin',
+    accuracy: '4/5',
+    speed: '3.5/5',
+  },
+  {
+    id: 'whisper_small_q8',
+    label: 'Whisper Small Q8',
+    sizeMb: 264,
+    url: 'https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-small-q8_0.bin',
+    accuracy: '4.5/5',
+    speed: '2.5/5',
+  },
+  {
+    id: 'whisper_small',
+    label: 'Whisper Small Full',
+    sizeMb: 488,
+    url: 'https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-small.bin',
+    accuracy: '5/5',
+    speed: '1.5/5',
+  },
+  {
+    id: 'whisper_turbo_q5',
+    label: 'Whisper Large-v3-Turbo Q5',
+    sizeMb: 547,
+    url: 'https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo-q5_0.bin',
+    accuracy: '5/5',
+    speed: '4/5',
+  },
+  {
+    id: 'hybrid',
+    label: 'Hybrid (Vosk + Whisper Base)',
+    sizeMb: 193,
+    url: 'https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base.bin',
+    accuracy: '3.5/5',
+    speed: '3/5',
+  },
+];
+
+export async function getCachedTranscriptionModelIds(): Promise<Record<string, number>> {
+  const result: Record<string, number> = {};
+  if (typeof caches === 'undefined') return result;
+  try {
+    const cache = await caches.open(TRANSCRIPTION_MODEL_CACHE_NAME);
+    const requests = await cache.keys();
+    for (const req of requests) {
+      const desc = TRANSCRIPTION_MODEL_CATALOG.find((m) => m.url === req.url);
+      const res = await cache.match(req);
+      if (!desc || !res) continue;
+      const lenHeader = res.headers.get('content-length');
+      const size = lenHeader ? Number.parseInt(lenHeader, 10) || desc.sizeMb * 1024 * 1024 : desc.sizeMb * 1024 * 1024;
+      result[desc.id] = size;
+    }
+  } catch {
+    // ignore
+  }
+  return result;
+}
+
+export function isNeuralModelDownloadSupported(): boolean {
+  return voiceTranscriber.hasRegisteredEngine();
+}
+
+export async function downloadTranscriptionModel(
+  modelId: TranscriptionModelId,
+  onProgress?: (percent: number, loadedBytes: number, totalBytes: number) => void,
+  signal?: AbortSignal,
+): Promise<boolean> {
+  // Fail closed when no local WASM/Transformers.js engine is registered to avoid downloading
+  // up to 547 MB into JS memory with no runtime to execute inference.
+  if (!voiceTranscriber.hasRegisteredEngine()) {
+    return false;
+  }
+  const desc = TRANSCRIPTION_MODEL_CATALOG.find((m) => m.id === modelId);
+  if (!desc || typeof caches === 'undefined') return false;
+  try {
+    const res = await fetch(desc.url, { signal });
+    if (!res.ok) return false;
+    const total = Number.parseInt(res.headers.get('content-length') || '0', 10) || desc.sizeMb * 1024 * 1024;
+    // Clone/stream straight into Cache API instead of buffering hundreds of MB in a Uint8Array.
+    const cache = await caches.open(TRANSCRIPTION_MODEL_CACHE_NAME);
+    if (!res.body) {
+      await cache.put(desc.url, res);
+      onProgress?.(100, total, total);
+      return true;
+    }
+    const [cacheStream, progressStream] = res.body.tee();
+    const cacheResponse = new Response(cacheStream, {
+      headers: {
+        'Content-Type': 'application/octet-stream',
+        ...(total > 0 ? { 'Content-Length': String(total) } : {}),
+      },
+    });
+    const reader = progressStream.getReader();
+    let loaded = 0;
+    const progressPromise = (async () => {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (value) {
+          loaded += value.byteLength;
+          onProgress?.(Math.min(100, Math.round((loaded / total) * 100)), loaded, total);
+        }
+      }
+    })();
+    await Promise.all([cache.put(desc.url, cacheResponse), progressPromise]);
+    onProgress?.(100, loaded, loaded);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export async function deleteTranscriptionModel(modelId: TranscriptionModelId): Promise<boolean> {
+  const desc = TRANSCRIPTION_MODEL_CATALOG.find((m) => m.id === modelId);
+  if (!desc || typeof caches === 'undefined') return false;
+  try {
+    const cache = await caches.open(TRANSCRIPTION_MODEL_CACHE_NAME);
+    return await cache.delete(desc.url);
+  } catch {
+    return false;
+  }
+}
 
 function getSpeechRecognitionCtor(): (new () => SpeechRecognitionLike) | null {
   if (typeof window === 'undefined') return null;
@@ -240,11 +396,11 @@ export class VoiceTranscriberService {
 
     const fallbackMsg = options.allowWebSpeechFallback && isWebSpeechSupported()
       ? options.lang === 'it'
-        ? 'Usa la dettatura Web Speech API durante la riproduzione o inserisci la trascrizione manuale.'
-        : 'Use Web Speech dictation while playing or enter a manual transcript.'
+        ? 'Motore neurale offline non disponibile sul browser: usa la dettatura Web Speech o inserisci una trascrizione manuale.'
+        : 'Offline neural engine unavailable in browser: use Web Speech dictation or enter a manual transcript.'
       : options.lang === 'it'
-        ? 'Modello Whisper locale non caricato: aggiungi una trascrizione manuale.'
-        : 'Local Whisper model not loaded: add a manual transcript.';
+        ? 'Motore Whisper offline non ancora integrato sul browser: usa la trascrizione manuale o abilita Web Speech API.'
+        : 'Offline Whisper engine not yet bundled in browser: use a manual transcript or enable Web Speech API.';
 
     options.onProgress?.({ percent: 100, stage: 'Ready' });
     return this.saveTranscript({

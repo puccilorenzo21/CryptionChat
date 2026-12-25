@@ -29,6 +29,7 @@ object SenderKeyHelper {
 
     private const val TAG = "SenderKeyHelper"
     const val SK_PREFIX = "SK1:"
+    const val SK2_PREFIX = "SK2:"
     private const val MAX_SKIP = 64
     private const val MAX_VAULT_RAM_ENTRIES = 256
     private const val MAX_ECDSA_DER_SIG_BYTES = 128
@@ -282,7 +283,8 @@ object SenderKeyHelper {
         @SerializedName("chain_key_b64") var chainKeyB64: String,
         @SerializedName("sig_pub_b64") val sigPubB64: String,
         @SerializedName("sig_priv_b64") val sigPrivB64: String? = null,
-        @SerializedName("skipped_keys") val skippedKeys: MutableMap<String, String> = mutableMapOf()
+        @SerializedName("skipped_keys") val skippedKeys: MutableMap<String, String> = mutableMapOf(),
+        @SerializedName("sender_device_num") val senderDeviceNum: Int = 1
     ) {
         fun deepCopy(): SenderKeyState {
             return SenderKeyState(
@@ -293,7 +295,8 @@ object SenderKeyHelper {
                 chainKeyB64 = chainKeyB64,
                 sigPubB64 = sigPubB64,
                 sigPrivB64 = sigPrivB64,
-                skippedKeys = skippedKeys.toMutableMap()
+                skippedKeys = skippedKeys.toMutableMap(),
+                senderDeviceNum = senderDeviceNum
             )
         }
     }
@@ -306,14 +309,18 @@ object SenderKeyHelper {
         @SerializedName("iteration") val iteration: Int,
         @SerializedName("chain_key_b64") val chainKeyB64: String,
         @SerializedName("sig_pub_b64") val sigPubB64: String,
-        @SerializedName("ik_sig_b64") val ikSigB64: String? = null
+        @SerializedName("ik_sig_b64") val ikSigB64: String? = null,
+        @SerializedName("sender_device_num") val senderDeviceNum: Int? = null,
+        @SerializedName("epoch") val epoch: Int? = null,
+        @SerializedName("sig_b64") val sigB64Compat: String? = null
     )
 
     data class SkEnvelopeHeader(
         val groupId: Int,
         val senderUserId: Int,
         val chainId: Int,
-        val iteration: Int
+        val iteration: Int,
+        val senderDeviceNum: Int = 1
     )
 
     @Volatile
@@ -363,7 +370,8 @@ object SenderKeyHelper {
     private fun encodeB64(bytes: ByteArray): String = Base64.getEncoder().encodeToString(bytes)
     private fun decodeB64(str: String): ByteArray = SafeBase64.decodeStandard(str)
 
-    private fun stateKey(groupId: Int, senderUserId: Int): String = "${groupId}_${senderUserId}"
+    private fun stateKey(groupId: Int, senderUserId: Int, senderDeviceNum: Int = 1): String =
+        if (senderDeviceNum <= 1) "${groupId}_${senderUserId}" else "${groupId}_${senderUserId}_d$senderDeviceNum"
     private fun groupPrefix(groupId: Int): String = "${groupId}_"
     private fun vaultSessionId(groupId: Int): String = "sk_$groupId"
 
@@ -380,6 +388,18 @@ object SenderKeyHelper {
     ): ByteArray =
         "CC-SKD-v1|$groupId|$senderUserId|$chainId|$iteration|$chainKeyB64|$sigPubB64".toByteArray(Charsets.UTF_8)
 
+    private fun buildDistributionSignedDataV2(
+        groupId: Int,
+        senderUserId: Int,
+        senderDeviceNum: Int,
+        epoch: Int,
+        chainId: Int,
+        iteration: Int,
+        chainKeyB64: String,
+        sigPubB64: String
+    ): ByteArray =
+        "CC-SKD-v2|$groupId|$senderUserId|$senderDeviceNum|$epoch|$chainId|$iteration|$chainKeyB64|$sigPubB64".toByteArray(Charsets.UTF_8)
+
     private fun kdfChainKey(chainKey: ByteArray): Pair<ByteArray, ByteArray> {
         val mac = Mac.getInstance("HmacSHA256")
         mac.init(SecretKeySpec(chainKey, "HmacSHA256"))
@@ -395,9 +415,14 @@ object SenderKeyHelper {
         senderUserId: Int,
         chainId: Int,
         iteration: Int,
-        ivB64: String
+        ivB64: String,
+        senderDeviceNum: Int = 1
     ): ByteArray {
-        return "SK1|$groupId|$senderUserId|$chainId|$iteration|$ivB64".toByteArray(Charsets.UTF_8)
+        return if (senderDeviceNum <= 1) {
+            "SK1|$groupId|$senderUserId|$chainId|$iteration|$ivB64".toByteArray(Charsets.UTF_8)
+        } else {
+            "SK2|$groupId|$senderUserId|$senderDeviceNum|$chainId|$iteration|$ivB64".toByteArray(Charsets.UTF_8)
+        }
     }
 
     private fun buildSignedData(aadBytes: ByteArray, gcmCiphertext: ByteArray): ByteArray {
@@ -429,8 +454,8 @@ object SenderKeyHelper {
         return true
     }
 
-    private fun loadState(groupId: Int, senderUserId: Int): SenderKeyState? {
-        val key = stateKey(groupId, senderUserId)
+    private fun loadState(groupId: Int, senderUserId: Int, senderDeviceNum: Int = 1): SenderKeyState? {
+        val key = stateKey(groupId, senderUserId, senderDeviceNum)
         val json = storage.loadStateJson(key) ?: return null
         val parsed = try {
             gson.fromJson(json, SenderKeyState::class.java)
@@ -442,14 +467,14 @@ object SenderKeyHelper {
             storage.deleteStateJson(key)
             return null
         }
-        return parsed
+        return if (parsed!!.senderDeviceNum <= 0) parsed.copy(senderDeviceNum = senderDeviceNum.coerceAtLeast(1)) else parsed
     }
 
     private fun saveState(state: SenderKeyState) {
-        storage.saveStateJson(stateKey(state.groupId, state.senderUserId), gson.toJson(state))
+        storage.saveStateJson(stateKey(state.groupId, state.senderUserId, state.senderDeviceNum.coerceAtLeast(1)), gson.toJson(state))
     }
 
-    private fun createFreshSenderKey(groupId: Int, myUserId: Int): SenderKeyState {
+    private fun createFreshSenderKey(groupId: Int, myUserId: Int, myDeviceNum: Int = 1): SenderKeyState {
         val sigPair = EcdhHelper.generateKeyPair()
             ?: throw IllegalStateException("Impossibile generare coppia ECDSA per SenderKey")
         val chainKey = ByteArray(32)
@@ -462,54 +487,63 @@ object SenderKeyHelper {
             iteration = 0,
             chainKeyB64 = encodeB64(chainKey),
             sigPubB64 = sigPair.second,
-            sigPrivB64 = sigPair.first
+            sigPrivB64 = sigPair.first,
+            senderDeviceNum = myDeviceNum.coerceAtLeast(1)
         )
         chainKey.fill(0)
         saveState(state)
         return state
     }
 
-    fun hasOwnSenderKey(groupId: Int, myUserId: Int): Boolean {
+    fun hasOwnSenderKey(groupId: Int, myUserId: Int, myDeviceNum: Int = 1): Boolean {
         if (groupId <= 0 || myUserId <= 0) return false
         synchronized(lock) {
-            val existing = loadState(groupId, myUserId)
+            val existing = loadState(groupId, myUserId, myDeviceNum.coerceAtLeast(1))
             return isValidState(existing, requireOwnPrivateKey = true)
         }
     }
 
-    fun getOrCreateMySenderKey(groupId: Int, myUserId: Int): SenderKeyState {
+    fun getOrCreateMySenderKey(groupId: Int, myUserId: Int, myDeviceNum: Int = 1): SenderKeyState {
         require(groupId > 0 && myUserId > 0) { "groupId e myUserId devono essere positivi" }
         synchronized(lock) {
-            val existing = loadState(groupId, myUserId)
+            val effDev = myDeviceNum.coerceAtLeast(1)
+            val existing = loadState(groupId, myUserId, effDev)
             if (isValidState(existing, requireOwnPrivateKey = true)) {
                 return existing!!
             }
-            return createFreshSenderKey(groupId, myUserId)
+            return createFreshSenderKey(groupId, myUserId, effDev)
         }
     }
 
-    fun rotateMySenderKey(groupId: Int, myUserId: Int): SenderKeyState {
+    fun rotateMySenderKey(groupId: Int, myUserId: Int, myDeviceNum: Int = 1): SenderKeyState {
         require(groupId > 0 && myUserId > 0) { "groupId e myUserId devono essere positivi" }
         synchronized(lock) {
-            return createFreshSenderKey(groupId, myUserId)
+            return createFreshSenderKey(groupId, myUserId, myDeviceNum.coerceAtLeast(1))
         }
     }
 
-    fun getMySenderKeyChainId(groupId: Int, myUserId: Int): Int? {
+    fun getMySenderKeyChainId(groupId: Int, myUserId: Int, myDeviceNum: Int = 1): Int? {
         if (groupId <= 0 || myUserId <= 0) return null
         synchronized(lock) {
-            val existing = loadState(groupId, myUserId)
+            val existing = loadState(groupId, myUserId, myDeviceNum.coerceAtLeast(1))
             return if (isValidState(existing, requireOwnPrivateKey = true)) existing!!.chainId else null
         }
     }
 
-    fun exportDistributionJson(groupId: Int, myUserId: Int, myIkSignPrivB64: String? = null): String {
+    fun exportDistributionJson(
+        groupId: Int,
+        myUserId: Int,
+        myIkSignPrivB64: String? = null,
+        myDeviceNum: Int = 1,
+        epoch: Int = 1
+    ): String {
         require(groupId > 0 && myUserId > 0) { "groupId e myUserId devono essere positivi" }
+        val effDev = myDeviceNum.coerceAtLeast(1)
+        val effEpoch = epoch.coerceAtLeast(1)
         synchronized(lock) {
-            val state = getOrCreateMySenderKey(groupId, myUserId)
+            val state = getOrCreateMySenderKey(groupId, myUserId, effDev)
             val ikSig = myIkSignPrivB64?.takeIf { it.isNotBlank() }?.let { priv ->
-                EcdhHelper.signData(
-                    priv,
+                val dataToSign = if (effDev <= 1) {
                     buildDistributionSignedData(
                         groupId = state.groupId,
                         senderUserId = state.senderUserId,
@@ -518,17 +552,31 @@ object SenderKeyHelper {
                         chainKeyB64 = state.chainKeyB64,
                         sigPubB64 = state.sigPubB64
                     )
-                )
+                } else {
+                    buildDistributionSignedDataV2(
+                        groupId = state.groupId,
+                        senderUserId = state.senderUserId,
+                        senderDeviceNum = effDev,
+                        epoch = effEpoch,
+                        chainId = state.chainId,
+                        iteration = state.iteration,
+                        chainKeyB64 = state.chainKeyB64,
+                        sigPubB64 = state.sigPubB64
+                    )
+                }
+                EcdhHelper.signData(priv, dataToSign)
             }
             val dist = SenderKeyDistributionMessage(
-                ver = 1,
+                ver = if (effDev <= 1) 1 else 2,
                 groupId = state.groupId,
                 senderUserId = state.senderUserId,
                 chainId = state.chainId,
                 iteration = state.iteration,
                 chainKeyB64 = state.chainKeyB64,
                 sigPubB64 = state.sigPubB64,
-                ikSigB64 = ikSig
+                ikSigB64 = ikSig,
+                senderDeviceNum = if (effDev <= 1) null else effDev,
+                epoch = if (effDev <= 1) null else effEpoch
             )
             return gson.toJson(dist)
         }
@@ -539,7 +587,9 @@ object SenderKeyHelper {
         expectedGroupId: Int = 0,
         expectedSenderId: Int = 0,
         myUserId: Int = 0,
-        pinnedIkSignPubB64: String? = null
+        pinnedIkSignPubB64: String? = null,
+        expectedSenderDeviceNum: Int = 0,
+        myDeviceNum: Int = 1
     ): Boolean {
         if (json.isBlank()) return false
         val dist = try {
@@ -548,13 +598,16 @@ object SenderKeyHelper {
             return false
         } ?: return false
 
-        if (dist.ver != 1 || dist.groupId <= 0 || dist.senderUserId <= 0 || dist.chainId <= 0 || dist.iteration < 0) {
+        val distDevNum = (dist.senderDeviceNum ?: expectedSenderDeviceNum.takeIf { it > 0 } ?: 1).coerceAtLeast(1)
+        val effMyDevNum = myDeviceNum.coerceAtLeast(1)
+        if ((dist.ver != 1 && dist.ver != 2) || dist.groupId <= 0 || dist.senderUserId <= 0 || dist.chainId <= 0 || dist.iteration < 0) {
             return false
         }
-        // Strict origin binding: prevent cross-group / cross-sender injection and self-key overwrite
+        // Strict origin binding: prevent cross-group / cross-sender / cross-device injection and own-device overwrite
         if (expectedGroupId > 0 && dist.groupId != expectedGroupId) return false
         if (expectedSenderId > 0 && dist.senderUserId != expectedSenderId) return false
-        if (myUserId > 0 && dist.senderUserId == myUserId) return false
+        if (expectedSenderDeviceNum > 0 && distDevNum != expectedSenderDeviceNum) return false
+        if (myUserId > 0 && dist.senderUserId == myUserId && distDevNum == effMyDevNum) return false
 
         val ckBytes = try { decodeB64(dist.chainKeyB64) } catch (_: Exception) { return false }
         if (ckBytes.size != 32) {
@@ -564,33 +617,51 @@ object SenderKeyHelper {
         ckBytes.fill(0)
         if (!isValidEcPublicKey(dist.sigPubB64)) return false
 
-        if (!dist.ikSigB64.isNullOrBlank() && !pinnedIkSignPubB64.isNullOrBlank()) {
-            val sigOk = EcdhHelper.verifySignature(
-                pubB64 = pinnedIkSignPubB64,
-                dataBytes = buildDistributionSignedData(
+        val sigB64 = dist.ikSigB64?.takeIf { it.isNotBlank() } ?: dist.sigB64Compat?.takeIf { it.isNotBlank() }
+        val requiresSignature = (dist.ver == 2 || distDevNum > 1)
+        if (requiresSignature && (sigB64 == null || pinnedIkSignPubB64.isNullOrBlank())) {
+            logError("Firma IK_sign mancante su SenderKeyDistribution v2 group=${dist.groupId} sender=${dist.senderUserId} dev=$distDevNum")
+            return false
+        }
+        if (sigB64 != null && !pinnedIkSignPubB64.isNullOrBlank()) {
+            val signedBytes = if (dist.ver == 2 || distDevNum > 1) {
+                buildDistributionSignedDataV2(
+                    groupId = dist.groupId,
+                    senderUserId = dist.senderUserId,
+                    senderDeviceNum = distDevNum,
+                    epoch = (dist.epoch ?: 1).coerceAtLeast(1),
+                    chainId = dist.chainId,
+                    iteration = dist.iteration,
+                    chainKeyB64 = dist.chainKeyB64,
+                    sigPubB64 = dist.sigPubB64
+                )
+            } else {
+                buildDistributionSignedData(
                     groupId = dist.groupId,
                     senderUserId = dist.senderUserId,
                     chainId = dist.chainId,
                     iteration = dist.iteration,
                     chainKeyB64 = dist.chainKeyB64,
                     sigPubB64 = dist.sigPubB64
-                ),
-                sigB64 = dist.ikSigB64
+                )
+            }
+            val sigOk = EcdhHelper.verifySignature(
+                pubB64 = pinnedIkSignPubB64,
+                dataBytes = signedBytes,
+                sigB64 = sigB64
             )
             if (!sigOk) {
-                logError("Firma IK_sign non valida su SenderKeyDistribution group=${dist.groupId} sender=${dist.senderUserId}")
+                logError("Firma IK_sign non valida su SenderKeyDistribution group=${dist.groupId} sender=${dist.senderUserId} dev=$distDevNum")
                 return false
             }
         }
 
         synchronized(lock) {
-            val existing = loadState(dist.groupId, dist.senderUserId)
-            // Never allow an inbound distribution to overwrite our own SenderKey (where sigPrivB64 is present)
+            val existing = loadState(dist.groupId, dist.senderUserId, distDevNum)
             if (existing != null && !existing.sigPrivB64.isNullOrBlank()) {
                 return existing.chainId == dist.chainId && existing.sigPubB64 == dist.sigPubB64
             }
             if (existing != null && existing.chainId == dist.chainId && existing.sigPubB64 == dist.sigPubB64) {
-                // Non riavvolgere una catena già avanzata localmente (es. pacchetto duplicato)
                 if (existing.iteration >= dist.iteration) {
                     return true
                 }
@@ -603,49 +674,74 @@ object SenderKeyHelper {
                 iteration = dist.iteration,
                 chainKeyB64 = dist.chainKeyB64,
                 sigPubB64 = dist.sigPubB64,
-                sigPrivB64 = null
+                sigPrivB64 = null,
+                senderDeviceNum = distDevNum
             )
             saveState(imported)
             return true
         }
     }
 
-    fun removeSenderState(groupId: Int, senderUserId: Int) {
+    fun removeSenderState(groupId: Int, senderUserId: Int, senderDeviceNum: Int = 0) {
         if (groupId <= 0 || senderUserId <= 0) return
         synchronized(lock) {
-            storage.deleteStateJson(stateKey(groupId, senderUserId))
+            if (senderDeviceNum > 0) {
+                storage.deleteStateJson(stateKey(groupId, senderUserId, senderDeviceNum))
+            } else {
+                storage.deleteStateJson(stateKey(groupId, senderUserId, 1))
+                storage.deleteStatesByPrefix("${groupId}_${senderUserId}_d")
+            }
         }
     }
 
     fun parseEnvelopeHeader(skPayload: String): SkEnvelopeHeader? {
-        if (!skPayload.startsWith(SK_PREFIX)) return null
-        val parts = skPayload.substring(SK_PREFIX.length).split(':', limit = 5)
-        if (parts.size != 5) return null
-        val groupId = parts[0].toIntOrNull() ?: return null
-        val senderUserId = parts[1].toIntOrNull() ?: return null
-        val chainId = parts[2].toIntOrNull() ?: return null
-        val iteration = parts[3].toIntOrNull() ?: return null
-        if (groupId <= 0 || senderUserId <= 0 || chainId <= 0 || iteration < 0 || parts[4].isBlank()) return null
-        return SkEnvelopeHeader(groupId, senderUserId, chainId, iteration)
+        return when {
+            skPayload.startsWith(SK2_PREFIX) -> {
+                val parts = skPayload.substring(SK2_PREFIX.length).split(':', limit = 6)
+                if (parts.size != 6) return null
+                val groupId = parts[0].toIntOrNull() ?: return null
+                val senderUserId = parts[1].toIntOrNull() ?: return null
+                val senderDeviceNum = parts[2].toIntOrNull() ?: return null
+                val chainId = parts[3].toIntOrNull() ?: return null
+                val iteration = parts[4].toIntOrNull() ?: return null
+                if (groupId <= 0 || senderUserId <= 0 || senderDeviceNum <= 0 || chainId <= 0 || iteration < 0 || parts[5].isBlank()) return null
+                SkEnvelopeHeader(groupId, senderUserId, chainId, iteration, senderDeviceNum)
+            }
+            skPayload.startsWith(SK_PREFIX) -> {
+                val parts = skPayload.substring(SK_PREFIX.length).split(':', limit = 5)
+                if (parts.size != 5) return null
+                val groupId = parts[0].toIntOrNull() ?: return null
+                val senderUserId = parts[1].toIntOrNull() ?: return null
+                val chainId = parts[2].toIntOrNull() ?: return null
+                val iteration = parts[3].toIntOrNull() ?: return null
+                if (groupId <= 0 || senderUserId <= 0 || chainId <= 0 || iteration < 0 || parts[4].isBlank()) return null
+                SkEnvelopeHeader(groupId, senderUserId, chainId, iteration, 1)
+            }
+            else -> null
+        }
     }
 
-    fun hasMatchingChainKey(groupId: Int, senderUserId: Int, chainId: Int): Boolean {
+    fun hasMatchingChainKey(groupId: Int, senderUserId: Int, chainId: Int, senderDeviceNum: Int = 1): Boolean {
         if (groupId <= 0 || senderUserId <= 0 || chainId <= 0) return false
         synchronized(lock) {
-            val state = loadState(groupId, senderUserId) ?: return false
+            val state = loadState(groupId, senderUserId, senderDeviceNum.coerceAtLeast(1)) ?: return false
             return state.chainId == chainId
         }
     }
 
+    fun isSkPayload(payload: String?): Boolean =
+        !payload.isNullOrEmpty() && (payload.startsWith(SK_PREFIX) || payload.startsWith(SK2_PREFIX))
+
     /**
-     * Cifra un messaggio di gruppo usando il Sender Key locale di `(groupId, myUserId)`.
-     *
-     * Formato: `SK1:<groupId>:<senderUserId>:<chainId>:<iteration>:<base64(iv12 || gcmCiphertext(PAD1(plaintext)) || ecdsaSig || sigLen2B)>`
+     * Cifra un messaggio di gruppo:
+     * - `myDeviceNum == 1` -> `SK1:<groupId>:<myUserId>:<chainId>:<iteration>:<base64>`
+     * - `myDeviceNum > 1`  -> `SK2:<groupId>:<myUserId>:<myDeviceNum>:<chainId>:<iteration>:<base64>`
      */
-    fun encryptGroupMessage(groupId: Int, myUserId: Int, plaintext: String): String? {
+    fun encryptGroupMessage(groupId: Int, myUserId: Int, plaintext: String, myDeviceNum: Int = 1): String? {
         if (groupId <= 0 || myUserId <= 0) return null
+        val effDev = myDeviceNum.coerceAtLeast(1)
         synchronized(lock) {
-            val state = getOrCreateMySenderKey(groupId, myUserId)
+            val state = getOrCreateMySenderKey(groupId, myUserId, effDev)
             val sigPriv = state.sigPrivB64 ?: return null
             val currentChainKey = try { decodeB64(state.chainKeyB64) } catch (_: Exception) { return null }
             val (nextChainKey, messageKey) = kdfChainKey(currentChainKey)
@@ -655,7 +751,7 @@ object SenderKeyHelper {
             val iv = ByteArray(GCM_IV_LENGTH)
             secureRandom.nextBytes(iv)
             val ivB64 = encodeB64(iv)
-            val aadBytes = buildAadBytes(groupId, myUserId, state.chainId, currentIteration, ivB64)
+            val aadBytes = buildAadBytes(groupId, myUserId, state.chainId, currentIteration, ivB64, effDev)
 
             var rawPlain: ByteArray? = null
             var paddedPlain: ByteArray? = null
@@ -684,9 +780,12 @@ object SenderKeyHelper {
                 val sigLenBytes = ByteBuffer.allocate(2).putShort(ecdsaSig.size.toShort()).array()
                 System.arraycopy(sigLenBytes, 0, combined, pos, 2)
 
-                val skPayload = "$SK_PREFIX$groupId:$myUserId:${state.chainId}:$currentIteration:${encodeB64(combined)}"
+                val skPayload = if (effDev <= 1) {
+                    "$SK_PREFIX$groupId:$myUserId:${state.chainId}:$currentIteration:${encodeB64(combined)}"
+                } else {
+                    "$SK2_PREFIX$groupId:$myUserId:$effDev:${state.chainId}:$currentIteration:${encodeB64(combined)}"
+                }
 
-                // Avanza catena solo dopo cifratura e firma riuscite
                 state.chainKeyB64 = encodeB64(nextChainKey)
                 state.iteration = currentIteration + 1
                 saveState(state)
@@ -699,7 +798,7 @@ object SenderKeyHelper {
 
                 skPayload
             } catch (e: Exception) {
-                logError("Errore cifratura SenderKey SK1", e)
+                logError("Errore cifratura SenderKey", e)
                 null
             } finally {
                 rawPlain?.fill(0)
@@ -712,20 +811,41 @@ object SenderKeyHelper {
     }
 
     fun decryptGroupMessage(skPayload: String): String? {
-        if (!skPayload.startsWith(SK_PREFIX)) return null
+        val isSk2 = skPayload.startsWith(SK2_PREFIX)
+        val isSk1 = skPayload.startsWith(SK_PREFIX)
+        if (!isSk1 && !isSk2) return null
         synchronized(lock) {
             val payloadHash = DoubleRatchetHelper.sha256Hex(skPayload)
             storage.getVaultPlaintext(payloadHash)?.let { return it }
 
-            val parts = skPayload.substring(SK_PREFIX.length).split(':', limit = 5)
-            if (parts.size != 5) return null
-            val groupId = parts[0].toIntOrNull() ?: return null
-            val senderUserId = parts[1].toIntOrNull() ?: return null
-            val chainId = parts[2].toIntOrNull() ?: return null
-            val iteration = parts[3].toIntOrNull() ?: return null
-            if (groupId <= 0 || senderUserId <= 0 || chainId <= 0 || iteration < 0) return null
+            val groupId: Int
+            val senderUserId: Int
+            val senderDeviceNum: Int
+            val chainId: Int
+            val iteration: Int
+            val bodyB64: String
+            if (isSk2) {
+                val parts = skPayload.substring(SK2_PREFIX.length).split(':', limit = 6)
+                if (parts.size != 6) return null
+                groupId = parts[0].toIntOrNull() ?: return null
+                senderUserId = parts[1].toIntOrNull() ?: return null
+                senderDeviceNum = parts[2].toIntOrNull() ?: return null
+                chainId = parts[3].toIntOrNull() ?: return null
+                iteration = parts[4].toIntOrNull() ?: return null
+                bodyB64 = parts[5]
+            } else {
+                val parts = skPayload.substring(SK_PREFIX.length).split(':', limit = 5)
+                if (parts.size != 5) return null
+                groupId = parts[0].toIntOrNull() ?: return null
+                senderUserId = parts[1].toIntOrNull() ?: return null
+                senderDeviceNum = 1
+                chainId = parts[2].toIntOrNull() ?: return null
+                iteration = parts[3].toIntOrNull() ?: return null
+                bodyB64 = parts[4]
+            }
+            if (groupId <= 0 || senderUserId <= 0 || senderDeviceNum <= 0 || chainId <= 0 || iteration < 0) return null
 
-            val combined = try { decodeB64(parts[4]) } catch (_: Exception) { return null }
+            val combined = try { decodeB64(bodyB64) } catch (_: Exception) { return null }
             if (combined.size < GCM_IV_LENGTH + GCM_TAG_BYTES + 2) return null
 
             val sigLen = ((combined[combined.size - 2].toInt() and 0xFF) shl 8) or
@@ -737,18 +857,18 @@ object SenderKeyHelper {
             val gcmCiphertext = combined.copyOfRange(GCM_IV_LENGTH, sigStart)
             val ecdsaSig = combined.copyOfRange(sigStart, combined.size - 2)
 
-            val originalState = loadState(groupId, senderUserId) ?: return null
+            val originalState = loadState(groupId, senderUserId, senderDeviceNum) ?: return null
             if (originalState.chainId != chainId) return null
 
             val ivB64 = encodeB64(iv)
-            val aadBytes = buildAadBytes(groupId, senderUserId, chainId, iteration, ivB64)
+            val aadBytes = buildAadBytes(groupId, senderUserId, chainId, iteration, ivB64, senderDeviceNum)
             val sigOk = EcdhHelper.verifySignature(
                 pubB64 = originalState.sigPubB64,
                 dataBytes = buildSignedData(aadBytes, gcmCiphertext),
                 sigB64 = encodeB64(ecdsaSig)
             )
             if (!sigOk) {
-                logError("Firma ECDSA non valida per messaggio SK1 groupId=$groupId sender=$senderUserId")
+                logError("Firma ECDSA non valida per messaggio ${if (isSk2) "SK2" else "SK1"} groupId=$groupId sender=$senderUserId dev=$senderDeviceNum")
                 return null
             }
 
@@ -817,6 +937,12 @@ object SenderKeyHelper {
         synchronized(lock) {
             storage.deleteStatesByPrefix(groupPrefix(groupId))
             storage.deleteVaultBySession(vaultSessionId(groupId))
+        }
+    }
+
+    fun clearAllStatesKeepVault() {
+        synchronized(lock) {
+            storage.clearAllStates()
         }
     }
 

@@ -48,9 +48,9 @@ export const GlobalBanners: React.FC<GlobalBannersProps> = ({
         >
           <div className="flex items-center justify-between gap-2">
             <span style={{ fontSize: 12, fontWeight: 700, color: isBeta ? 'var(--cc-beta-text)' : 'var(--cc-stable-text)' }}>
-              {isBeta ? 'Beta Update' : 'Update Available'} {updateInfo.versionName || `v${updateInfo.versionCode}`}
+              {isBeta ? l('Beta Update', 'Aggiornamento Beta') : l('Update Available', 'Aggiornamento Disponibile')} {updateInfo.versionName || `v${updateInfo.versionCode}`}
             </span>
-            <span style={{ fontSize: 11, color: 'var(--color-on-surface-variant)' }}>What's new ›</span>
+            <span style={{ fontSize: 11, color: 'var(--color-on-surface-variant)' }}>{l("What's new ›", 'Novità ›')}</span>
           </div>
           <div className="update-progress-track">
             <div className="update-progress-fill indeterminate" />
@@ -64,7 +64,7 @@ export const GlobalBanners: React.FC<GlobalBannersProps> = ({
         title={
           <span className="flex items-center gap-2">
             <Megaphone size={18} color="var(--color-primary)" />
-            {broadcast?.messageTitle || 'Announcement'}
+            {broadcast?.messageTitle || l('Announcement', 'Annuncio')}
           </span>
         }
         size="sm"

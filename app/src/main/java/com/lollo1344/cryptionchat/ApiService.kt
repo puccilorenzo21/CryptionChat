@@ -17,7 +17,9 @@ interface ApiService {
         @Field("active_call_id") activeCallId: Int? = null,
         @Field("device_id") deviceId: String,
         @Field("last_message_id") lastMessageId: Int = 0,
-        @Field("last_dist_id") lastDistId: Long = 0L
+        @Field("last_dist_id") lastDistId: Long = 0L,
+        @Field("multi_device") multiDevice: Int = 1,
+        @Field("last_sync_event_id") lastSyncEventId: Long = 0L
     ): Call<ApiResponse<UnifiedPollData>>
 
     @FormUrlEncoded
@@ -46,8 +48,18 @@ interface ApiService {
         @Field("action") action: String = "login",
         @Field("email") email: String,
         @Field("password") password: String,
-        @Field("device_id") deviceId: String
+        @Field("device_id") deviceId: String,
+        @Field("platform") platform: String = "android",
+        @Field("device_label") deviceLabel: String = android.os.Build.MODEL ?: "Android"
     ): Call<LoginResponse>
+
+    @FormUrlEncoded
+    @POST("api.php")
+    fun logout(
+        @Field("action") action: String = "logout",
+        @Field("user_id") userId: Int,
+        @Field("logout_all") logoutAll: Int = 0
+    ): Call<BaseResponse>
 
     @FormUrlEncoded
     @POST("api.php")
@@ -151,7 +163,8 @@ interface ApiService {
     @POST("api.php")
     fun getUserGroups(
         @Field("action") action: String = "get_user_groups",
-        @Field("user_id") userId: Int
+        @Field("user_id") userId: Int,
+        @Field("multi_device") multiDevice: Int = 1
     ): Call<GetGroupsResponse>
 
     @FormUrlEncoded
@@ -253,7 +266,8 @@ interface ApiService {
         @Field("action") action: String = "get_messages",
         @Field("group_id") groupId: Int,
         @Field("user_id") userId: Int,
-        @Field("cache_buster") cacheBuster: Long
+        @Field("cache_buster") cacheBuster: Long,
+        @Field("multi_device") multiDevice: Int = 1
     ): Call<ApiResponse<GetMessagesData>>
 
     @FormUrlEncoded
@@ -265,8 +279,11 @@ interface ApiService {
         @Field("encrypted_message") encryptedMessage: String,
         @Field("reply_to_message_id") replyToMessageId: Int?,
         @Field("is_view_once") isViewOnce: Boolean?,
-        @Field("mentioned_users_json") mentionedUsersJson: String?
-    ): Call<BaseResponse>
+        @Field("mentioned_users_json") mentionedUsersJson: String?,
+        @Field("envelopes_json") envelopesJson: String? = null,
+        @Field("client_msg_id") clientMsgId: String? = null,
+        @Field("expected_devices") expectedDevices: String? = null
+    ): Call<SendMessageResponse>
 
     @Multipart
     @POST("api.php")
@@ -279,8 +296,11 @@ interface ApiService {
         @Part("reply_to_message_id") replyToMessageId: RequestBody?,
         @Part("is_view_once") isViewOnce: RequestBody?,
         @Part("mentioned_users_json") mentionedUsersJson: RequestBody?,
-        @Part("message_type") messageType: RequestBody?
-    ): Call<BaseResponse>
+        @Part("message_type") messageType: RequestBody?,
+        @Part("envelopes_json") envelopesJson: RequestBody? = null,
+        @Part("client_msg_id") clientMsgId: RequestBody? = null,
+        @Part("expected_devices") expectedDevices: RequestBody? = null
+    ): Call<SendMessageResponse>
 
     @FormUrlEncoded
     @POST("api.php")
@@ -288,8 +308,10 @@ interface ApiService {
         @Field("action") action: String = "edit_message",
         @Field("user_id") userId: Int,
         @Field("message_id") messageId: Int,
-        @Field("encrypted_new_message") encryptedNewMessage: String
-    ): Call<BaseResponse>
+        @Field("encrypted_new_message") encryptedNewMessage: String,
+        @Field("envelopes_json") envelopesJson: String? = null,
+        @Field("expected_devices") expectedDevices: String? = null
+    ): Call<SendMessageResponse>
 
     @FormUrlEncoded
     @POST("api.php")
@@ -427,8 +449,16 @@ interface ApiService {
         @Field("call_id") callId: Int,
         @Field("sender_id") senderId: Int,
         @Field("type") type: String,
-        @Field("payload") payload: String
+        @Field("payload") payload: String,
+        @Field("recipient_device_num") recipientDeviceNum: Int = 0
     ): Call<BaseResponse>
+
+    @FormUrlEncoded
+    @POST("api.php")
+    fun answerCall(
+        @Field("action") action: String = "answer_call",
+        @Field("call_id") callId: Int
+    ): Call<AnswerCallResponse>
 
     @FormUrlEncoded
     @POST("api.php")
@@ -524,11 +554,22 @@ interface ApiService {
 
     @FormUrlEncoded
     @POST("api.php")
+    fun getDeviceBundles(
+        @Field("action") action: String = "get_device_bundles",
+        @Field("user_id") userId: Int,
+        @Field("user_ids") userIds: String,
+        @Field("exclude_pairs") excludePairs: String? = null,
+        @Field("pop_opk") popOpk: Int = 1
+    ): Call<ApiResponse<DeviceBundlesData>>
+
+    @FormUrlEncoded
+    @POST("api.php")
     fun getIdentityKeys(
         @Field("action") action: String = "get_identity_keys",
         @Field("user_id") userId: Int,
-        @Field("target_user_ids_json") targetUserIdsJson: String
-    ): Call<ApiResponse<List<PeerIdentityKeyData>>>
+        @Field("target_user_ids_json") targetUserIdsJson: String,
+        @Field("include_devices") includeDevices: Int = 1
+    ): Call<ApiResponse<IdentityKeysPayload>>
 
     @FormUrlEncoded
     @POST("api.php")
@@ -537,6 +578,7 @@ interface ApiService {
         @Field("user_id") userId: Int,
         @Field("group_id") groupId: Int,
         @Field("recipient_id") recipientId: Int,
+        @Field("recipient_device_num") recipientDeviceNum: Int = 1,
         @Field("epoch") epoch: Int = 1,
         @Field("dist_type") distType: String = "sender_key",
         @Field("payload") payload: String
@@ -557,5 +599,37 @@ interface ApiService {
         @Field("user_id") userId: Int,
         @Field("distribution_ids_json") distributionIdsJson: String
     ): Call<BaseResponse>
+
+    // --- MULTI-DEVICE v80: DEVICE LINKING & MANAGEMENT ---
+
+    @FormUrlEncoded
+    @POST("api.php")
+    fun listDevices(
+        @Field("action") action: String = "list_devices"
+    ): Call<ApiResponse<ListDevicesData>>
+
+    @FormUrlEncoded
+    @POST("api.php")
+    fun revokeDevice(
+        @Field("action") action: String = "revoke_device",
+        @Field("target_device_num") targetDeviceNum: Int
+    ): Call<BaseResponse>
+
+    @FormUrlEncoded
+    @POST("api.php")
+    fun linkDeviceInfo(
+        @Field("action") action: String = "link_device_info",
+        @Field("pair_id") pairId: String
+    ): Call<ApiResponse<LinkDeviceInfoData>>
+
+    @FormUrlEncoded
+    @POST("api.php")
+    fun linkDeviceApprove(
+        @Field("action") action: String = "link_device_approve",
+        @Field("pair_id") pairId: String? = null,
+        @Field("target_device_num") targetDeviceNum: Int? = null,
+        @Field("auth_cert_sig") authCertSig: String,
+        @Field("auth_cert_ts") authCertTs: Long
+    ): Call<ApiResponse<LinkDeviceApproveData>>
 
 }

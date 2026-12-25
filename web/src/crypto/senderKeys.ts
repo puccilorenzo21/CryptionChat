@@ -45,6 +45,7 @@ import {
 } from './safeBase64';
 
 export const SK1_PREFIX = 'SK1:';
+export const SK2_PREFIX = 'SK2:';
 
 export interface SkEncryptResult {
   payload: string;
@@ -59,15 +60,31 @@ export interface SkDecryptResult {
 }
 
 export function isSk1Payload(payload: string): boolean {
-  return payload.startsWith(SK1_PREFIX);
+  return payload.startsWith(SK1_PREFIX) || payload.startsWith(SK2_PREFIX);
 }
 
-export function senderKeyStateKey(groupId: number, senderUserId: number): string {
-  return `sk_state_${groupId}_${senderUserId}`;
+export function isSk2Payload(payload: string): boolean {
+  return payload.startsWith(SK2_PREFIX);
 }
 
-export function senderKeyDistCacheKey(groupId: number, peerUserId: number): string {
-  return `sk_dist_${groupId}_${peerUserId}`;
+export function senderKeyStateKey(
+  groupId: number,
+  senderUserId: number,
+  senderDeviceNum = 1,
+): string {
+  return senderDeviceNum > 1
+    ? `sk_state_${groupId}_${senderUserId}_d${senderDeviceNum}`
+    : `sk_state_${groupId}_${senderUserId}`;
+}
+
+export function senderKeyDistCacheKey(
+  groupId: number,
+  peerUserId: number,
+  peerDeviceNum = 1,
+): string {
+  return peerDeviceNum > 1
+    ? `sk_dist_${groupId}_${peerUserId}_d${peerDeviceNum}`
+    : `sk_dist_${groupId}_${peerUserId}`;
 }
 
 export function cloneSenderKeyRecord(state: SenderKeyRecord): SenderKeyRecord {
@@ -77,19 +94,22 @@ export function cloneSenderKeyRecord(state: SenderKeyRecord): SenderKeyRecord {
   };
 }
 
-/** Generate a fresh Sender Key state for `(groupId, senderUserId)`. */
+/** Generate a fresh Sender Key state for `(groupId, senderUserId, senderDeviceNum)`. */
 export async function generateSenderKeyRecord(
   groupId: number,
   senderUserId: number,
+  senderDeviceNum = 1,
 ): Promise<SenderKeyRecord> {
   if (groupId <= 0 || senderUserId <= 0) {
     throw new Error('groupId and senderUserId must be positive integers');
   }
+  const devNum = senderDeviceNum > 0 ? senderDeviceNum : 1;
   const [chainKey, sigPair] = [randomBytes(32), await generateEcdsaKeyPair()];
   try {
     return {
       groupId,
       senderUserId,
+      senderDeviceNum: devNum,
       chainId: randomUint31Positive(),
       iteration: 0,
       chainKeyB64: encodeStandardBase64(chainKey),
@@ -102,11 +122,29 @@ export async function generateSenderKeyRecord(
   }
 }
 
-export function buildSenderKeyDistribution(state: SenderKeyRecord): SenderKeyDistributionMessage {
+export function buildSkdV2SignedData(
+  dist: Pick<
+    SenderKeyDistributionMessage,
+    'group_id' | 'sender_user_id' | 'sender_device_num' | 'epoch' | 'chain_id' | 'iteration' | 'chain_key_b64' | 'sig_pub_b64'
+  >,
+): Uint8Array<ArrayBuffer> {
+  const devNum = dist.sender_device_num && dist.sender_device_num > 0 ? dist.sender_device_num : 1;
+  const epoch = dist.epoch ?? 1;
+  return utf8Encode(
+    `CC-SKD-v2|${dist.group_id}|${dist.sender_user_id}|${devNum}|${epoch}|${dist.chain_id}|${dist.iteration}|${dist.chain_key_b64}|${dist.sig_pub_b64}`,
+  );
+}
+
+export function buildSenderKeyDistribution(
+  state: SenderKeyRecord,
+  epoch = 1,
+): SenderKeyDistributionMessage {
+  const devNum = state.senderDeviceNum && state.senderDeviceNum > 0 ? state.senderDeviceNum : 1;
   return {
-    ver: 1,
+    ver: devNum > 1 ? 2 : 1,
     group_id: state.groupId,
     sender_user_id: state.senderUserId,
+    ...(devNum > 1 ? { sender_device_num: devNum, epoch } : {}),
     chain_id: state.chainId,
     iteration: state.iteration,
     chain_key_b64: state.chainKeyB64,
@@ -114,8 +152,22 @@ export function buildSenderKeyDistribution(state: SenderKeyRecord): SenderKeyDis
   };
 }
 
-export function buildSenderKeyDistributionJson(state: SenderKeyRecord): string {
-  return JSON.stringify(buildSenderKeyDistribution(state));
+export function buildSenderKeyDistributionJson(state: SenderKeyRecord, epoch = 1): string {
+  return JSON.stringify(buildSenderKeyDistribution(state, epoch));
+}
+
+export async function buildSignedSenderKeyDistributionJson(
+  state: SenderKeyRecord,
+  epoch: number,
+  myIkSignPrivB64?: string | null,
+): Promise<string> {
+  const dist = buildSenderKeyDistribution(state, epoch);
+  if (dist.ver === 2 && myIkSignPrivB64) {
+    const sig = await signEcdsaDerB64(myIkSignPrivB64, buildSkdV2SignedData(dist));
+    dist.ik_sig_b64 = sig;
+    dist.sig_b64 = sig;
+  }
+  return JSON.stringify(dist);
 }
 
 export interface ImportSenderKeyOptions {
@@ -123,14 +175,20 @@ export interface ImportSenderKeyOptions {
   expectedGroupId?: number;
   /** Expected sender_id from authenticated/enveloping distribution record. */
   expectedSenderId?: number;
-  /** Current local userId — never import a remote distribution claiming to be ourselves. */
+  /** Expected sender_device_num from enveloping distribution record. */
+  expectedSenderDeviceNum?: number;
+  /** Optional sender device IK_sign public key for verifying `CC-SKD-v2` signature if present. */
+  senderIkSignPubB64?: string | null;
+  /** Current local userId — never import a remote distribution claiming to be the exact same device. */
   myUserId?: number;
+  /** Current local deviceNum (defaults to 1). Allows importing sibling device's SenderKey! */
+  myDeviceNum?: number;
 }
 
 /**
- * Validate and import a remote `SenderKeyDistributionMessage` with anti-rewind and
- * cross-sender / cross-group / self-key injection protection.
- * Returns `null` if invalid, mismatched, rewinding, or attempting to overwrite our own sender key.
+ * Validate and import a remote `SenderKeyDistributionMessage` (v1 or v2) with anti-rewind and
+ * cross-sender / cross-group / same-device injection protection.
+ * Allows importing own user's sibling device key (`sender_user_id === myUserId && sender_device_num !== myDeviceNum`).
  */
 export async function importSenderKeyDistribution(
   distOrJson: SenderKeyDistributionMessage | string,
@@ -150,7 +208,7 @@ export async function importSenderKeyDistribution(
 
   if (
     !dist ||
-    dist.ver !== 1 ||
+    (dist.ver !== 1 && dist.ver !== 2) ||
     typeof dist.group_id !== 'number' ||
     !Number.isInteger(dist.group_id) ||
     dist.group_id <= 0 ||
@@ -169,6 +227,15 @@ export async function importSenderKeyDistribution(
     return null;
   }
 
+  const distDeviceNum =
+    typeof dist.sender_device_num === 'number' &&
+    Number.isInteger(dist.sender_device_num) &&
+    dist.sender_device_num > 0
+      ? dist.sender_device_num
+      : options?.expectedSenderDeviceNum && options.expectedSenderDeviceNum > 0
+        ? options.expectedSenderDeviceNum
+        : 1;
+
   if (
     options?.expectedGroupId != null &&
     options.expectedGroupId > 0 &&
@@ -183,8 +250,44 @@ export async function importSenderKeyDistribution(
   ) {
     return null;
   }
-  if (options?.myUserId != null && options.myUserId > 0 && dist.sender_user_id === options.myUserId) {
+  if (
+    options?.expectedSenderDeviceNum != null &&
+    options.expectedSenderDeviceNum > 0 &&
+    distDeviceNum !== options.expectedSenderDeviceNum
+  ) {
     return null;
+  }
+  const myDevNum = options?.myDeviceNum && options.myDeviceNum > 0 ? options.myDeviceNum : 1;
+  if (
+    options?.myUserId != null &&
+    options.myUserId > 0 &&
+    dist.sender_user_id === options.myUserId &&
+    distDeviceNum === myDevNum
+  ) {
+    return null;
+  }
+
+  const distSig = dist.ik_sig_b64 || dist.sig_b64;
+  const requiresSignature = dist.ver === 2 || distDeviceNum > 1;
+  if (requiresSignature && (!distSig || !options?.senderIkSignPubB64)) {
+    return null;
+  }
+  if (distSig && options?.senderIkSignPubB64) {
+    const sigOk = await verifyEcdsaDerB64(
+      options.senderIkSignPubB64,
+      buildSkdV2SignedData({
+        group_id: dist.group_id,
+        sender_user_id: dist.sender_user_id,
+        sender_device_num: distDeviceNum,
+        epoch: dist.epoch ?? 1,
+        chain_id: dist.chain_id,
+        iteration: dist.iteration,
+        chain_key_b64: dist.chain_key_b64,
+        sig_pub_b64: dist.sig_pub_b64,
+      }),
+      distSig,
+    );
+    if (!sigOk) return null;
   }
 
   let chainKeyBytes: Uint8Array<ArrayBuffer>;
@@ -221,6 +324,7 @@ export async function importSenderKeyDistribution(
   return {
     groupId: dist.group_id,
     senderUserId: dist.sender_user_id,
+    senderDeviceNum: distDeviceNum,
     chainId: dist.chain_id,
     iteration: dist.iteration,
     chainKeyB64: dist.chain_key_b64,
@@ -243,14 +347,32 @@ export function buildSk1AadBytes(
   return utf8Encode(`SK1|${groupId}|${senderUserId}|${chainId}|${iteration}|${ivB64}`);
 }
 
+export function buildSk2AadBytes(
+  groupId: number,
+  senderUserId: number,
+  senderDeviceNum: number,
+  chainId: number,
+  iteration: number,
+  ivB64: string,
+): Uint8Array<ArrayBuffer> {
+  return utf8Encode(
+    `SK2|${groupId}|${senderUserId}|${senderDeviceNum}|${chainId}|${iteration}|${ivB64}`,
+  );
+}
+
 /**
- * Parse `SK1:<groupId>:<senderUserId>:<chainId>:<iteration>:<base64_std(iv12||ct||sigDER||sigLen2B_BE)>`.
+ * Parse `SK1:<groupId>:<senderUserId>:<chainId>:<iteration>:<b64>`
+ * or `SK2:<groupId>:<senderUserId>:<senderDeviceNum>:<chainId>:<iteration>:<b64>`.
  */
 export function parseSk1Envelope(payload: string): Sk1Envelope | null {
-  if (!payload.startsWith(SK1_PREFIX)) return null;
-  const body = payload.slice(SK1_PREFIX.length);
+  const isV2 = payload.startsWith(SK2_PREFIX);
+  const isV1 = !isV2 && payload.startsWith(SK1_PREFIX);
+  if (!isV1 && !isV2) return null;
+
+  const prefix: 'SK1:' | 'SK2:' = isV2 ? 'SK2:' : 'SK1:';
+  const body = payload.slice(prefix.length);
   const parts = body.split(':');
-  if (parts.length !== 5) return null;
+  if (isV2 ? parts.length !== 6 : parts.length !== 5) return null;
 
   const parseIntStrict = (raw: string): number => {
     if (!/^\d+$/.test(raw)) return NaN;
@@ -259,15 +381,18 @@ export function parseSk1Envelope(payload: string): Sk1Envelope | null {
 
   const groupId = parseIntStrict(parts[0]);
   const senderUserId = parseIntStrict(parts[1]);
-  const chainId = parseIntStrict(parts[2]);
-  const iteration = parseIntStrict(parts[3]);
-  const payloadB64 = parts[4];
+  const senderDeviceNum = isV2 ? parseIntStrict(parts[2]) : 1;
+  const chainId = parseIntStrict(isV2 ? parts[3] : parts[2]);
+  const iteration = parseIntStrict(isV2 ? parts[4] : parts[3]);
+  const payloadB64 = isV2 ? parts[5] : parts[4];
 
   if (
     !Number.isInteger(groupId) ||
     groupId <= 0 ||
     !Number.isInteger(senderUserId) ||
     senderUserId <= 0 ||
+    !Number.isInteger(senderDeviceNum) ||
+    senderDeviceNum <= 0 ||
     !Number.isInteger(chainId) ||
     chainId <= 0 ||
     !Number.isInteger(iteration) ||
@@ -300,12 +425,15 @@ export function parseSk1Envelope(payload: string): Sk1Envelope | null {
     ecdsaSigDer.set(combined.subarray(sigStart, combined.byteLength - 2));
 
     const ivB64 = encodeStandardBase64(iv);
-    const aadBytes = buildSk1AadBytes(groupId, senderUserId, chainId, iteration, ivB64);
+    const aadBytes = isV2
+      ? buildSk2AadBytes(groupId, senderUserId, senderDeviceNum, chainId, iteration, ivB64)
+      : buildSk1AadBytes(groupId, senderUserId, chainId, iteration, ivB64);
 
     return {
-      prefix: 'SK1:',
+      prefix,
       groupId,
       senderUserId,
+      senderDeviceNum,
       chainId,
       iteration,
       payloadB64,
@@ -363,13 +491,25 @@ export async function encryptSk1Message(
 
     const iv = randomBytes(CRYPTO_CONSTANTS.GCM_IV_LENGTH);
     const ivB64 = encodeStandardBase64(iv);
-    const aadBytes = buildSk1AadBytes(
-      nextState.groupId,
-      nextState.senderUserId,
-      nextState.chainId,
-      nextState.iteration,
-      ivB64,
-    );
+    const devNum =
+      nextState.senderDeviceNum && nextState.senderDeviceNum > 0 ? nextState.senderDeviceNum : 1;
+    const isV2 = devNum > 1;
+    const aadBytes = isV2
+      ? buildSk2AadBytes(
+          nextState.groupId,
+          nextState.senderUserId,
+          devNum,
+          nextState.chainId,
+          nextState.iteration,
+          ivB64,
+        )
+      : buildSk1AadBytes(
+          nextState.groupId,
+          nextState.senderUserId,
+          nextState.chainId,
+          nextState.iteration,
+          ivB64,
+        );
     paddedPlain = applyPadding(utf8Encode(plaintext));
 
     const { ciphertextWithTag } = await aesGcmEncrypt(messageKey, paddedPlain, aadBytes, iv);
@@ -381,7 +521,9 @@ export async function encryptSk1Message(
     new DataView(sigLen2B.buffer).setUint16(0, ecdsaSig.byteLength, false);
 
     const combined = concatBytes(iv, ciphertextWithTag, ecdsaSig, sigLen2B);
-    const payload = `${SK1_PREFIX}${nextState.groupId}:${nextState.senderUserId}:${nextState.chainId}:${nextState.iteration}:${encodeStandardBase64(combined)}`;
+    const payload = isV2
+      ? `${SK2_PREFIX}${nextState.groupId}:${nextState.senderUserId}:${devNum}:${nextState.chainId}:${nextState.iteration}:${encodeStandardBase64(combined)}`
+      : `${SK1_PREFIX}${nextState.groupId}:${nextState.senderUserId}:${nextState.chainId}:${nextState.iteration}:${encodeStandardBase64(combined)}`;
 
     nextState.chainKeyB64 = encodeStandardBase64(nextChainKey);
     nextState.iteration += 1;
@@ -410,9 +552,11 @@ export async function decryptSk1Message(
 ): Promise<SkDecryptResult | null> {
   const env = parseSk1Envelope(skPayload);
   if (!env) return null;
+  const stateDevNum = state.senderDeviceNum && state.senderDeviceNum > 0 ? state.senderDeviceNum : 1;
   if (
     env.groupId !== state.groupId ||
     env.senderUserId !== state.senderUserId ||
+    env.senderDeviceNum !== stateDevNum ||
     env.chainId !== state.chainId
   ) {
     return null;

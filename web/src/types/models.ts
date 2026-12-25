@@ -3,7 +3,7 @@
  * Strictly aligned with web/docs/SPEC-API.md and web/docs/SPEC-UI.md.
  */
 
-import type { FileMetadataV2 } from './crypto';
+import type { FileMetadataV2, SyncEventRecord } from './crypto';
 
 export type ThemeMode = 'light' | 'dark' | 'oled';
 
@@ -11,12 +11,20 @@ export type LanguageCode = 'en' | 'it';
 
 export type MainNavTab = 'chats' | 'me' | 'settings';
 
-export type ApiStatus = 'success' | 'error' | 'banned' | 'unauthorized' | 'ended';
+export type ApiStatus =
+  | 'success'
+  | 'error'
+  | 'banned'
+  | 'unauthorized'
+  | 'ended'
+  | 'devices_changed'
+  | 'call_unavailable';
 
 export interface ApiResponse<T = unknown> {
   status: ApiStatus;
   message: string;
   data: T | null;
+  active_devices?: Array<{ user_id: number; device_num: number }>;
 }
 
 export type MessageType = 'text' | 'image' | 'audio' | 'file';
@@ -98,6 +106,12 @@ export interface AuthSession {
   profilePictureUrl: string | null;
   isBetaTester: boolean;
   deviceId: string;
+  deviceNum?: number;
+  isPrimary?: boolean;
+  deviceCertified?: boolean;
+  activeDevicesCount?: number;
+  platform?: 'web' | 'android';
+  deviceLabel?: string;
   createdAt: number;
 }
 
@@ -115,6 +129,8 @@ export interface ChatSummary {
   group_picture_url: string | null;
   last_message_timestamp: string | null;
   last_message: string | null;
+  last_message_sender_device_num?: number;
+  last_message_client_msg_id?: string | null;
   is_online: boolean;
   /** Local UI enhancements */
   isPinned?: boolean;
@@ -175,11 +191,16 @@ export interface Message {
   isEdited: boolean;
   status: MessageStatus;
   user_id: number;
+  /** Author's device number (1 = primary/legacy). */
+  sender_device_num?: number;
+  /** Client-generated UUID for cross-device deduplication & reconciliation. */
+  client_msg_id?: string | null;
   replyToMessageId: number | null;
   replyToUsername: string | null;
   replyToMessageContent: string | null;
   replyToMessageType: MessageType | null;
   replyToIsViewOnce: boolean;
+  replyToSenderDeviceNum?: number | null;
   profile_picture_url: string | null;
   message_type: MessageType;
   file_id: number | null;
@@ -234,6 +255,7 @@ export interface LocalChatMeta {
 /** Offline outbox entry (`PendingMessageManager` parity). */
 export interface OutboxItem {
   clientId: string;
+  clientMsgId?: string;
   ownerUserId?: number | null;
   groupId: number;
   text: string;
@@ -253,6 +275,7 @@ export interface OutboxItem {
 export interface UnifiedPollIncomingCall {
   call_id: number;
   caller_id: number;
+  caller_device_num?: number;
   group_id: number;
   caller_username: string;
   profile_picture_url: string | null;
@@ -264,6 +287,9 @@ export interface UnifiedPollMessage {
   group_name: string;
   is_private_chat: boolean;
   sender_username: string;
+  sender_user_id?: number;
+  sender_device_num?: number;
+  client_msg_id?: string | null;
   encrypted_message: string;
   timestamp: string;
   isEdited: boolean;
@@ -271,6 +297,7 @@ export interface UnifiedPollMessage {
   message_type: MessageType;
   replyToEncryptedContent: string | null;
   replyToUsername: string | null;
+  replyToSenderDeviceNum?: number | null;
   is_view_once: boolean;
   is_mention: boolean;
 }
@@ -278,6 +305,8 @@ export interface UnifiedPollMessage {
 export interface CallSignal {
   id: number;
   type: CallSignalType;
+  sender_device_num?: number;
+  recipient_device_num?: number;
   /** E2EE `GCM1:` encrypted JSON string (WebRtcSignal or candidate array). */
   payload: string;
 }
@@ -289,6 +318,9 @@ export interface UnifiedPollData {
   call_ended?: boolean;
   has_key_distributions?: boolean;
   latest_dist_id?: number;
+  sync_events?: SyncEventRecord[];
+  last_sync_event_id?: number;
+  my_device_num?: number;
 }
 
 export interface WebRtcSignalOfferAnswer {
@@ -333,6 +365,8 @@ export interface CallState {
   callId: number | null;
   groupId: number | null;
   peerUserId: number | null;
+  callerDeviceNum?: number;
+  receiverDeviceNum?: number;
   peerUsername: string;
   peerAvatarUrl: string | null;
   isIncoming: boolean;

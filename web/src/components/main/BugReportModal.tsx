@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import { Bug, Lightbulb, Loader2 } from 'lucide-react';
 import { Modal } from '../common/Modal';
+import { useI18n } from '../common/i18n';
 
 interface BugReportModalProps {
   open: boolean;
@@ -13,8 +14,8 @@ export const BugReportModal: React.FC<BugReportModalProps> = ({
   open,
   onClose,
   onSubmit,
-  isItalian = false,
 }) => {
+  const { l } = useI18n();
   const [category, setCategory] = useState<'bug' | 'idea'>('bug');
   const [details, setDetails] = useState('');
   const [busy, setBusy] = useState(false);
@@ -31,7 +32,7 @@ export const BugReportModal: React.FC<BugReportModalProps> = ({
         setDetails('');
         onClose();
       } else {
-        setError(res.error || 'Failed to send feedback');
+        setError(res.error || l('Failed to send feedback', 'Invio feedback fallito'));
       }
     } finally {
       setBusy(false);
@@ -39,7 +40,7 @@ export const BugReportModal: React.FC<BugReportModalProps> = ({
   };
 
   return (
-    <Modal open={open} onClose={onClose} title={isItalian ? 'Segnala un problema / Idea' : 'Report a Problem / Suggest'} size="sm">
+    <Modal open={open} onClose={onClose} title={l('Report a Problem / Suggest', 'Segnala un problema / Idea')} size="sm">
       <form onSubmit={handleSubmit} className="flex-col gap-3">
         <div className="flex gap-2">
           <button
@@ -48,7 +49,7 @@ export const BugReportModal: React.FC<BugReportModalProps> = ({
             style={{ flex: 1, justifyContent: 'center' }}
             onClick={() => setCategory('bug')}
           >
-            <Bug size={14} /> {isItalian ? 'Malfunzionamento' : 'Bug'}
+            <Bug size={14} /> {l('Bug', 'Malfunzionamento')}
           </button>
           <button
             type="button"
@@ -56,22 +57,27 @@ export const BugReportModal: React.FC<BugReportModalProps> = ({
             style={{ flex: 1, justifyContent: 'center' }}
             onClick={() => setCategory('idea')}
           >
-            <Lightbulb size={14} /> {isItalian ? 'Nuova Idea' : 'Feature Idea'}
+            <Lightbulb size={14} /> {l('Feature Idea', 'Nuova Idea')}
           </button>
         </div>
 
         <div className="field-group">
-          <label className="field-label">{isItalian ? 'Dettagli' : 'Details'}</label>
+          <div className="flex justify-between">
+            <label className="field-label">{l('Details', 'Dettagli')}</label>
+            <span className="mono" style={{ fontSize: 11, color: 'var(--color-on-surface-variant)' }}>
+              {details.length}/500
+            </span>
+          </div>
           <textarea
             className="textarea"
             rows={5}
+            maxLength={500}
             value={details}
             onChange={(e) => setDetails(e.target.value)}
-            placeholder={
-              isItalian
-                ? 'Descrivi il problema o il suggerimento. Nessun log o chiave privata viene allegata.'
-                : 'Describe the issue or idea. No keys, messages, or sensitive logs are attached.'
-            }
+            placeholder={l(
+              'Describe the issue or idea. No keys, messages, or sensitive logs are attached.',
+              'Descrivi il problema o il suggerimento. Nessun log o chiave privata viene allegata.',
+            )}
             required
           />
         </div>
@@ -80,7 +86,7 @@ export const BugReportModal: React.FC<BugReportModalProps> = ({
 
         <button type="submit" className="btn btn-primary w-full" disabled={busy || !details.trim()}>
           {busy && <Loader2 size={16} className="spin" />}
-          {isItalian ? 'Invia Feedback' : 'Send Feedback'}
+          {l('Send Feedback', 'Invia Feedback')}
         </button>
       </form>
     </Modal>

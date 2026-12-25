@@ -2,6 +2,7 @@ import React from 'react';
 import { RefreshCw, Sparkles } from 'lucide-react';
 import type { UpdateInfo } from '../../types';
 import { Modal } from '../common/Modal';
+import { useI18n } from '../common/i18n';
 
 interface UpdateChangelogModalProps {
   open: boolean;
@@ -35,6 +36,7 @@ export const UpdateChangelogModal: React.FC<UpdateChangelogModalProps> = ({
   isBeta = false,
   onReloadUpdate,
 }) => {
+  const { l } = useI18n();
   const lines = updateInfo?.changelog ? parseChangelogLines(updateInfo.changelog) : [];
 
   return (
@@ -44,28 +46,28 @@ export const UpdateChangelogModal: React.FC<UpdateChangelogModalProps> = ({
       title={
         <span className="flex items-center gap-2">
           <Sparkles size={18} color={isBeta ? 'var(--cc-beta-accent)' : 'var(--cc-stable-accent)'} />
-          What's New & Changelog
+          {l("What's New & Changelog", 'Novità e Changelog')}
         </span>
       }
-      subtitle={`Current: ${currentVersion}${updateInfo ? ` • Latest: ${updateInfo.versionName || `v${updateInfo.versionCode}`}` : ''}`}
+      subtitle={`${l('Current', 'Attuale')}: ${currentVersion}${updateInfo ? ` • ${l('Latest', 'Ultima')}: ${updateInfo.versionName || `v${updateInfo.versionCode}`}` : ''}`}
       size="md"
       footer={
         <>
-          <button type="button" className="btn btn-ghost" onClick={onClose}>Close</button>
+          <button type="button" className="btn btn-ghost" onClick={onClose}>{l('Close', 'Chiudi')}</button>
           {onReloadUpdate && (
             <button type="button" className="btn btn-primary" onClick={onReloadUpdate}>
-              <RefreshCw size={15} /> Reload PWA
+              <RefreshCw size={15} /> {l('Reload / Update PWA', 'Ricarica / Aggiorna PWA')}
             </button>
           )}
         </>
       }
     >
       <div className="flex-col gap-2">
-        <div className="flex items-center gap-2" style={{ marginBottom: 6 }}>
+        <div className="flex items-center gap-2" style={{ marginBottom: 6, flexWrap: 'wrap' }}>
           <span className="badge" style={{ background: isBeta ? 'rgba(255,152,0,0.16)' : 'rgba(0,112,235,0.16)', color: isBeta ? 'var(--cc-beta-text)' : 'var(--cc-stable-text)' }}>
-            {isBeta ? 'Beta Channel' : 'Stable Channel'}
+            {isBeta ? l('Beta Channel', 'Canale Beta') : l('Stable Channel', 'Canale Stabile')}
           </span>
-          <span className="badge badge-verified">E2EE v2 Wire-Compatible</span>
+          <span className="badge badge-verified">{l('E2EE v2 Multi-Device', 'E2EE v2 Multi-Dispositivo')}</span>
         </div>
 
         {lines.length > 0 ? (
@@ -78,13 +80,22 @@ export const UpdateChangelogModal: React.FC<UpdateChangelogModalProps> = ({
           <div className="section-card flex-col gap-2" style={{ marginBottom: 0 }}>
             <div style={{ fontWeight: 700 }}>CryptionChat Web {currentVersion}</div>
             <div style={{ fontSize: 13, color: 'var(--color-on-surface-variant)' }}>
-              • Full X3DH + Double Ratchet (DR1) & Group Sender Keys (SK1) wire compatibility with Android.
+              • {l(
+                'Simultaneous multi-device support (Android + Web) with QR Device Linking & CC-DEV-CERT-v1 certification.',
+                'Supporto multi-dispositivo simultaneo (Android + Web) con collegamento QR e certificazione CC-DEV-CERT-v1.',
+              )}
             </div>
             <div style={{ fontSize: 13, color: 'var(--color-on-surface-variant)' }}>
-              • CTR2 64KB chunked Encrypt-then-MAC attachments, encrypted IndexedDB vault, and offline outbox.
+              • {l(
+                'Full X3DH + Double Ratchet (DR1) fan-out, Group Sender Keys (SK1/SK2), and CTR2 64KB Encrypt-then-MAC attachments.',
+                'Fan-out completo X3DH + Double Ratchet (DR1), Sender Keys gruppo (SK1/SK2) e allegati CTR2 64KB Encrypt-then-MAC.',
+              )}
             </div>
             <div style={{ fontSize: 13, color: 'var(--color-on-surface-variant)' }}>
-              • WebRTC E2EE voice calls, Pollinations AI images, Stickers ZIP, Panic Code & Stealth Camouflage.
+              • {l(
+                'WebRTC E2EE voice calls, Desktop notifications, Voice transcription, Pollinations AI, Stickers ZIP & Panic triggers.',
+                'Chiamate vocali E2EE WebRTC, notifiche desktop, trascrizione vocale, immagini AI Pollinations, sticker ZIP e trigger Panic.',
+              )}
             </div>
           </div>
         )}

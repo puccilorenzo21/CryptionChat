@@ -29,7 +29,9 @@ object X3dhHelper {
         @SerializedName("ek_a") val ekA: String,
         @SerializedName("spk_id_b") val spkIdB: Int,
         @SerializedName("opk_id_b") val opkIdB: Int? = null,
-        @SerializedName("ts") val ts: Long = System.currentTimeMillis()
+        @SerializedName("ts") val ts: Long = System.currentTimeMillis(),
+        @SerializedName("sdn") val sdn: Int? = null,
+        @SerializedName("rdn") val rdn: Int? = null
     )
 
     fun clearRuntimeCaches() {
@@ -121,24 +123,35 @@ object X3dhHelper {
     fun initiateSession(
         myUserId: Int,
         remoteBundle: IdentityKeyManager.RemotePreKeyBundle,
-        sessionAliasKey: String = DoubleRatchetHelper.pairwiseSessionKey(remoteBundle.userId),
-        context: Context? = null
+        sessionAliasKey: String = DoubleRatchetHelper.pairwiseSessionKey(remoteBundle.userId, remoteBundle.deviceNum),
+        context: Context? = null,
+        myDeviceNum: Int = IdentityKeyManager.getMyDeviceNum(context, myUserId)
     ): Pair<String, String>? {
-        if (myUserId <= 0 || sessionAliasKey.isBlank() || remoteBundle.userId == myUserId) return null
+        val peerDeviceNum = remoteBundle.deviceNum.coerceAtLeast(1)
+        val effMyDeviceNum = myDeviceNum.coerceAtLeast(1)
+        if (myUserId <= 0 || sessionAliasKey.isBlank()) return null
+        if (remoteBundle.userId == myUserId && peerDeviceNum == effMyDeviceNum) return null
 
         if (!IdentityKeyManager.verifyRemoteBundle(remoteBundle)) {
-            logError("Verifica firme PreKeyBundle remoto fallita per userId=${remoteBundle.userId}")
+            logError("Verifica firme PreKeyBundle remoto fallita per userId=${remoteBundle.userId} dev=$peerDeviceNum")
             return null
         }
 
+        // Skip TOFU pin check for our own sibling device only after verifying its key or pinning under (myUserId, peerDeviceNum)
         val tofu = IdentityKeyManager.evaluateOrPinIdentity(
             context = context,
             peerUserId = remoteBundle.userId,
             ikSignPubB64 = remoteBundle.ikSignPubB64,
-            ikDhPubB64 = remoteBundle.ikDhPubB64
+            ikDhPubB64 = remoteBundle.ikDhPubB64,
+            deviceNum = peerDeviceNum,
+            authByDeviceNum = remoteBundle.authByDeviceNum,
+            authCertSig = remoteBundle.authCertSig,
+            authCertTs = remoteBundle.authCertTs,
+            platform = remoteBundle.platform,
+            isPrimary = remoteBundle.isPrimary ?: (peerDeviceNum == 1)
         )
         if (!tofu.allowed) {
-            logError("TOFU fail-closed: Identity Key cambiata per peer=${remoteBundle.userId}")
+            logError("TOFU fail-closed: Identity Key cambiata per peer=${remoteBundle.userId} dev=$peerDeviceNum")
             return null
         }
 
@@ -193,7 +206,9 @@ object X3dhHelper {
             ekA = ekA.second,
             spkIdB = remoteBundle.spkId,
             opkIdB = if (useOpk) remoteBundle.opkId else null,
-            ts = nowTs
+            ts = nowTs,
+            sdn = effMyDeviceNum,
+            rdn = peerDeviceNum
         )
         val x3dhInitHeaderJson = gson.toJson(initHeader)
 
@@ -229,9 +244,12 @@ object X3dhHelper {
         sessionAliasKey: String = DoubleRatchetHelper.pairwiseSessionKey(peerUserId),
         context: Context? = null,
         allowIdentityUpdate: Boolean = true,
-        consumeOpkImmediately: Boolean = true
+        consumeOpkImmediately: Boolean = true,
+        myDeviceNum: Int = IdentityKeyManager.getMyDeviceNum(context, myUserId),
+        peerDeviceNum: Int = 0
     ): String? {
         val header = parseHeader(x3dhInitHeaderJson) ?: return null
+        val resolvedPeerDev = if (peerDeviceNum > 0) peerDeviceNum else (header.sdn ?: 1)
         return acceptSession(
             myUserId = myUserId,
             peerUserId = peerUserId,
@@ -239,7 +257,9 @@ object X3dhHelper {
             sessionAliasKey = sessionAliasKey,
             context = context,
             allowIdentityUpdate = allowIdentityUpdate,
-            consumeOpkImmediately = consumeOpkImmediately
+            consumeOpkImmediately = consumeOpkImmediately,
+            myDeviceNum = myDeviceNum,
+            peerDeviceNum = resolvedPeerDev
         )
     }
 
@@ -247,10 +267,11 @@ object X3dhHelper {
         myUserId: Int,
         peerUserId: Int,
         header: X3dhInitHeader,
-        context: Context? = null
+        context: Context? = null,
+        peerDeviceNum: Int = header.sdn ?: 1
     ) {
         val opkId = header.opkIdB ?: return
-        val cacheKey = "$myUserId|$peerUserId|${header.ekA}|$opkId"
+        val cacheKey = "$myUserId|$peerUserId|$peerDeviceNum|${header.ekA}|$opkId"
         val consumed = IdentityKeyManager.consumeOneTimePreKey(opkId, myUserId, context)
         if (consumed != null) {
             pruneExpiredOpkCache()
@@ -262,12 +283,17 @@ object X3dhHelper {
         myUserId: Int,
         peerUserId: Int,
         header: X3dhInitHeader,
-        sessionAliasKey: String = DoubleRatchetHelper.pairwiseSessionKey(peerUserId),
+        sessionAliasKey: String = DoubleRatchetHelper.pairwiseSessionKey(peerUserId, header.sdn ?: 1),
         context: Context? = null,
         allowIdentityUpdate: Boolean = true,
-        consumeOpkImmediately: Boolean = true
+        consumeOpkImmediately: Boolean = true,
+        myDeviceNum: Int = IdentityKeyManager.getMyDeviceNum(context, myUserId),
+        peerDeviceNum: Int = header.sdn ?: 1
     ): String? {
-        if (myUserId <= 0 || peerUserId <= 0 || peerUserId == myUserId || sessionAliasKey.isBlank()) return null
+        val effMyDeviceNum = myDeviceNum.coerceAtLeast(1)
+        val effPeerDeviceNum = peerDeviceNum.coerceAtLeast(1)
+        if (myUserId <= 0 || peerUserId <= 0 || sessionAliasKey.isBlank()) return null
+        if (peerUserId == myUserId && effPeerDeviceNum == effMyDeviceNum) return null
         if (header.ver != 2 || header.spkIdB <= 0) return null
         if (header.ikSignA.isBlank() || header.ikDhA.isBlank() || header.ikDhSigA.isBlank() || header.ekA.isBlank()) {
             return null
@@ -282,25 +308,26 @@ object X3dhHelper {
             ikDhSigV2B64 = header.ikDhSigV2A
         )
         if (!sigOk) {
-            logError("Firma ik_dh_sig_a non valida per peer=$peerUserId")
+            logError("Firma ik_dh_sig_a non valida per peer=$peerUserId dev=$effPeerDeviceNum")
             return null
         }
 
-        val existingTrust = IdentityKeyManager.getTrustedIdentity(context, peerUserId)
+        val existingTrust = IdentityKeyManager.getTrustedIdentity(context, peerUserId, effPeerDeviceNum)
         if (existingTrust != null) {
             val keysMatch = existingTrust.ikSignPubB64 == header.ikSignA &&
                 existingTrust.ikDhPubB64 == header.ikDhA
             if (existingTrust.trustState == TrustedIdentityEntity.STATE_KEY_CHANGED) {
-                logError("TOFU fail-closed: Identity Key in attesa di conferma per peer=$peerUserId")
+                logError("TOFU fail-closed: Identity Key in attesa di conferma per peer=$peerUserId dev=$effPeerDeviceNum")
                 return null
             }
             val isRejectedOldKey = !keysMatch && IdentityKeyManager.isRejectedPeerIdentity(
                 context = context,
                 peerUserId = peerUserId,
                 ikSignPubB64 = header.ikSignA,
-                ikDhPubB64 = header.ikDhA
+                ikDhPubB64 = header.ikDhA,
+                deviceNum = effPeerDeviceNum
             )
-            if (!keysMatch && (!allowIdentityUpdate || isRejectedOldKey || IdentityKeyManager.isOlderThanPeerResolution(context, peerUserId, header.ts))) {
+            if (!keysMatch && (!allowIdentityUpdate || isRejectedOldKey || IdentityKeyManager.isOlderThanPeerResolution(context, peerUserId, header.ts, effPeerDeviceNum))) {
                 return null
             }
         }
@@ -309,10 +336,11 @@ object X3dhHelper {
             context = context,
             peerUserId = peerUserId,
             ikSignPubB64 = header.ikSignA,
-            ikDhPubB64 = header.ikDhA
+            ikDhPubB64 = header.ikDhA,
+            deviceNum = effPeerDeviceNum
         )
         if (!tofu.allowed) {
-            logError("TOFU fail-closed: Identity Key cambiata per peer=$peerUserId")
+            logError("TOFU fail-closed: Identity Key cambiata per peer=$peerUserId dev=$effPeerDeviceNum")
             return null
         }
 
@@ -325,7 +353,7 @@ object X3dhHelper {
         val opkB = if (header.opkIdB != null) {
             val nowMs = System.currentTimeMillis()
             pruneExpiredOpkCache(nowMs)
-            val cacheKey = "$myUserId|$peerUserId|${header.ekA}|${header.opkIdB}"
+            val cacheKey = "$myUserId|$peerUserId|$effPeerDeviceNum|${header.ekA}|${header.opkIdB}"
             val fetched = if (consumeOpkImmediately) {
                 IdentityKeyManager.consumeOneTimePreKey(header.opkIdB, myUserId, context)
             } else {

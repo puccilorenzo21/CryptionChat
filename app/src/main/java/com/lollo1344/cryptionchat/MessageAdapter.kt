@@ -165,7 +165,15 @@ class MessageAdapter(
     private val uiDecryptCache = ConcurrentHashMap<String, String>()
     private val pendingAsyncDecrypts = ConcurrentHashMap.newKeySet<String>()
 
-    private fun scheduleAsyncDecrypt(context: Context, ciphertext: String, isDr: Boolean) {
+    private fun scheduleAsyncDecrypt(
+        context: Context,
+        ciphertext: String,
+        isDr: Boolean,
+        senderUserId: Int = -1,
+        senderDeviceNum: Int = 1,
+        senderUsername: String? = null
+    ) {
+        val effDev = senderDeviceNum.coerceAtLeast(1)
         val cacheKey = DoubleRatchetHelper.sha256Hex(ciphertext)
         if (!pendingAsyncDecrypts.add(cacheKey)) return
         val appCtx = context.applicationContext
@@ -173,20 +181,30 @@ class MessageAdapter(
             try {
                 val result = if (isDr) {
                     val prefs = SecurePrefs.get(appCtx)
-                    val peerId = listOf(
-                        "private_peer_uid_$groupId",
-                        "peer_user_id_$groupId",
-                        "other_user_id_$groupId",
-                        "private_peer_$groupId"
-                    ).firstNotNullOfOrNull { prefKey ->
-                        prefs.getInt(prefKey, -1).takeIf { it > 0 }
+                    val myUsername = prefs.getString("username", "") ?: ""
+                    val myDev = IdentityKeyManager.getMyDeviceNum(appCtx, currentUserId)
+                    val isOwnSibling = (senderUserId == currentUserId && effDev != myDev) ||
+                        (senderUserId <= 0 && !senderUsername.isNullOrBlank() && myUsername.isNotBlank() &&
+                            senderUsername.equals(myUsername, ignoreCase = true) && effDev != myDev)
+                    val peerId = if (isOwnSibling) {
+                        currentUserId
+                    } else {
+                        listOf(
+                            "private_peer_uid_$groupId",
+                            "peer_user_id_$groupId",
+                            "other_user_id_$groupId",
+                            "private_peer_$groupId"
+                        ).firstNotNullOfOrNull { prefKey ->
+                            prefs.getInt(prefKey, -1).takeIf { it > 0 }
+                        }
                     }
                     if (peerId != null && groupId > 0) {
                         E2eeSessionOrchestrator.decryptPairwiseMessage(
                             context = appCtx,
                             myUserId = currentUserId,
                             peerUserId = peerId,
-                            drPayload = ciphertext
+                            drPayload = ciphertext,
+                            peerDeviceNum = effDev
                         )
                     } else null
                 } else {
@@ -205,9 +223,15 @@ class MessageAdapter(
         }
     }
 
-    private fun decryptPayload(context: Context?, ciphertext: String?): String? {
+    private fun decryptPayload(
+        context: Context?,
+        ciphertext: String?,
+        senderUserId: Int = -1,
+        senderDeviceNum: Int = 1,
+        senderUsername: String? = null
+    ): String? {
         if (ciphertext.isNullOrBlank()) return null
-        val isSk = ciphertext.startsWith(SenderKeyHelper.SK_PREFIX)
+        val isSk = SenderKeyHelper.isSkPayload(ciphertext)
         val isDr = ciphertext.startsWith(DoubleRatchetHelper.DR_PREFIX)
         val isE2eeV2 = isSk || isDr
         if (!isE2eeV2 && (groupKey.isNullOrEmpty() || groupIv.isNullOrEmpty())) {
@@ -223,7 +247,7 @@ class MessageAdapter(
             }
             // Never acquire pairwiseLock or invoke E2eeSessionOrchestrator on UI thread -> async IO!
             if (context != null && groupId > 0) {
-                scheduleAsyncDecrypt(context, ciphertext, isDr = true)
+                scheduleAsyncDecrypt(context, ciphertext, isDr = true, senderUserId = senderUserId, senderDeviceNum = senderDeviceNum, senderUsername = senderUsername)
             }
             return null
         }
@@ -244,7 +268,7 @@ class MessageAdapter(
         if (message.tempId != null || message.message.isBlank()) return null
         val cacheKey = "${message.id}:${message.message.hashCode()}"
         fileMetadataCache[cacheKey]?.let { return it }
-        val decrypted = decryptPayload(context, message.message) ?: return null
+        val decrypted = decryptPayload(context, message.message, message.userId, message.senderDeviceNum) ?: return null
         val trimmed = decrypted.trim()
         if (!trimmed.startsWith("{") || !trimmed.endsWith("}")) return null
         return try {
@@ -508,7 +532,7 @@ class MessageAdapter(
                     DownloadTracker.updateProgress(fileId, 90)
 
                     val allowLegacyStream = !(message.message.startsWith(DoubleRatchetHelper.DR_PREFIX) ||
-                            message.message.startsWith(SenderKeyHelper.SK_PREFIX))
+                            SenderKeyHelper.isSkPayload(message.message))
                     var decryptedOk = false
                     try {
                         FileInputStream(tempEncryptedFile).use { fis ->
@@ -883,10 +907,10 @@ class MessageAdapter(
             }
         }
         if (message.replyToMessageType != "text") {
-            val isEncryptedPayload = rawReply?.startsWith(SenderKeyHelper.SK_PREFIX) == true ||
+            val isEncryptedPayload = SenderKeyHelper.isSkPayload(rawReply) ||
                     rawReply?.startsWith(DoubleRatchetHelper.DR_PREFIX) == true
             if (isEncryptedPayload) {
-                val decryptedMeta = decryptPayload(context, rawReply)?.trim()
+                val decryptedMeta = decryptPayload(context, rawReply, -1, message.replyToSenderDeviceNum ?: 1, message.replyToUsername)?.trim()
                 if (decryptedMeta != null && decryptedMeta.startsWith("{") && decryptedMeta.endsWith("}")) {
                     try {
                         val meta = Gson().fromJson(decryptedMeta, FileMetadata::class.java)
@@ -906,7 +930,7 @@ class MessageAdapter(
             return rawReply
         }
 
-        val decrypted = decryptPayload(context, rawReply)
+        val decrypted = decryptPayload(context, rawReply, -1, message.replyToSenderDeviceNum ?: 1, message.replyToUsername)
 
         if (decrypted?.contains("[REQ_LOC]") == true) {
             return context?.getString(R.string.chat_location_request_preview)
@@ -959,7 +983,7 @@ class MessageAdapter(
 
         override fun bind(message: Message) {
             super.bind(message)
-            val decryptedMessage = if (message.tempId != null) message.message else decryptPayload(itemView.context, message.message)
+            val decryptedMessage = if (message.tempId != null) message.message else decryptPayload(itemView.context, message.message, message.userId, message.senderDeviceNum)
 
             if (decryptedMessage?.contains("[REQ_LOC]") == true) {
                 messageText.text = itemView.context.getString(R.string.loc_requested_by_me)
@@ -1011,7 +1035,7 @@ class MessageAdapter(
         override fun bind(message: Message) {
             super.bind(message)
             usernameText.text = message.username
-            val decryptedMessage = decryptPayload(itemView.context, message.message)
+            val decryptedMessage = decryptPayload(itemView.context, message.message, message.userId, message.senderDeviceNum)
 
             textDistanceInfo?.visibility = View.GONE
 

@@ -39,7 +39,9 @@ object LocalMessageManager {
                 audioDuration = entity.audioDuration,
                 reactions = if (!entity.reactionsJson.isNullOrEmpty()) gson.fromJson(entity.reactionsJson, reactionType) else null,
                 isViewOnce = entity.isViewOnce,
-                isViewedByMe = entity.isViewedByMe
+                isViewedByMe = entity.isViewedByMe,
+                senderDeviceNum = entity.senderDeviceNum,
+                clientMsgId = entity.clientMsgId
             )
         }
     }
@@ -76,7 +78,9 @@ object LocalMessageManager {
                 audioDuration = msg.audioDuration,
                 reactionsJson = if (msg.reactions != null) gson.toJson(msg.reactions) else null,
                 isViewOnce = msg.isViewOnce,
-                isViewedByMe = msg.isViewedByMe
+                isViewedByMe = msg.isViewedByMe,
+                senderDeviceNum = msg.senderDeviceNum,
+                clientMsgId = msg.clientMsgId
             )
         }
         dao.deleteMessagesNotIn(groupId, messages.map { it.id })

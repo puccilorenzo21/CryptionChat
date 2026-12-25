@@ -18,7 +18,7 @@ import java.security.SecureRandom
         TrustedIdentityEntity::class,
         PendingMessageEntity::class
     ],
-    version = 4,
+    version = 5,
     exportSchema = false
 )
 abstract class AppDatabase : RoomDatabase() {
@@ -56,6 +56,45 @@ abstract class AppDatabase : RoomDatabase() {
                 )
                 db.execSQL("CREATE UNIQUE INDEX IF NOT EXISTS `index_pending_outbox_tempId` ON `pending_outbox` (`tempId`)")
                 db.execSQL("CREATE INDEX IF NOT EXISTS `index_pending_outbox_groupId` ON `pending_outbox` (`groupId`)")
+            }
+        }
+
+        private val MIGRATION_4_5 = object : Migration(4, 5) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `trusted_identities_new` (
+                        `peerUserId` INTEGER NOT NULL,
+                        `deviceNum` INTEGER NOT NULL,
+                        `ikSignPubB64` TEXT NOT NULL,
+                        `ikDhPubB64` TEXT NOT NULL,
+                        `fingerprintHex` TEXT NOT NULL,
+                        `trustState` TEXT NOT NULL,
+                        `firstSeenAt` INTEGER NOT NULL,
+                        `verifiedAt` INTEGER,
+                        `authByDeviceNum` INTEGER,
+                        `authCertSig` TEXT,
+                        `authCertTs` INTEGER,
+                        `platform` TEXT,
+                        `isPrimary` INTEGER NOT NULL,
+                        PRIMARY KEY(`peerUserId`, `deviceNum`)
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL(
+                    """
+                    INSERT OR REPLACE INTO `trusted_identities_new`
+                    (`peerUserId`, `deviceNum`, `ikSignPubB64`, `ikDhPubB64`, `fingerprintHex`, `trustState`, `firstSeenAt`, `verifiedAt`, `authByDeviceNum`, `authCertSig`, `authCertTs`, `platform`, `isPrimary`)
+                    SELECT `peerUserId`, 1, `ikSignPubB64`, `ikDhPubB64`, `fingerprintHex`, `trustState`, `firstSeenAt`, `verifiedAt`, NULL, NULL, NULL, 'android', 1
+                    FROM `trusted_identities`
+                    """.trimIndent()
+                )
+                db.execSQL("DROP TABLE `trusted_identities`")
+                db.execSQL("ALTER TABLE `trusted_identities_new` RENAME TO `trusted_identities`")
+                db.execSQL("ALTER TABLE `local_messages` ADD COLUMN `senderDeviceNum` INTEGER NOT NULL DEFAULT 1")
+                db.execSQL("ALTER TABLE `local_messages` ADD COLUMN `clientMsgId` TEXT")
+                db.execSQL("ALTER TABLE `pending_outbox` ADD COLUMN `envelopesJson` TEXT")
+                db.execSQL("ALTER TABLE `pending_outbox` ADD COLUMN `expectedDevices` TEXT")
             }
         }
 
@@ -170,7 +209,7 @@ abstract class AppDatabase : RoomDatabase() {
                 DB_NAME
             )
                 .openHelperFactory(SupportOpenHelperFactory(passphrase))
-                .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4)
+                .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5)
                 .allowMainThreadQueries()
                 .build()
         }

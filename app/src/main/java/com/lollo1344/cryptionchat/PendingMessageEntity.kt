@@ -35,5 +35,7 @@ data class PendingMessageEntity(
     val e2eeVersion: Int = 2,
     val fileKeyHex: String? = null,
     val fileIvHex: String? = null,
-    val createdAtMs: Long = System.currentTimeMillis()
+    val createdAtMs: Long = System.currentTimeMillis(),
+    val envelopesJson: String? = null,
+    val expectedDevices: String? = null
 )

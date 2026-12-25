@@ -414,13 +414,24 @@ function normalizeResponseEnvelope<T>(raw: unknown, httpStatus: number): ApiResp
       rawStatus === 'error' ||
       rawStatus === 'banned' ||
       rawStatus === 'unauthorized' ||
-      rawStatus === 'ended'
+      rawStatus === 'ended' ||
+      rawStatus === 'devices_changed' ||
+      rawStatus === 'call_unavailable'
         ? rawStatus
         : 'error';
+    const activeDevices = Array.isArray(obj.active_devices)
+      ? obj.active_devices
+          .filter((d): d is Record<string, unknown> => Boolean(d && typeof d === 'object'))
+          .map((d) => ({
+            user_id: toNum(d.user_id),
+            device_num: toNum(d.device_num, 1),
+          }))
+      : undefined;
     return {
       status: validStatus,
       message: typeof obj.message === 'string' ? obj.message : '',
       data: (obj.data ?? null) as T | null,
+      ...(activeDevices ? { active_devices: activeDevices } : {}),
     };
   }
   return {

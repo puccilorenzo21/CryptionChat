@@ -79,7 +79,7 @@ export async function computeX3dhSessionId(
   return bytesToHex(mac).slice(0, 16);
 }
 
-/** Serialize `X3dhInitHeader` omitting `opk_id_b` / `ik_dh_sig_v2_a` when null/undefined. */
+/** Serialize `X3dhInitHeader` omitting optional null/undefined fields. */
 export function serializeX3dhInitHeader(header: X3dhInitHeader): string {
   const obj: Record<string, unknown> = {
     ver: 2,
@@ -92,6 +92,12 @@ export function serializeX3dhInitHeader(header: X3dhInitHeader): string {
   };
   if (header.opk_id_b != null) {
     obj.opk_id_b = header.opk_id_b;
+  }
+  if (header.sdn != null && header.sdn > 0) {
+    obj.sdn = header.sdn;
+  }
+  if (header.rdn != null && header.rdn > 0) {
+    obj.rdn = header.rdn;
   }
   obj.ts = header.ts;
   return JSON.stringify(obj);
@@ -131,6 +137,12 @@ export function parseX3dhInitHeader(json: string): X3dhInitHeader | null {
     if (typeof raw.opk_id_b === 'number' && Number.isFinite(raw.opk_id_b)) {
       header.opk_id_b = raw.opk_id_b;
     }
+    if (typeof raw.sdn === 'number' && Number.isInteger(raw.sdn) && raw.sdn > 0) {
+      header.sdn = raw.sdn;
+    }
+    if (typeof raw.rdn === 'number' && Number.isInteger(raw.rdn) && raw.rdn > 0) {
+      header.rdn = raw.rdn;
+    }
     return header;
   } catch {
     return null;
@@ -167,13 +179,26 @@ export async function initiateX3dhSession(params: {
   myIdentity: IdentityKeyPair;
   peerBundle: PeerBundle;
   existingPeerTrust: TrustRecord | null;
+  myDeviceNum?: number;
+  peerDeviceNum?: number;
+  certifiedByPrimary?: boolean;
+  primaryTrustState?: TrustRecord['trustState'];
   nowMs?: number;
 }): Promise<X3dhInitiatorResult> {
-  const { myIdentity, peerBundle, existingPeerTrust, nowMs = Date.now() } = params;
+  const {
+    myIdentity,
+    peerBundle,
+    existingPeerTrust,
+    myDeviceNum = 1,
+    peerDeviceNum = peerBundle.device_num ?? 1,
+    certifiedByPrimary,
+    primaryTrustState,
+    nowMs = Date.now(),
+  } = params;
 
   const bundleValid = await verifyRemoteBundle(peerBundle);
   if (!bundleValid) {
-    throw new Error(`Invalid remote prekey bundle for user ${peerBundle.user_id}`);
+    throw new Error(`Invalid remote prekey bundle for user ${peerBundle.user_id}:${peerDeviceNum}`);
   }
 
   const peerTrust = await evaluateOrPinIdentity(
@@ -182,6 +207,14 @@ export async function initiateX3dhSession(params: {
     peerBundle.identity_sign_key,
     peerBundle.identity_dh_key,
     nowMs,
+    {
+      deviceNum: peerDeviceNum,
+      authByDeviceNum: peerBundle.auth_by_device_num ?? null,
+      authCertSig: peerBundle.auth_cert_sig ?? null,
+      authCertTs: peerBundle.auth_cert_ts ?? null,
+      certifiedByPrimary,
+      primaryTrustState,
+    },
   );
   if (!peerTrust.allowed) {
     const err = new Error(`TOFU KEY_CHANGED blocked X3DH initiation for user ${peerBundle.user_id}`);
@@ -237,6 +270,8 @@ export async function initiateX3dhSession(params: {
       ek_a: ekA.pubB64,
       spk_id_b: peerBundle.spk_id,
       ...(useOpk && peerBundle.opk_id != null ? { opk_id_b: peerBundle.opk_id } : {}),
+      ...(myDeviceNum > 1 ? { sdn: myDeviceNum } : {}),
+      ...(peerDeviceNum > 1 ? { rdn: peerDeviceNum } : {}),
       ts: nowMs,
     };
     const x3dhHeaderJson = serializeX3dhInitHeader(x3dhHeader);
@@ -277,8 +312,10 @@ export async function initiateX3dhSession(params: {
  */
 export async function acceptX3dhSession(params: {
   myUserId: number;
+  myDeviceNum?: number;
   myIdentity: IdentityKeyPair;
   peerUserId: number;
+  peerDeviceNum?: number;
   x3dhInitHeaderJson: string;
   existingPeerTrust: TrustRecord | null;
   findSignedPreKey: (spkId: number) => SignedPreKey | null;
@@ -286,24 +323,35 @@ export async function acceptX3dhSession(params: {
   findCachedOpk?: (cacheKey: string) => OneTimePreKey | null;
   /** When false (historical message decrypt), never overwrite pinned peer identity or flip TOFU to KEY_CHANGED. */
   allowIdentityUpdate?: boolean;
+  certifiedByPrimary?: boolean;
+  primaryTrustState?: TrustRecord['trustState'];
   nowMs?: number;
 }): Promise<X3dhResponderResult> {
   const {
     myUserId,
+    myDeviceNum = 1,
     myIdentity,
     peerUserId,
+    peerDeviceNum: explicitPeerDeviceNum,
     x3dhInitHeaderJson,
     existingPeerTrust,
     findSignedPreKey,
     findOneTimePreKey,
     findCachedOpk,
     allowIdentityUpdate = true,
+    certifiedByPrimary,
+    primaryTrustState,
     nowMs = Date.now(),
   } = params;
 
   const header = parseX3dhInitHeader(x3dhInitHeaderJson);
   if (!header) {
     throw new Error('Invalid X3dhInitHeader JSON');
+  }
+  const peerDeviceNum = explicitPeerDeviceNum ?? header.sdn ?? 1;
+  // Never accept a handshake claiming to be from the exact same (userId, deviceNum) instance.
+  if (peerUserId === myUserId && peerDeviceNum === myDeviceNum) {
+    throw new Error('Refusing self-device X3DH handshake');
   }
 
   const ikSigValid = await verifyIkDhSignatureDual(
@@ -335,6 +383,11 @@ export async function acceptX3dhSession(params: {
       header.ik_sign_a,
       header.ik_dh_a,
       nowMs,
+      {
+        deviceNum: peerDeviceNum,
+        certifiedByPrimary,
+        primaryTrustState,
+      },
     );
     if (!peerTrust.allowed) {
       const err = new Error(`TOFU KEY_CHANGED blocked X3DH accept for user ${peerUserId}`);

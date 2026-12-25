@@ -1,4 +1,4 @@
-﻿# CryptionChat Web â€” Cryptography & E2EE Protocol Specification
+# CryptionChat Web — Cryptography & E2EE Protocol Specification
 
 > Source of truth: Android Kotlin implementation in `app/src/main/java/com/lollo1344/cryptionchat/` (read-only audit).
 > Goal: **100% wire-level interoperability** between CryptionChat Web (WebCrypto API / TypeScript) and CryptionChat Android (JCA / Gson).
@@ -19,7 +19,7 @@ CryptionChat supports **E2EE v2** (current default) and **E2EE v1 / legacy** dec
 | File & voice attachments (current) | Binary magic `CTR2` | Chunked AES-256-CTR + HMAC-SHA256 (Encrypt-then-MAC) | Per-file random 32B key in v2 | `EncryptionHelper.kt`, `BackgroundUploadManager.kt` |
 | File attachments (legacy decrypt) | Binary magic `CTR1` | AES-256-CTR (unauthenticated) | No | `EncryptionHelper.kt` |
 | File attachments (legacy decrypt) | *(no magic)* | AES-256-CBC/PKCS#5(PKCS#7) | No | `EncryptionHelper.kt` |
-| Key verification QR | `cryptionchat://verify?v=2&uid=<id>&fp=<hex64>` | 5200Ã— iterated SHA-256 fingerprint | N/A | `ChatActivity.kt`, `EcdhHelper.kt`, `QrCodeHelper.kt` |
+| Key verification QR | `cryptionchat://verify?v=2&uid=<id>&fp=<hex64>` | 5200× iterated SHA-256 fingerprint | N/A | `ChatActivity.kt`, `EcdhHelper.kt`, `QrCodeHelper.kt` |
 
 ---
 
@@ -43,7 +43,7 @@ Source: `EcdhHelper.kt`
 - **ECDSA signature** (`EcdhHelper.signData` / `verifySignature`):
   - Algorithm: `SHA256withECDSA`.
   - **Wire format on Android**: **ASN.1 DER** `SEQUENCE { INTEGER r, INTEGER s }`, encoded as standard Base64 (or raw bytes inside `SK1:` envelope).
-  - **CRITICAL WebCrypto mismatch**: WebCrypto produces/expects **IEEE P1363** fixed 64-byte `r || s`! See **Section 7.1** for exact DER â†” P1363 conversion code.
+  - **CRITICAL WebCrypto mismatch**: WebCrypto produces/expects **IEEE P1363** fixed 64-byte `r || s`! See **Section 7.1** for exact DER ↔ P1363 conversion code.
 
 ### 1.2 SafeBase64 Validation Rules
 
@@ -73,11 +73,11 @@ Standard RFC 5869 Extract + Expand using HMAC-SHA256:
 
 | Usage | `ikm` | `salt` | `info` (UTF-8) | `outputLength` | Output Split |
 |---|---|---|---|---|---|
-| Legacy/Call ECDH shared AES key (`EcdhHelper.computeSharedAesKey`) | 32B ECDH raw | `"CryptionChat-ZK-Salt-v2"` | `"CryptionChat-ZK-Key-v2"` | `48` | `[0..32)` â†’ `keyHex` (64 lower hex), `[32..48)` â†’ `ivHex` (32 lower hex) |
+| Legacy/Call ECDH shared AES key (`EcdhHelper.computeSharedAesKey`) | 32B ECDH raw | `"CryptionChat-ZK-Salt-v2"` | `"CryptionChat-ZK-Key-v2"` | `48` | `[0..32)` → `keyHex` (64 lower hex), `[32..48)` → `ivHex` (32 lower hex) |
 | X3DH shared secret (`X3dhHelper.deriveSharedSecret`) | `0xFF[32] \|\| dh1 \|\| dh2 \|\| dh3 [\|\| dh4]` | `0x00[32]` | `"CryptionChat-X3DH-v1"` | `32` | `SK` (initial DR root key) |
-| DR Root KDF (`DoubleRatchetHelper.kdfRootKey`) | `dhOut` (32B ECDH raw) | `rootKey` (32B) | `"CryptionChat-DR-RK-v1"` | `64` | `[0..32)` â†’ `newRootKey`, `[32..64)` â†’ `newChainKey` |
-| Legacy DR Init (`DoubleRatchetHelper.initSession`) | `sharedSecret` (32B ECDH raw) | `SHA-256(UTF8(orderedPair))` where `orderedPair = a <= b ? "$a\|$b" : "$b\|$a"` | `"CryptionChat-DR-Init-v1"` | `64` | `[0..32)` â†’ `rk0`, `[32..64)` â†’ `ckRespToInit` |
-| File stream `CTR2` (`EncryptionHelper.deriveCtr2Keys`) | `masterKey` (32B from `keyHex`) | `fileIv` (16B random header IV) | `"CryptionChat-CTR2-v1"` | `64` | `[0..32)` â†’ `encKey`, `[32..64)` â†’ `macKey` |
+| DR Root KDF (`DoubleRatchetHelper.kdfRootKey`) | `dhOut` (32B ECDH raw) | `rootKey` (32B) | `"CryptionChat-DR-RK-v1"` | `64` | `[0..32)` → `newRootKey`, `[32..64)` → `newChainKey` |
+| Legacy DR Init (`DoubleRatchetHelper.initSession`) | `sharedSecret` (32B ECDH raw) | `SHA-256(UTF8(orderedPair))` where `orderedPair = a <= b ? "$a\|$b" : "$b\|$a"` | `"CryptionChat-DR-Init-v1"` | `64` | `[0..32)` → `rk0`, `[32..64)` → `ckRespToInit` |
+| File stream `CTR2` (`EncryptionHelper.deriveCtr2Keys`) | `masterKey` (32B from `keyHex`) | `fileIv` (16B random header IV) | `"CryptionChat-CTR2-v1"` | `64` | `[0..32)` → `encKey`, `[32..64)` → `macKey` |
 
 #### Symmetric Chain KDF (`DoubleRatchetHelper.kdfChainKey` & `SenderKeyHelper.kdfChainKey`)
 
@@ -114,7 +114,7 @@ Constants: `PAD_MAGIC = "PAD1"` (US-ASCII, 4 bytes), `PAD_BLOCK_SIZE = 128`.
 Constants: `GCM_PREFIX = "GCM1:"`, `GCM_IV_LENGTH = 12` (bytes), `GCM_TAG_LENGTH = 128` (bits = 16 bytes).
 
 1. **String `GCM1:` (`encryptDirect` / `encrypt` without active DR session)**
-   - Plaintext UTF-8 bytes â†’ `applyPadding` (`PAD1`, 128B blocks).
+   - Plaintext UTF-8 bytes → `applyPadding` (`PAD1`, 128B blocks).
    - Generate random 12-byte IV.
    - `ciphertextWithTag = AES-256-GCM(key = hexToBytes(keyHex), iv = iv, plaintext = padded, tagLength = 128, aad = none)`.
    - Output string: `"GCM1:" + base64Standard(iv[12] || ciphertextWithTag)`.
@@ -151,7 +151,7 @@ Source: `IdentityKeyManager.kt`, `E2eeSessionOrchestrator.kt`, `EcdhHelper.kt`, 
 
 ### 2.2 Local Key Bundle Generation & Signatures
 
-All signatures are `SHA256withECDSA` encoded as DER â†’ standard Base64 (with `=`).
+All signatures are `SHA256withECDSA` encoded as DER → standard Base64 (with `=`).
 
 1. **`IK_sign`**: P-256 key pair (`ik_sign_priv`, `ik_sign_pub`).
 2. **`IK_dh`**: P-256 key pair (`ik_dh_priv`, `ik_dh_pub`).
@@ -203,8 +203,8 @@ States stored per `peerUserId`:
 - `"VERIFIED"`: User manually verified via Safety Number/QR (`allowed = true`, `verifiedAt = nowMs`).
 - `"KEY_CHANGED"`: Peer's `ikSignPubB64` OR `ikDhPubB64` differs from pinned record (`allowed = false`, `verifiedAt = null`).
   - **Fail-closed**: overwrite stored keys/fingerprint with the new keys, set `trustState = "KEY_CHANGED"`, block ALL sends, X3DH initiations, X3DH accepts, calls, and recovery requests for that peer until the user explicitly chooses:
-    - Confirm & verify (`confirmVerifiedIdentity`) â†’ `"VERIFIED"`, `verifiedAt = nowMs`, then clear stale DR sessions (keeping vault) & clear `sk_dist_<groupId>_<peerId>`.
-    - Accept key change (`acceptKeyChange`) â†’ `"UNVERIFIED"`, `verifiedAt = null`, then clear stale DR sessions (keeping vault) & clear `sk_dist_<groupId>_<peerId>`.
+    - Confirm & verify (`confirmVerifiedIdentity`) → `"VERIFIED"`, `verifiedAt = nowMs`, then clear stale DR sessions (keeping vault) & clear `sk_dist_<groupId>_<peerId>`.
+    - Accept key change (`acceptKeyChange`) → `"UNVERIFIED"`, `verifiedAt = null`, then clear stale DR sessions (keeping vault) & clear `sk_dist_<groupId>_<peerId>`.
 
 ### 2.6 Identity Fingerprint, Safety Number, Safety Emojis & QR Format
 
@@ -240,14 +240,14 @@ Source: `EcdhHelper.kt`, `ChatActivity.kt:4587-4597`, `ChatActivity.kt:4893-4943
    - Extract 11 consecutive 6-bit unsigned integers MSB-first (first 66 bits of `digest`), each indexing into `SAFETY_EMOJIS[0..63]`:
    ```ts
    const SAFETY_EMOJIS: readonly string[] = [
-     "ðŸ¶", "ðŸ±", "ðŸ­", "ðŸ¹", "ðŸ°", "ðŸ¦Š", "ðŸ»", "ðŸ¼",
-     "ðŸ¨", "ðŸ¯", "ðŸ¦", "ðŸ®", "ðŸ·", "ðŸ¸", "ðŸµ", "ðŸ”",
-     "ðŸ§", "ðŸ¦", "ðŸ¤", "ðŸ¦†", "ðŸ¦…", "ðŸ¦‰", "ðŸ¦‡", "ðŸº",
-     "ðŸ—", "ðŸ´", "ðŸ¦„", "ðŸ", "ðŸ›", "ðŸ¦‹", "ðŸŒ", "ðŸž",
-     "ðŸœ", "ðŸ¦Ÿ", "ðŸ¢", "ðŸ", "ðŸ™", "ðŸ¦‘", "ðŸ¦", "ðŸ¦€",
-     "ðŸ¡", "ðŸ ", "ðŸŸ", "ðŸ¬", "ðŸ³", "ðŸ¦ˆ", "ðŸŠ", "ðŸ…",
-     "ðŸ†", "ðŸ¦“", "ðŸ¦", "ðŸ¦§", "ðŸ˜", "ðŸ¦›", "ðŸ¦", "ðŸª",
-     "ðŸ«", "ðŸ¦’", "ðŸ¦˜", "ðŸƒ", "ðŸ‚", "ðŸ„", "ðŸŽ", "ðŸ–",
+     "🐶", "🐱", "🐭", "🐹", "🐰", "🦊", "🐻", "🐼",
+     "🐨", "🐯", "🦁", "🐮", "🐷", "🐸", "🐵", "🐔",
+     "🐧", "🐦", "🐤", "🦆", "🦅", "🦉", "🦇", "🐺",
+     "🐗", "🐴", "🦄", "🐝", "🐛", "🦋", "🐌", "🐞",
+     "🐜", "🦟", "🐢", "🐍", "🐙", "🦑", "🦐", "🦀",
+     "🐡", "🐠", "🐟", "🐬", "🐳", "🦈", "🐊", "🐅",
+     "🐆", "🦓", "🦍", "🦧", "🐘", "🦛", "🦏", "🐪",
+     "🐫", "🦒", "🦘", "🐃", "🐂", "🐄", "🐎", "🐖",
    ]; // exact 64 elements from EcdhHelper.kt:25-34
    ```
    - Legacy 4-emoji helper `getSafetyEmojis(keyHex)`: `hash = SHA-256(UTF8(keyHex))`, for `i = 0..3`: `SAFETY_EMOJIS[hash[i] % 64]`.
@@ -257,14 +257,14 @@ Source: `EcdhHelper.kt`, `ChatActivity.kt:4587-4597`, `ChatActivity.kt:4893-4943
      ```
      cryptionchat://verify?v=2&uid=<myUserId>&fp=<my64CharLowercaseHexFingerprint>
      ```
-   - Rendered at 420Ã—420 black modules on white background.
+   - Rendered at 420×420 black modules on white background.
    - Scanner validation (`handleZkQrCode`):
      - Scheme must be `"cryptionchat"`, host `"verify"`.
      - `v === 2`, `uid > 0`, `fp` trimmed lowercase non-empty.
      - If `expectedPeer > 0`, `uid === expectedPeer`.
      - Fetch/read peer's `TrustedIdentityEntity`, compare `peer.fingerprintHex.toLowerCase() === scannedFp`.
      - On match: call `confirmVerifiedIdentity(uid)` (sets `STATE_VERIFIED`).
-   - *(Note: Group invite QR codes in `MainActivity.kt:3116` use `https://your-server.example.com/CryptionChat/join.php?code=<groupCode>` at 512Ã—512.)*
+   - *(Note: Group invite QR codes in `MainActivity.kt:3116` use `https://your-server.example.com/CryptionChat/join.php?code=<groupCode>` at 512×512.)*
 
 ---
 
@@ -308,7 +308,7 @@ IKM  = F || dh1 || dh2 || dh3 || (dh4 if OPK used)
 SK   = HKDF-SHA256(ikm = IKM, salt = 32 bytes of 0x00, info = UTF8("CryptionChat-X3DH-v1"), outputLength = 32)
 ```
 
-### 3.4 Initiator (Alice) â€” Step-by-Step
+### 3.4 Initiator (Alice) — Step-by-Step
 
 1. Verify Bob's `RemotePreKeyBundle` (Section 2.4).
 2. Run TOFU `evaluateOrPinIdentity(bob.userId, bob.ikSignPubB64, bob.ikDhPubB64)`; abort if `!allowed`.
@@ -331,16 +331,16 @@ SK   = HKDF-SHA256(ikm = IKM, salt = 32 bytes of 0x00, info = UTF8("CryptionChat
    - `(rk1, cks) = kdfRootKey(SK, dhOut)`
    - Initial state: `rootKey = rk1`, `sendChainKey = cks`, `recvChainKey = null`, `dhSend = ratchetPairA`, `dhRecvPub = bob.spkPub`, `ns = 0`, `nr = 0`, `pn = 0`, `adB64 = base64Std(AD)`, `pendingX3dhInitJson = x3dhInitHeaderJson`, `initTimestamp = nowMs`.
 
-### 3.5 Responder (Bob) â€” Step-by-Step
+### 3.5 Responder (Bob) — Step-by-Step
 
 Triggered when receiving a `DR1:` payload whose `RatchetHeader.x3dh` is non-null and existing primary/alt session cannot decrypt it (`E2eeSessionOrchestrator.decryptPairwiseMessage`).
 
 1. Parse `header = JSON.parse(x3dhInitHeaderJson)`. Require `header.ver === 2` and non-blank `ik_sign_a`, `ik_dh_a`, `ik_dh_sig_a`, `ek_a`.
 2. Verify `ECDSA_Verify(header.ik_sign_a, UTF8("CC-IKDH-v1|" + header.ik_dh_a), header.ik_dh_sig_a) === true`.
 3. Run TOFU `evaluateOrPinIdentity(peerUserId, header.ik_sign_a, header.ik_dh_a)`; abort if `!allowed`.
-4. Look up Bob's `SignedPreKeyRecord` matching `header.spk_id_b` (check current â†’ previous â†’ history of 30).
+4. Look up Bob's `SignedPreKeyRecord` matching `header.spk_id_b` (check current → previous → history of 30).
 5. If `header.opk_id_b != null`:
-   - Consume and **immediately delete** OPK `header.opk_id_b` (active store â†’ archive).
+   - Consume and **immediately delete** OPK `header.opk_id_b` (active store → archive).
    - Cache in memory under `"$myUserId|$peerUserId|${header.ek_a}|${header.opk_id_b}"` (max 64 entries) so duplicate deliveries of the exact same handshake still succeed without allowing OPK replay by a different `ek_a`.
 6. Compute raw 32-byte ECDH secrets:
    - `dh1 = ECDH(spkB.priv, header.ik_dh_a)`
@@ -365,7 +365,7 @@ Triggered when receiving a `DR1:` payload whose `RatchetHeader.x3dh` is non-null
   4. Check in-memory `failedX3dhPayloads` set (max 512 hashes).
   5. If `extractX3dhInitHeader(drPayload)` is non-null:
      - If `primaryKey` active and `incomingInitTs > 0 && currentInitTs > 0 && incomingInitTs < currentInitTs`: test decrypt in ephemeral alias `"pw_hist_<peerId>_<hash12>"`, immediately delete ephemeral alias (keeping vault entry on success).
-     - Else: snapshot `prevPrimaryJson` and `prevAltJson`, move `primaryKey` â†’ `altKey`, reset `primaryKey`, call `X3dhHelper.acceptSession(..., primaryKey)`, decrypt. If decrypt fails, restore `prevPrimaryJson` and `prevAltJson` and cache hash in `failedX3dhPayloads` (only if peer is not blocked by TOFU).
+     - Else: snapshot `prevPrimaryJson` and `prevAltJson`, move `primaryKey` → `altKey`, reset `primaryKey`, call `X3dhHelper.acceptSession(..., primaryKey)`, decrypt. If decrypt fails, restore `prevPrimaryJson` and `prevAltJson` and cache hash in `failedX3dhPayloads` (only if peer is not blocked by TOFU).
 
 ---
 
@@ -557,7 +557,7 @@ SK1:<groupId>:<senderUserId>:<chainId>:<iteration>:<base64_std(iv12 || gcmCipher
   7. **Verify ECDSA BEFORE advancing chain**:
      `ECDSA_Verify_DER(state.sigPubB64, aadBytes || gcmCiphertext, ecdsaSig) === true`.
   8. Clone state into `working`. Look up `"$chainId#$iteration"` in `skippedKeys`, OR require `iteration >= working.iteration && iteration - working.iteration <= 64`, skip intermediate keys (evicting oldest if `> 64`), derive `messageKey`, increment `working.iteration`.
-  9. AES-256-GCM decrypt with `aad = aadBytes` â†’ `removePadding` â†’ UTF-8 string.
+  9. AES-256-GCM decrypt with `aad = aadBytes` → `removePadding` → UTF-8 string.
   10. Save `working` state and store plaintext in vault (`sessionId = "sk_${groupId}"`).
 
 ### 5.3 Sender Key Rotation & Distribution Cache
@@ -588,7 +588,7 @@ Three special `dist_type` values are sent as **plaintext JSON** (not `DR1:`-wrap
      "sigB64": "<ECDSA DER Base64 signed by requester IK_sign>"
    }
    ```
-   *(Note camelCase field names â€” Gson has NO `@SerializedName` on `KeyRecoveryRequestPayload`!)*
+   *(Note camelCase field names — Gson has NO `@SerializedName` on `KeyRecoveryRequestPayload`!)*
    - Canonical signed data (`recoveryCanonicalData`):
      ```
      UTF8("CC-KREQ-v1|" + type + "|" + groupId + "|" + requesterId + "|" + failedChainId + "|" + (resetPairwise ? 1 : 0) + "|" + timestamp)
@@ -606,7 +606,7 @@ Three special `dist_type` values are sent as **plaintext JSON** (not `DR1:`-wrap
      "timestamp": 1734951234567
    }
    ```
-   *(Again camelCase â€” no `@SerializedName`!)*
+   *(Again camelCase — no `@SerializedName`!)*
    - Verify `userId === sender_id` and `ikDhSigB64` before calling `evaluateOrPinIdentity` (which flips peer to `STATE_KEY_CHANGED` and resets pairwise session keeping vault).
 
 ---
@@ -620,7 +620,7 @@ Voice notes (`AudioRecorderHelper.kt`: AAC `.m4a`, `audio/m4a`), images, videos,
 - **Upload endpoint**: `POST api.php` multipart (`action=send_file`, file field `encrypted_file`, filename `zk_payload.enc`, MIME `application/octet-stream`, `encrypted_metadata = DR1:/SK1:/GCM1:`, `message_type = "file"` in v2).
 - **Download endpoint**: `GET download.php?user_id=<myUserId>&file_id=<fileId>`.
 
-#### `CTR2` (Current Default â€” Chunked Encrypt-then-MAC)
+#### `CTR2` (Current Default — Chunked Encrypt-then-MAC)
 
 Constants: `CTR2_CHUNK_SIZE = 65536` (64 KiB), `CTR2_HMAC_SIZE = 32`, `CTR2_MAX_CHUNK_SIZE = 1048576` (1 MiB), `STREAM_IV_LENGTH = 16`.
 
@@ -673,15 +673,15 @@ Strict decryption checks (reject on violation):
 ### 6.3 Device ID (`DeviceUtils.kt`)
 
 ```ts
-const deviceId = sha256Hex(`${rawPersistentDeviceId}YOUR_STATIC_HARDWARE_SALT`);
+const deviceId = sha256Hex(`${rawPersistentDeviceId}_YOUR_STATIC_HARDWARE_SALT_`);
 ```
-- On Web, generate a random UUID once (persisted in `localStorage` so it survives logout just like `ANDROID_ID` does on Android) and hash it with the exact same suffix `YOUR_STATIC_HARDWARE_SALT`.
+- On Web, generate a random UUID once (persisted in `localStorage` so it survives logout just like `ANDROID_ID` does on Android) and hash it with the exact same suffix `_YOUR_STATIC_HARDWARE_SALT_`.
 
 ---
 
 ## 7. WebCrypto Implementation Notes & Browser Caveats
 
-### 7.1 CRITICAL: ECDSA ASN.1 DER â†” IEEE P1363 Conversion
+### 7.1 CRITICAL: ECDSA ASN.1 DER ↔ IEEE P1363 Conversion
 
 Android (`SHA256withECDSA`) uses **ASN.1 DER** signatures; WebCrypto (`ECDSA` / `SHA-256`) uses **fixed 64-byte IEEE P1363 (`r || s`)**. Every signature sent or verified between Web and Android (`ik_dh_sig`, `spk_sig`, `SK1:` signature, `CC-KREQ-v1` recovery request signature) **must** pass through these helpers:
 
@@ -740,7 +740,7 @@ export function derToP1363(der: Uint8Array): Uint8Array {
 
 ### 7.2 Curve Support & Dual Algorithm Import
 
-- **P-256 (`secp256r1`)** is **100% natively supported** in every modern browser (Chrome, Edge, Firefox, Safari) for both `ECDH` and `ECDSA`. (No polyfill needed â€” unlike X25519/Ed25519 which had partial/recent support.)
+- **P-256 (`secp256r1`)** is **100% natively supported** in every modern browser (Chrome, Edge, Firefox, Safari) for both `ECDH` and `ECDSA`. (No polyfill needed — unlike X25519/Ed25519 which had partial/recent support.)
 - Because WebCrypto binds a `CryptoKey` to its algorithm, import the same SPKI/PKCS#8 bytes with:
   - `{ name: "ECDH", namedCurve: "P-256" }` (usage `["deriveBits"]` for private, `[]` for public) for `IK_dh`, `SPK`, `OPK`, `EK`, DR ratchet keys.
   - `{ name: "ECDSA", namedCurve: "P-256" }` (usage `["sign"]` for private, `["verify"]` for public) for `IK_sign`, SenderKey signing keys.
@@ -751,7 +751,7 @@ export function derToP1363(der: Uint8Array): Uint8Array {
 - In `CTR2`, Android initializes `AES/CTR/NoPadding` **once** with `fileIv` (16 bytes) and calls `update()` across 64 KiB chunks.
 - In WebCrypto, `subtle.encrypt/decrypt` is one-shot (no streaming `update()`). Therefore, for chunk `i` starting at byte offset `offsetBytes` (`offsetBytes % 16 === 0` whenever intermediate chunks are multiples of 64 KiB):
   - Compute `chunkCounter = addBigEndian128(fileIv, BigInt(offsetBytes / 16))`!
-  - Pass `{ name: "AES-CTR", counter: chunkCounter, length: 128 }` (or `length: 64` if `chunkCounter` lower 64 bits won't overflow â€” for files < 2^64 blocks and random IVs, `length: 128` matches Java JCE 100% identically across Chrome/Firefox/Safari).
+  - Pass `{ name: "AES-CTR", counter: chunkCounter, length: 128 }` (or `length: 64` if `chunkCounter` lower 64 bits won't overflow — for files < 2^64 blocks and random IVs, `length: 128` matches Java JCE 100% identically across Chrome/Firefox/Safari).
   - *Note*: Always check `offsetBytes` is updated by the exact ciphertext length of each chunk (which equals plaintext length in CTR mode). In case a future producer emits a non-multiple-of-16 intermediate chunk, track byte offset within the block and XOR against the extra keystream prefix bytes.
 
 ### 7.4 Base64 Performance, BigInt Safety & Secure Context

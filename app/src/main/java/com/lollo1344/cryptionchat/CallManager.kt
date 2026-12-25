@@ -24,6 +24,8 @@ import org.webrtc.*
 import retrofit2.Call
 import retrofit2.Callback
 import retrofit2.Response
+import kotlinx.coroutines.SupervisorJob
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ConcurrentLinkedQueue
 
 object CallManager {
@@ -46,6 +48,12 @@ object CallManager {
     var otherUserName: String = "User"
     var otherUserProfilePic: String? = null
     var isIncoming: Boolean = false
+    var callerDeviceNum: Int = 1
+    var receiverDeviceNum: Int = 0
+    private var calleeDevices: List<DeviceRefData> = emptyList()
+    private val deviceCallKeys = ConcurrentHashMap<Int, Pair<String, String>>()
+    private val callSignalScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private var answerAcceptedOnServer = false
 
     var callStartTime: Long = 0
     var currentNetworkQuality: NetworkQualityMonitor.NetworkStatus = NetworkQualityMonitor.NetworkStatus.GOOD
@@ -255,31 +263,61 @@ object CallManager {
             override fun onResponse(call: Call<CallResponse>, response: Response<CallResponse>) {
                 if (response.isSuccessful && response.body()?.status == "success") {
                     if (!isActive) return
-                    callId = response.body()?.data?.callId ?: -1
-                    Log.i(TAG_TIMING, "callId=$callId ottenuto a +${elapsedFromInitMs()}ms")
+                    val data = response.body()?.data
+                    callId = data?.callId ?: -1
+                    callerDeviceNum = (data?.callerDeviceNum ?: 1).coerceAtLeast(1)
+                    calleeDevices = data?.calleeDevices.orEmpty()
+                    Log.i(TAG_TIMING, "callId=$callId ottenuto a +${elapsedFromInitMs()}ms (calleeDevices=${calleeDevices.size})")
                     NotificationService.activeCallIdForPolling = callId
-                    // Invia sempre prima l'offer e solo dopo i candidati in coda
-                    pendingOfferSdp?.let {
-                        sendSignal("offer", it)
-                        Log.i(TAG_TIMING, "Offer pendente inviata a +${elapsedFromInitMs()}ms (callId=$callId)")
-                        pendingOfferSdp = null
+
+                    callSignalScope.launch {
+                        val ctx = appContext
+                        if (ctx != null && calleeDevices.isNotEmpty()) {
+                            for (dev in calleeDevices) {
+                                val dNum = dev.deviceNum.coerceAtLeast(1)
+                                E2eeSessionOrchestrator.deriveZeroKnowledgeCallKeysSync(ctx, myUserId, otherUserId, dNum)?.let {
+                                    deviceCallKeys[dNum] = it
+                                }
+                            }
+                        }
+                        uiHandler.post {
+                            if (!isActive) return@post
+                            pendingOfferSdp?.let {
+                                sendSignal("offer", it)
+                                Log.i(TAG_TIMING, "Offer pendente inviata a +${elapsedFromInitMs()}ms (callId=$callId)")
+                                pendingOfferSdp = null
+                            }
+                            flushOutgoingBuffer()
+                        }
                     }
-                    flushOutgoingBuffer()
                 } else endCall()
             }
             override fun onFailure(call: Call<CallResponse>, t: Throwable) { endCall() }
         })
     }
 
-    fun prepareIncomingCall(context: Context, cId: Int, gId: Int, callerId: Int, key: String?, iv: String?, callerName: String?, callerPic: String?) {
+    fun prepareIncomingCall(
+        context: Context,
+        cId: Int,
+        gId: Int,
+        callerId: Int,
+        key: String?,
+        iv: String?,
+        callerName: String?,
+        callerPic: String?,
+        callerDevNum: Int = 1
+    ) {
         if (SecurePrefs.get(context).getBoolean("use_proxy", false)) {
             Log.w(TAG, "Chiamata in arrivo bloccata: Proxy/Tor attivo.")
             return
         }
         if (isActive && callId == cId) return
-        reset(); isActive = true; isIncoming = true; isAnswered = false; callId = cId; groupId = gId; otherUserId = callerId; groupKey = key; groupIv = iv; otherUserName = callerName ?: context.getString(R.string.default_user_label); otherUserProfilePic = callerPic; this.appContext = context.applicationContext
+        reset(); isActive = true; isIncoming = true; isAnswered = false; callId = cId; groupId = gId; otherUserId = callerId; callerDeviceNum = callerDevNum.coerceAtLeast(1); groupKey = key; groupIv = iv; otherUserName = callerName ?: context.getString(R.string.default_user_label); otherUserProfilePic = callerPic; this.appContext = context.applicationContext
+        if (!key.isNullOrBlank() && !iv.isNullOrBlank()) {
+            deviceCallKeys[callerDeviceNum] = key to iv
+        }
         callTimingStartMs = SystemClock.elapsedRealtime()
-        Log.i(TAG_TIMING, "Preparazione chiamata in arrivo callId=$cId")
+        Log.i(TAG_TIMING, "Preparazione chiamata in arrivo callId=$cId callerDev=$callerDeviceNum")
         NotificationService.activeCallIdForPolling = callId; networkQualityMonitor?.register(); updateStatus(context.getString(R.string.call_status_incoming))
         acquireCallLocks(context)
         setupAudioManager(context)
@@ -295,6 +333,37 @@ object CallManager {
         isAnswered = true
         Log.i(TAG_TIMING, "Rispondi premuto a +${elapsedFromInitMs()}ms (hasDeferredAnswer=${deferredAnswerSdp != null}, hasRemoteDesc=${webRtcClient?.isRemoteDescriptionSet() == true})")
 
+        if (callId > 0 && !answerAcceptedOnServer) {
+            ApiClient.instance.answerCall(callId = callId).enqueue(object : Callback<AnswerCallResponse> {
+                override fun onResponse(call: Call<AnswerCallResponse>, response: Response<AnswerCallResponse>) {
+                    if (!isActive) return
+                    if (response.code() == 409) {
+                        Log.i(TAG, "Chiamata $callId già gestita su un altro dispositivo.")
+                        endCallFromElsewhere()
+                        return
+                    }
+                    if (response.isSuccessful && response.body()?.status == "success") {
+                        answerAcceptedOnServer = true
+                        response.body()?.callerDeviceNum?.takeIf { it > 0 }?.let { callerDeviceNum = it }
+                        proceedAcceptCallAfterServerClaim()
+                    } else {
+                        endCallFromElsewhere()
+                    }
+                }
+                override fun onFailure(call: Call<AnswerCallResponse>, t: Throwable) {
+                    if (!isActive) return
+                    // Fallback gracefully on transient error so older servers keep working
+                    answerAcceptedOnServer = true
+                    proceedAcceptCallAfterServerClaim()
+                }
+            })
+            return
+        }
+        proceedAcceptCallAfterServerClaim()
+    }
+
+    private fun proceedAcceptCallAfterServerClaim() {
+        if (!isActive) return
         if (webRtcClient?.isRemoteDescriptionSet() == true) {
             val cachedAnswer = deferredAnswerSdp
             if (cachedAnswer != null) {
@@ -323,7 +392,15 @@ object CallManager {
         }
     }
 
+    fun endCallFromElsewhere() {
+        endCallInternal(notifyServer = false)
+    }
+
     fun endCall() {
+        endCallInternal(notifyServer = true)
+    }
+
+    private fun endCallInternal(notifyServer: Boolean) {
         if (!isActive) return
 
         isActive = false
@@ -350,7 +427,7 @@ object CallManager {
                     resetAudioManager()
                     networkQualityMonitor?.unregister()
 
-                    if (endingCallId > 0) {
+                    if (notifyServer && endingCallId > 0) {
                         ApiClient.instance.endCall(callId = endingCallId, userId = endingUserId).enqueue(object : Callback<BaseResponse> {
                             override fun onResponse(call: Call<BaseResponse>, r: Response<BaseResponse>) {}
                             override fun onFailure(call: Call<BaseResponse>, t: Throwable) {}
@@ -545,8 +622,13 @@ object CallManager {
     }
 
     private fun processSignal(signal: SignalData) {
-        val key = groupKey ?: return; val iv = groupIv ?: return
-        val decrypted = EncryptionHelper.decrypt(signal.payload, key, iv) ?: return
+        val senderDev = signal.senderDeviceNum.coerceAtLeast(1)
+        val cachedPair = deviceCallKeys[senderDev]
+        val key = cachedPair?.first ?: groupKey ?: return
+        val iv = cachedPair?.second ?: groupIv ?: return
+        val decrypted = EncryptionHelper.decrypt(signal.payload, key, iv)
+            ?: (if (groupKey != null && groupIv != null) EncryptionHelper.decrypt(signal.payload, groupKey!!, groupIv!!) else null)
+            ?: return
 
         uiHandler.post {
             try {
@@ -605,7 +687,10 @@ object CallManager {
                     }
                     "answer" -> {
                         initialAnswerReceived = true
-                        Log.i(TAG_TIMING, "Answer ricevuta a +${elapsedFromInitMs()}ms (signalingState=${webRtcClient?.getSignalingState()})")
+                        if (signal.senderDeviceNum > 0) {
+                            receiverDeviceNum = signal.senderDeviceNum
+                        }
+                        Log.i(TAG_TIMING, "Answer ricevuta da dev=$receiverDeviceNum a +${elapsedFromInitMs()}ms (signalingState=${webRtcClient?.getSignalingState()})")
                         if (webRtcClient?.getSignalingState() != PeerConnection.SignalingState.STABLE) {
                             webRtcClient?.setRemoteDescription(SessionDescription(SessionDescription.Type.ANSWER, rtcSignal.sdp))
                         }
@@ -623,7 +708,6 @@ object CallManager {
 
     private fun sendSignal(type: String, data: Any, attempt: Int = 1) {
         if (callId <= 0) { pendingOutgoingSignals.add(Pair(type, data)); return }
-        val key = groupKey ?: return; val iv = groupIv ?: return
 
         val signalObj = when (type) {
             "candidates_batch" -> {
@@ -636,17 +720,35 @@ object CallManager {
                 else -> data
             }
         }
+        val jsonPayload = Gson().toJson(signalObj)
 
-        val enc = EncryptionHelper.encryptDirect(Gson().toJson(signalObj), key, iv) ?: return
+        val targets: List<Int> = when {
+            isIncoming -> listOf(callerDeviceNum.coerceAtLeast(1))
+            receiverDeviceNum > 0 -> listOf(receiverDeviceNum)
+            calleeDevices.isNotEmpty() -> calleeDevices.map { it.deviceNum.coerceAtLeast(1) }.distinct()
+            else -> listOf(0)
+        }
 
-        ApiClient.instance.sendCallSignal(callId = callId, senderId = myUserId, type = type, payload = enc).enqueue(object : Callback<BaseResponse> {
-            override fun onResponse(call: Call<BaseResponse>, r: Response<BaseResponse>) {
-                if (!r.isSuccessful && attempt < 5) uiHandler.postDelayed({ sendSignal(type, data, attempt + 1) }, 1000)
-            }
-            override fun onFailure(call: Call<BaseResponse>, t: Throwable) {
-                if (attempt < 5) uiHandler.postDelayed({ sendSignal(type, data, attempt + 1) }, 1000)
-            }
-        })
+        for (targetDev in targets) {
+            val keyPair = if (targetDev > 0) deviceCallKeys[targetDev] else null
+            val key = keyPair?.first ?: groupKey ?: continue
+            val iv = keyPair?.second ?: groupIv ?: continue
+            val enc = EncryptionHelper.encryptDirect(jsonPayload, key, iv) ?: continue
+            ApiClient.instance.sendCallSignal(
+                callId = callId,
+                senderId = myUserId,
+                type = type,
+                payload = enc,
+                recipientDeviceNum = targetDev
+            ).enqueue(object : Callback<BaseResponse> {
+                override fun onResponse(call: Call<BaseResponse>, r: Response<BaseResponse>) {
+                    if (!r.isSuccessful && attempt < 5) uiHandler.postDelayed({ sendSignal(type, data, attempt + 1) }, 1000)
+                }
+                override fun onFailure(call: Call<BaseResponse>, t: Throwable) {
+                    if (attempt < 5) uiHandler.postDelayed({ sendSignal(type, data, attempt + 1) }, 1000)
+                }
+            })
+        }
     }
 
     private fun flushOutgoingBuffer() { while (pendingOutgoingSignals.isNotEmpty()) { val (t, d) = pendingOutgoingSignals.poll() ?: break; sendSignal(t, d) } }
@@ -732,6 +834,11 @@ object CallManager {
         lastIceState = null
         lastIceRestartAtMs = 0L
         callTimingStartMs = 0L
+        callerDeviceNum = 1
+        receiverDeviceNum = 0
+        calleeDevices = emptyList()
+        deviceCallKeys.clear()
+        answerAcceptedOnServer = false
         appContext?.let { SecurePrefs.get(it).edit().remove("active_call_metered_app").apply() }
     }
 }

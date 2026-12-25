@@ -1,11 +1,20 @@
-import React, { useState } from 'react';
-import { ArrowLeft, Eye, EyeOff, Globe, Loader2, Server, ShieldCheck } from 'lucide-react';
+import React, { useEffect, useRef, useState } from 'react';
+import QRCode from 'qrcode';
+import { ArrowLeft, Eye, EyeOff, Globe, Loader2, QrCode, RefreshCw, Server, ShieldCheck, Smartphone } from 'lucide-react';
 import type { LanguageCode } from '../../types';
 import { DEFAULT_BACKEND_URL, getPasswordStrength } from '../common/format';
 import { useI18n } from '../common/i18n';
 import { Modal } from '../common/Modal';
 
-export type AuthViewMode = 'welcome' | 'login' | 'register' | 'verify' | 'forgot' | 'reset';
+export type AuthViewMode = 'welcome' | 'login' | 'qr_login' | 'register' | 'verify' | 'forgot' | 'reset';
+
+export interface QrLinkSession {
+  pairId: string;
+  pollSecret: string;
+  qrUri: string;
+  fingerprintShort: string;
+  expiresAtMs: number;
+}
 
 interface AuthScreenProps {
   language: LanguageCode;
@@ -13,6 +22,9 @@ interface AuthScreenProps {
   backendUrl: string;
   onChangeBackendUrl: (url: string) => void;
   onLogin: (email: string, password: string) => Promise<{ ok: boolean; error?: string; panic?: boolean }>;
+  onInitQrLink?: () => Promise<QrLinkSession>;
+  onPollQrLink?: (session: QrLinkSession) => Promise<'pending' | 'approved' | 'expired'>;
+  onCancelQrLink?: () => void;
   onRegisterRequestCode: (username: string, email: string, password: string) => Promise<{ ok: boolean; error?: string }>;
   onRegisterVerifyCode: (username: string, email: string, password: string, code: string) => Promise<{ ok: boolean; error?: string }>;
   onForgotPassword: (email: string) => Promise<{ ok: boolean; error?: string }>;
@@ -26,6 +38,9 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
   backendUrl,
   onChangeBackendUrl,
   onLogin,
+  onInitQrLink,
+  onPollQrLink,
+  onCancelQrLink,
   onRegisterRequestCode,
   onRegisterVerifyCode,
   onForgotPassword,
@@ -44,8 +59,14 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
   const [serverOpen, setServerOpen] = useState(false);
   const [serverDraft, setServerDraft] = useState(backendUrl);
 
-  const { t } = useI18n();
-  const it = language === 'it';
+  // QR Device Link state
+  const [qrSession, setQrSession] = useState<QrLinkSession | null>(null);
+  const [qrImg, setQrImg] = useState<string | null>(null);
+  const [qrStatus, setQrStatus] = useState<'idle' | 'loading' | 'pending' | 'expired' | 'error'>('idle');
+  const [qrRemainingSec, setQrRemainingSec] = useState(0);
+  const qrPollRef = useRef<number | null>(null);
+
+  const { t, l } = useI18n();
   const strength = getPasswordStrength(mode === 'reset' ? newPassword : password);
   const usernameOk = /^[A-Za-z0-9_.-]{3,32}$/.test(username.trim());
 
@@ -54,18 +75,89 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
     setInfo(null);
   };
 
+  const startQrLink = async () => {
+    if (!onInitQrLink) return;
+    if (qrPollRef.current) {
+      window.clearInterval(qrPollRef.current);
+      qrPollRef.current = null;
+    }
+    setQrStatus('loading');
+    setQrSession(null);
+    setQrImg(null);
+    setError(null);
+    try {
+      const sess = await onInitQrLink();
+      setQrSession(sess);
+      const dataUrl = await QRCode.toDataURL(sess.qrUri, { width: 224, margin: 2 });
+      setQrImg(dataUrl);
+      setQrStatus('pending');
+      setQrRemainingSec(Math.max(0, Math.floor((sess.expiresAtMs - Date.now()) / 1000)));
+    } catch (err) {
+      setQrStatus('error');
+      setError(err instanceof Error ? err.message : l('Failed to initialize QR link.', 'Impossibile generare il codice QR.'));
+    }
+  };
+
+  useEffect(() => {
+    if (mode !== 'qr_login' || !onInitQrLink) {
+      if (qrPollRef.current) {
+        window.clearInterval(qrPollRef.current);
+        qrPollRef.current = null;
+      }
+      return;
+    }
+    if (qrStatus === 'idle') void startQrLink();
+  }, [mode, onInitQrLink]);
+
+  useEffect(() => {
+    if (mode !== 'qr_login' || !qrSession || qrStatus !== 'pending') return;
+    const countdownId = window.setInterval(() => {
+      const rem = Math.max(0, Math.floor((qrSession.expiresAtMs - Date.now()) / 1000));
+      setQrRemainingSec(rem);
+      if (rem === 0) setQrStatus('expired');
+    }, 1000);
+
+    let polling = false;
+    qrPollRef.current = window.setInterval(() => {
+      if (!onPollQrLink || polling) return;
+      polling = true;
+      void onPollQrLink(qrSession)
+        .then((res) => {
+          if (res === 'expired') setQrStatus('expired');
+          else if (res === 'approved') {
+            if (qrPollRef.current) window.clearInterval(qrPollRef.current);
+            setInfo(l('Device linked! Signing you in...', 'Dispositivo collegato! Accesso in corso...'));
+          }
+        })
+        .catch(() => {
+          // keep polling until expiry
+        })
+        .finally(() => {
+          polling = false;
+        });
+    }, 2500);
+
+    return () => {
+      window.clearInterval(countdownId);
+      if (qrPollRef.current) {
+        window.clearInterval(qrPollRef.current);
+        qrPollRef.current = null;
+      }
+    };
+  }, [mode, qrSession, qrStatus, onPollQrLink, l]);
+
   const handleLoginSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     resetMessages();
     if (!email.trim() || !password) {
-      setError(it ? 'Inserisci email e password.' : 'Email and password are required.');
+      setError(l('Email and password are required.', 'Inserisci email e password.'));
       return;
     }
     setBusy(true);
     try {
       const res = await onLogin(email.trim(), password);
       if (!res.ok && !res.panic) {
-        setError(res.error || (it ? 'Credenziali non valide.' : 'Invalid credentials.'));
+        setError(res.error || l('Invalid credentials.', 'Credenziali non valide.'));
       }
     } finally {
       setBusy(false);
@@ -76,15 +168,15 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
     e.preventDefault();
     resetMessages();
     if (!usernameOk) {
-      setError(it ? 'Username: 3-32 caratteri (lettere, numeri, _, ., -).' : 'Username must be 3-32 valid characters.');
+      setError(l('Username must be 3-32 valid characters.', 'Username: 3-32 caratteri (lettere, numeri, _, ., -).'));
       return;
     }
     if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email.trim())) {
-      setError(it ? 'Email non valida.' : 'Invalid email address.');
+      setError(l('Invalid email address.', 'Email non valida.'));
       return;
     }
-    if (password.length < 6) {
-      setError(it ? 'Password minima 6 caratteri.' : 'Password must be at least 6 characters.');
+    if (password.length < 8) {
+      setError(l('Password must be at least 8 characters.', 'Password minima 8 caratteri.'));
       return;
     }
     setBusy(true);
@@ -93,9 +185,9 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
       if (res.ok) {
         setCode('');
         setMode('verify');
-        setInfo(it ? 'Codice di verifica inviato via email.' : 'Verification code sent to your email.');
+        setInfo(l('Verification code sent to your email.', 'Codice di verifica inviato via email.'));
       } else {
-        setError(res.error || (it ? 'Errore registrazione.' : 'Registration failed.'));
+        setError(res.error || l('Registration failed.', 'Errore registrazione.'));
       }
     } finally {
       setBusy(false);
@@ -106,17 +198,17 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
     e.preventDefault();
     resetMessages();
     if (!/^\d{6}$/.test(code.trim())) {
-      setError(it ? 'Il codice deve essere di 6 cifre.' : 'Code must be 6 digits.');
+      setError(l('Code must be 6 digits.', 'Il codice deve essere di 6 cifre.'));
       return;
     }
     setBusy(true);
     try {
       const res = await onRegisterVerifyCode(username.trim(), email.trim(), password, code.trim());
       if (res.ok) {
-        setInfo(it ? 'Account verificato! Ora puoi accedere.' : 'Account verified! You can now log in.');
+        setInfo(l('Account verified! You can now log in.', 'Account verificato! Ora puoi accedere.'));
         setMode('login');
       } else {
-        setError(res.error || (it ? 'Codice errato.' : 'Invalid code.'));
+        setError(res.error || l('Invalid code.', 'Codice errato.'));
       }
     } finally {
       setBusy(false);
@@ -127,7 +219,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
     e.preventDefault();
     resetMessages();
     if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email.trim())) {
-      setError(it ? 'Inserisci un email valida.' : 'Enter a valid email.');
+      setError(l('Enter a valid email.', 'Inserisci un email valida.'));
       return;
     }
     setBusy(true);
@@ -136,9 +228,9 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
       if (res.ok) {
         setCode('');
         setMode('reset');
-        setInfo(it ? 'Codice di recupero inviato via email.' : 'Recovery code sent to your email.');
+        setInfo(l('Recovery code sent to your email.', 'Codice di recupero inviato via email.'));
       } else {
-        setError(res.error || (it ? 'Errore invio codice.' : 'Failed to send code.'));
+        setError(res.error || l('Failed to send code.', 'Errore invio codice.'));
       }
     } finally {
       setBusy(false);
@@ -149,22 +241,22 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
     e.preventDefault();
     resetMessages();
     if (!/^\d{6}$/.test(code.trim())) {
-      setError(it ? 'Il codice deve essere di 6 cifre.' : 'Code must be 6 digits.');
+      setError(l('Code must be 6 digits.', 'Il codice deve essere di 6 cifre.'));
       return;
     }
-    if (newPassword.length < 6) {
-      setError(it ? 'La nuova password deve avere almeno 6 caratteri.' : 'Password must be at least 6 characters.');
+    if (newPassword.length < 8) {
+      setError(l('Password must be at least 8 characters.', 'La nuova password deve avere almeno 8 caratteri.'));
       return;
     }
     setBusy(true);
     try {
       const res = await onResetPassword(email.trim(), code.trim(), newPassword);
       if (res.ok) {
-        setInfo(it ? 'Password aggiornata. Effettua il login.' : 'Password updated. Please log in.');
+        setInfo(l('Password updated. Please log in.', 'Password aggiornata. Effettua il login.'));
         setPassword('');
         setMode('login');
       } else {
-        setError(res.error || (it ? 'Reset fallito.' : 'Reset failed.'));
+        setError(res.error || l('Reset failed.', 'Reset fallito.'));
       }
     } finally {
       setBusy(false);
@@ -178,7 +270,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
           type="button"
           className="chip"
           onClick={() => onChangeLanguage(language === 'it' ? 'en' : 'it')}
-          title="Language"
+          title={l('Language', 'Lingua')}
         >
           <Globe size={14} /> {language.toUpperCase()}
         </button>
@@ -189,7 +281,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
             setServerDraft(backendUrl);
             setServerOpen(true);
           }}
-          title={it ? 'Impostazioni server / proxy' : 'Server / Proxy settings'}
+          title={l('Server / Proxy settings', 'Impostazioni server / proxy')}
         >
           <Server size={18} />
         </button>
@@ -202,11 +294,13 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
             className="btn btn-ghost btn-sm"
             onClick={() => {
               resetMessages();
+              if (mode === 'qr_login') onCancelQrLink?.();
+              setQrStatus('idle');
               setMode(mode === 'verify' ? 'register' : mode === 'reset' ? 'forgot' : 'welcome');
             }}
             style={{ marginBottom: 8, marginLeft: -8 }}
           >
-            <ArrowLeft size={16} /> {it ? 'Indietro' : 'Back'}
+            <ArrowLeft size={16} /> {l('Back', 'Indietro')}
           </button>
         )}
 
@@ -218,13 +312,14 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
               {t('auth_welcome')}
             </h1>
             <p style={{ margin: 0, fontSize: 13, color: 'var(--color-on-surface-variant)' }}>
-              {it
-                ? 'Messaggistica Zero-Knowledge crittografata End-to-End (X3DH + Double Ratchet)'
-                : 'Zero-Knowledge End-to-End Encrypted Messaging (X3DH + Double Ratchet)'}
+              {l(
+                'Zero-Knowledge End-to-End Encrypted Messaging (X3DH + Double Ratchet)',
+                'Messaggistica Zero-Knowledge crittografata End-to-End (X3DH + Double Ratchet)',
+              )}
             </p>
             <div className="flex items-center justify-center gap-2" style={{ marginTop: 4 }}>
               <span className="badge badge-verified">
-                <ShieldCheck size={12} /> E2EE v2 · P-256
+                <ShieldCheck size={12} /> E2EE v2 · {l('Multi-Device', 'Multi-Dispositivo')}
               </span>
             </div>
             <div className="flex-col gap-2" style={{ marginTop: 14 }}>
@@ -238,6 +333,19 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
               >
                 {t('action_login')}
               </button>
+              {onInitQrLink && (
+                <button
+                  type="button"
+                  className="btn btn-tonal w-full"
+                  onClick={() => {
+                    resetMessages();
+                    setQrStatus('idle');
+                    setMode('qr_login');
+                  }}
+                >
+                  <QrCode size={16} /> {l('Link with QR from phone', 'Collega con QR dal telefono')}
+                </button>
+              )}
               <button
                 type="button"
                 className="btn btn-outlined w-full"
@@ -249,6 +357,35 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                 {t('action_register')}
               </button>
             </div>
+          </div>
+        )}
+
+        {(mode === 'login' || mode === 'qr_login') && onInitQrLink && (
+          <div className="flex gap-2" style={{ marginTop: 14 }}>
+            <button
+              type="button"
+              className={`chip ${mode === 'login' ? 'active' : ''}`}
+              style={{ flex: 1, justifyContent: 'center' }}
+              onClick={() => {
+                resetMessages();
+                if (mode === 'qr_login') onCancelQrLink?.();
+                setMode('login');
+              }}
+            >
+              Email & Password
+            </button>
+            <button
+              type="button"
+              className={`chip ${mode === 'qr_login' ? 'active' : ''}`}
+              style={{ flex: 1, justifyContent: 'center' }}
+              onClick={() => {
+                resetMessages();
+                setQrStatus('idle');
+                setMode('qr_login');
+              }}
+            >
+              <QrCode size={13} /> {l('Link QR', 'QR Telefono')}
+            </button>
           </div>
         )}
 
@@ -283,9 +420,55 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
           </div>
         )}
 
+        {mode === 'qr_login' && (
+          <div className="flex-col items-center gap-3" style={{ marginTop: 16, textAlign: 'center' }}>
+            <div className="flex items-center gap-2" style={{ fontSize: 13.5, fontWeight: 600 }}>
+              <Smartphone size={16} color="var(--color-primary)" />
+              {l('Scan from CryptionChat Android', 'Scansiona da CryptionChat Android')}
+            </div>
+            <div style={{ fontSize: 12, color: 'var(--color-on-surface-variant)', lineHeight: 1.45 }}>
+              {l(
+                'Open Settings → Linked Devices → Link Web Device on your phone and scan this QR code.',
+                'Sul telefono apri Impostazioni → Dispositivi collegati → Collega dispositivo Web e inquadra il QR.',
+              )}
+            </div>
+
+            {qrStatus === 'loading' && (
+              <div style={{ padding: 48 }}>
+                <Loader2 size={28} className="spin" />
+              </div>
+            )}
+
+            {qrImg && qrStatus === 'pending' && (
+              <>
+                <div style={{ padding: 12, borderRadius: 18, background: '#FFFFFF', display: 'inline-flex' }}>
+                  <img src={qrImg} alt={l('Device linking QR', 'QR collegamento dispositivo')} style={{ width: 212, height: 212 }} />
+                </div>
+                {qrSession?.fingerprintShort && (
+                  <div className="section-card" style={{ marginBottom: 0, width: '100%', padding: '8px 12px' }}>
+                    <div className="field-label">{l('Device Fingerprint', 'Impronta dispositivo')}</div>
+                    <div className="mono" style={{ fontSize: 14, fontWeight: 700, letterSpacing: '0.08em' }}>
+                      {qrSession.fingerprintShort}
+                    </div>
+                  </div>
+                )}
+                <div className="mono" style={{ fontSize: 12, color: 'var(--color-on-surface-variant)' }}>
+                  {l('Expires in', 'Scade tra')} {Math.floor(qrRemainingSec / 60)}:{String(qrRemainingSec % 60).padStart(2, '0')}
+                </div>
+              </>
+            )}
+
+            {(qrStatus === 'expired' || qrStatus === 'error') && (
+              <button type="button" className="btn btn-primary w-full" onClick={() => void startQrLink()}>
+                <RefreshCw size={15} /> {l('Generate New QR Code', 'Genera nuovo codice QR')}
+              </button>
+            )}
+          </div>
+        )}
+
         {mode === 'login' && (
           <form onSubmit={handleLoginSubmit} className="flex-col gap-3" style={{ marginTop: 16 }}>
-            <h2 style={{ margin: 0, fontSize: 19, textAlign: 'center' }}>{it ? 'Accedi' : 'Log In'}</h2>
+            <h2 style={{ margin: 0, fontSize: 19, textAlign: 'center' }}>{l('Log In', 'Accedi')}</h2>
             <div className="field-group">
               <label className="field-label">Email</label>
               <input
@@ -329,14 +512,14 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
             </div>
             <button type="submit" className="btn btn-primary w-full" disabled={busy}>
               {busy && <Loader2 size={16} className="spin" />}
-              {it ? 'Accedi' : 'Log In'}
+              {l('Log In', 'Accedi')}
             </button>
           </form>
         )}
 
         {mode === 'register' && (
           <form onSubmit={handleRegisterSubmit} className="flex-col gap-3" style={{ marginTop: 16 }}>
-            <h2 style={{ margin: 0, fontSize: 19, textAlign: 'center' }}>{it ? 'Registrati' : 'Create Account'}</h2>
+            <h2 style={{ margin: 0, fontSize: 19, textAlign: 'center' }}>{l('Create Account', 'Registrati')}</h2>
             <div className="field-group">
               <label className="field-label">Username</label>
               <input
@@ -350,8 +533,8 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
               {username.trim().length > 0 && (
                 <span style={{ fontSize: 11, color: usernameOk ? 'var(--cc-verified)' : 'var(--color-error)' }}>
                   {usernameOk
-                    ? it ? '✓ Formato valido' : '✓ Valid format'
-                    : it ? '3-32 caratteri (a-z, 0-9, _, ., -)' : '3-32 chars (a-z, 0-9, _, ., -)'}
+                    ? l('✓ Valid format', '✓ Formato valido')
+                    : l('3-32 chars (a-z, 0-9, _, ., -)', '3-32 caratteri (a-z, 0-9, _, ., -)')}
                 </span>
               )}
             </div>
@@ -396,7 +579,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
             </div>
             <button type="submit" className="btn btn-primary w-full" disabled={busy}>
               {busy && <Loader2 size={16} className="spin" />}
-              {it ? 'Invia codice di verifica' : 'Send Verification Code'}
+              {l('Send Verification Code', 'Invia codice di verifica')}
             </button>
           </form>
         )}
@@ -405,7 +588,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
           <form onSubmit={handleVerifySubmit} className="flex-col gap-3" style={{ marginTop: 16 }}>
             <h2 style={{ margin: 0, fontSize: 19, textAlign: 'center' }}>{t('verify_account_title')}</h2>
             <p style={{ margin: 0, fontSize: 12.5, color: 'var(--color-on-surface-variant)', textAlign: 'center' }}>
-              {it ? `Inserisci il codice a 6 cifre inviato a ${email}` : `Enter the 6-digit code sent to ${email}`}
+              {l(`Enter the 6-digit code sent to ${email}`, `Inserisci il codice a 6 cifre inviato a ${email}`)}
             </p>
             <input
               type="text"
@@ -420,7 +603,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
             />
             <button type="submit" className="btn btn-primary w-full" disabled={busy}>
               {busy && <Loader2 size={16} className="spin" />}
-              {it ? 'Verifica e Registrati' : 'Verify and Sign Up'}
+              {l('Verify and Sign Up', 'Verifica e Registrati')}
             </button>
           </form>
         )}
@@ -431,9 +614,10 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
               {t('title_forgot_password')}
             </h2>
             <p style={{ margin: 0, fontSize: 12.5, color: 'var(--color-on-surface-variant)', textAlign: 'center' }}>
-              {it
-                ? 'Inserisci la tua email per ricevere un codice di recupero a 6 cifre.'
-                : 'Enter your email address to receive a 6-digit recovery code.'}
+              {l(
+                'Enter your email address to receive a 6-digit recovery code.',
+                'Inserisci la tua email per ricevere un codice di recupero a 6 cifre.',
+              )}
             </p>
             <input
               type="email"
@@ -445,7 +629,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
             />
             <button type="submit" className="btn btn-primary w-full" disabled={busy}>
               {busy && <Loader2 size={16} className="spin" />}
-              {it ? 'Invia codice' : 'Send Code'}
+              {l('Send Code', 'Invia codice')}
             </button>
           </form>
         )}
@@ -456,7 +640,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
               {t('reset_password_title')}
             </h2>
             <div className="field-group">
-              <label className="field-label">{it ? 'Codice di recupero (6 cifre)' : 'Recovery code (6 digits)'}</label>
+              <label className="field-label">{l('Recovery code (6 digits)', 'Codice di recupero (6 cifre)')}</label>
               <input
                 type="text"
                 inputMode="numeric"
@@ -470,7 +654,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
               />
             </div>
             <div className="field-group">
-              <label className="field-label">{it ? 'Nuova password' : 'New password'}</label>
+              <label className="field-label">{l('New password', 'Nuova password')}</label>
               <input
                 type={showPw ? 'text' : 'password'}
                 className="input"
@@ -489,7 +673,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
             </div>
             <button type="submit" className="btn btn-primary w-full" disabled={busy}>
               {busy && <Loader2 size={16} className="spin" />}
-              {it ? 'Reimposta Password' : 'Reset Password'}
+              {l('Reset Password', 'Reimposta Password')}
             </button>
           </form>
         )}
@@ -498,12 +682,12 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
       <Modal
         open={serverOpen}
         onClose={() => setServerOpen(false)}
-        title={it ? 'Server Backend / Proxy' : 'Backend Server / Proxy'}
+        title={l('Backend Server / Proxy', 'Server Backend / Proxy')}
         size="sm"
         footer={
           <>
             <button type="button" className="btn btn-ghost" onClick={() => setServerDraft(DEFAULT_BACKEND_URL)}>
-              Reset Default
+              {l('Reset Default', 'Ripristina Default')}
             </button>
             <button
               type="button"
@@ -513,7 +697,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                 setServerOpen(false);
               }}
             >
-              {it ? 'Salva' : 'Save'}
+              {l('Save', 'Salva')}
             </button>
           </>
         }
@@ -528,9 +712,10 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
             placeholder={DEFAULT_BACKEND_URL}
           />
           <p style={{ margin: '6px 0 0', fontSize: 12, color: 'var(--color-on-surface-variant)' }}>
-            {it
-              ? 'Usa "/cc-backend" per il proxy Vite locale (dev/preview), l\'URL same-origin Altervista in produzione, oppure un server self-hosted.'
-              : 'Use "/cc-backend" for the local Vite proxy (dev/preview), the same-origin Altervista URL in production, or a self-hosted CORS-enabled URL.'}
+            {l(
+              'Use "/cc-backend" for the local Vite proxy (dev/preview), the same-origin Altervista URL in production, or a self-hosted CORS-enabled URL.',
+              'Usa "/cc-backend" per il proxy Vite locale (dev/preview), l\'URL same-origin Altervista in produzione, oppure un server self-hosted.',
+            )}
           </p>
         </div>
       </Modal>

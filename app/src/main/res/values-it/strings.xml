@@ -1104,4 +1104,27 @@
     <string name="e2ee_server_mismatch_msg">L\'identità crittografica presente sul server è diversa da quella di questo dispositivo (ad esempio dopo una reinstallazione o un accesso da un altro dispositivo/Web).\n\nVuoi pubblicare le chiavi di questo dispositivo sul server e rinegoziare le chat?</string>
     <string name="e2ee_server_mismatch_use_this_device">Usa chiavi di questo dispositivo</string>
     <string name="e2ee_server_mismatch_resolved">Server aggiornato con le chiavi di questo dispositivo e riallineamento chat avviato.</string>
+    <string name="sec_linked_devices_title">Dispositivi collegati</string>
+    <string name="sec_linked_devices_desc">Usa Android e Web insieme, approva accessi QR o revoca dispositivi.</string>
+    <string name="linked_devices_title">Dispositivi collegati</string>
+    <string name="linked_devices_subtitle">Tutti i dispositivi attivi del tuo account possono inviare e ricevere messaggi cifrati end-to-end contemporaneamente.</string>
+    <string name="linked_devices_scan_qr">Collega dispositivo Web (Scansiona QR)</string>
+    <string name="linked_devices_empty">Nessun dispositivo attivo trovato.</string>
+    <string name="linked_devices_badge_current">Questo dispositivo</string>
+    <string name="linked_devices_badge_primary">Primario</string>
+    <string name="linked_devices_badge_certified">Verificato</string>
+    <string name="linked_devices_badge_uncertified">In attesa</string>
+    <string name="linked_devices_online">Online</string>
+    <string name="linked_devices_approve">Approva</string>
+    <string name="linked_devices_revoke">Revoca</string>
+    <string name="linked_devices_revoke_confirm_title">Revocare il dispositivo?</string>
+    <string name="linked_devices_revoke_confirm_msg">Questo dispositivo (%1$s) verrà disconnesso subito e rimosso dalla lista dei dispositivi E2EE attivi.</string>
+    <string name="linked_devices_revoked_ok">Dispositivo revocato.</string>
+    <string name="linked_devices_approved_ok">Dispositivo #%1$d collegato e certificato! Sincronizzazione cronologia...</string>
+    <string name="linked_devices_approve_confirm_title">Collegare nuovo dispositivo?</string>
+    <string name="linked_devices_approve_confirm_msg">Approvare l\'accesso per:\n• %1$s (%2$s)\n• Impronta: %3$s</string>
+    <string name="linked_devices_approve_btn">Approva e sincronizza</string>
+    <string name="linked_devices_cert_ok">Dispositivo verificato e sincronizzazione avviata.</string>
+    <string name="linked_devices_error_fmt">Errore: %1$s</string>
+    <string name="linked_devices_only_primary">Solo il dispositivo primario può approvare e certificare nuovi dispositivi.</string>
 </resources>

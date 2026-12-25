@@ -176,14 +176,25 @@ class GroupAdapter(
                 val key = if (isZk) prefs.getString("zk_key_${group.id}", null) else prefs.getString("key_${group.id}", null)
                 val iv = if (isZk) prefs.getString("zk_iv_${group.id}", null) else prefs.getString("iv_${group.id}", null)
 
-                val isE2eeV2Payload = group.lastMessage.startsWith(SenderKeyHelper.SK_PREFIX) ||
+                val isE2eeV2Payload = SenderKeyHelper.isSkPayload(group.lastMessage) ||
                         group.lastMessage.startsWith(DoubleRatchetHelper.DR_PREFIX)
 
-                var decrypted = if ((key != null && iv != null) || isE2eeV2Payload) {
-                    EncryptionHelper.decrypt(group.lastMessage, key ?: "", iv ?: "")
-                } else null
+                var decrypted = when {
+                    SenderKeyHelper.isSkPayload(group.lastMessage) ->
+                        DoubleRatchetHelper.getVaultPlaintextForPayload(group.lastMessage)
+                            ?: SenderKeyHelper.decryptGroupMessage(group.lastMessage)
+                    group.lastMessage.startsWith(DoubleRatchetHelper.DR_PREFIX) ->
+                        DoubleRatchetHelper.getVaultPlaintextForPayload(group.lastMessage)
+                            ?: EncryptionHelper.decrypt(group.lastMessage, key ?: "", iv ?: "")
+                    key != null && iv != null ->
+                        EncryptionHelper.decrypt(group.lastMessage, key, iv)
+                    else -> null
+                }
 
                 if (decrypted.isNullOrBlank() && group.lastMessage.startsWith(DoubleRatchetHelper.DR_PREFIX) && group.isPrivateChat) {
+                    val myUserId = prefs.getInt("user_id", -1)
+                    val myDev = if (myUserId > 0) IdentityKeyManager.getMyDeviceNum(itemView.context, myUserId) else 1
+                    val senderDev = group.lastMessageSenderDeviceNum.coerceAtLeast(1)
                     val peerId = listOf(
                         "private_peer_uid_${group.id}",
                         "peer_user_id_${group.id}",
@@ -194,7 +205,13 @@ class GroupAdapter(
                     }
                     if (peerId != null) {
                         decrypted = DoubleRatchetHelper.decryptMessage(
-                            DoubleRatchetHelper.pairwiseSessionKey(peerId),
+                            DoubleRatchetHelper.pairwiseSessionKey(peerId, senderDev),
+                            group.lastMessage
+                        )
+                    }
+                    if (decrypted.isNullOrBlank() && myUserId > 0 && senderDev != myDev) {
+                        decrypted = DoubleRatchetHelper.decryptMessage(
+                            DoubleRatchetHelper.pairwiseSessionKey(myUserId, senderDev),
                             group.lastMessage
                         )
                     }

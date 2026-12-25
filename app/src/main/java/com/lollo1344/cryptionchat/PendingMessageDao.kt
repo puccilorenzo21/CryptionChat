@@ -17,13 +17,15 @@ interface PendingMessageDao {
     @Query("SELECT seqId FROM pending_outbox WHERE tempId = :tempId LIMIT 1")
     fun getSeqIdByTempIdSync(tempId: String): Long?
 
-    @Query("UPDATE pending_outbox SET encryptedMessage = :encryptedMessage, fileKeyHex = COALESCE(:fileKeyHex, fileKeyHex), fileIvHex = COALESCE(:fileIvHex, fileIvHex), e2eeVersion = :e2eeVersion WHERE tempId = :tempId")
+    @Query("UPDATE pending_outbox SET encryptedMessage = :encryptedMessage, fileKeyHex = COALESCE(:fileKeyHex, fileKeyHex), fileIvHex = COALESCE(:fileIvHex, fileIvHex), e2eeVersion = :e2eeVersion, envelopesJson = :envelopesJson, expectedDevices = :expectedDevices WHERE tempId = :tempId")
     fun updateEncryptionSync(
         tempId: String,
         encryptedMessage: String,
         fileKeyHex: String? = null,
         fileIvHex: String? = null,
-        e2eeVersion: Int = 2
+        e2eeVersion: Int = 2,
+        envelopesJson: String? = null,
+        expectedDevices: String? = null
     )
 
     @Query(

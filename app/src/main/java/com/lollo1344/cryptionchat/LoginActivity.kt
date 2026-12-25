@@ -82,6 +82,13 @@ class LoginActivity : BaseActivity() {
                             prefs.putString("auth_token", userData.token)
                         }
 
+                        val assignedDevNum = (userData.deviceNum ?: 1).coerceAtLeast(1)
+                        val assignedIsPrimary = userData.isPrimary ?: (assignedDevNum == 1)
+                        val assignedCertified = userData.deviceCertified ?: assignedIsPrimary
+                        IdentityKeyManager.setMyDeviceNum(this@LoginActivity, userData.userId, assignedDevNum)
+                        IdentityKeyManager.setMyDevicePrimary(this@LoginActivity, userData.userId, assignedIsPrimary)
+                        IdentityKeyManager.setMyDeviceCertified(this@LoginActivity, userData.userId, assignedCertified)
+
                         val sdf = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.getDefault())
                         sdf.timeZone = TimeZone.getTimeZone("UTC")
                         val currentUtcTimestamp = sdf.format(Date())

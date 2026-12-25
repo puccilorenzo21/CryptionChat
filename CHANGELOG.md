@@ -2,6 +2,29 @@
 
 All notable open-source milestones and version notes for **CryptionChat** are documented in this file.
 
+## [79.7 (beta)] - 2026-12-25 (versionCode 79)
+
+### UI Improvements (Android & Web)
+- **Android Settings & Top Toolbar**: Moved **Linked Devices** directly into the main Settings list (`activity_main.xml` → `btn_set_linked_devices`, removed duplicate card from `dialog_security_settings.xml`) and moved the camera/QR icon (`action_scan_qr`) to the right of the search icon (`action_search`) in `main_menu.xml`.
+- **Web Mobile Responsive Composer**: Fixed horizontal overflow of the chat composer on narrow mobile viewports (`<= 767px`), switched layout to `100dvh` with `interactive-widget=resizes-content`, added `min-width: 0` on composer containers/textarea (`16px` font to avoid iOS auto-zoom), moved secondary actions (Stickers, Disappearing Timer, View-Once) into the Attach menu on mobile, docked the Emoji Picker within viewport bounds, and shortened/ellipsized the disabled `KEY_CHANGED` placeholder (`sw.js` cache `cryptionchat-web-shell-v7`).
+
+## [79.6 (beta)] - 2026-12-25 (versionCode 79)
+
+### Multi-Device Notification & Presence Fixes
+- **No Self-Notifications Across Linked Devices**: Fixed `NotificationService.kt` (Android) and `AppContext.tsx` (Web) so messages sent from your own account on another linked device still sync live into the conversation without triggering push/local notifications or mention alarms (`sw.js` cache `cryptionchat-web-shell-v5`).
+- **Accurate Online Presence (`api.php`)**: Removed `cryptionchat_user_sessions.is_online` and `s.last_seen` updates from `handle_unified_poll` so background polling no longer marks offline users as permanently online; presence is now controlled exclusively by `set_user_status`, while `unified_poll` only refreshes `cryptionchat_user_devices.last_seen`.
+
+## [79.5 (beta)] - 2026-12-25 (versionCode 79)
+
+### Simultaneous Multi-Device Support (Android + Web)
+- **Multi-Session Auth & QR Device Linking (`CC-DEV-CERT-v1`)**: Enabled Android and Web clients to stay logged into the same account concurrently via per-device sessions (`cryptionchat_user_sessions` with backward-compatible primary mirroring), isolated `device_num` identity bundles, and QR device linking (`cryptionchat://link?...`) verified and certified strictly by the primary device's `IK_sign` (`CC-DEV-CERT-v1`). Added Linked Devices management UI on both Android and Web (device list, primary approval, revocation, and history sync).
+- **Per-Device E2EE Messaging, Group Sender Keys (`SK2:`) & History Sync**: Added per-device X3DH/Double Ratchet `DR1:` envelope fan-out (`envelopes_json`, `expected_devices` HTTP `409 devices_changed` retry, and idempotent `client_msg_id` reconciliation) including own sibling devices so sent messages decrypt seamlessly across devices. Extended group Sender Keys with `SK2:` / `CC-SKD-v2` (mandatory signature verification for secondary devices) and DR1-encrypted `history_sync` chunk transfer into the local encrypted vault.
+- **Realtime Sync Events & Multi-Device WebRTC Calls**: Added `cryptionchat_sync_events` (`msg_edited`, `msg_deleted`, `chat_read`, `reaction_updated`, `device_list_changed`, `device_approved`, `call_answered_elsewhere`, `call_ended_elsewhere`), atomic `answer_call` claiming (preventing double answers across devices), and isolated per-device signaling delivery (`fetch_signals_internal`). Upgraded Room DB (`MIGRATION_4_5`) with composite `(peerUserId, deviceNum)` trust records and hardened all backend auxiliary endpoints (`download.php`, `upload_profile_picture.php`, `update_version.php`, `send_feedback.php`) for multi-session auth.
+
+### Full Web App Feature Parity (`79.5 (beta)`)
+- **UI, Media & Localization Parity**: Replaced all blocking `window.confirm`/`prompt` dialogs with styled `ConfirmModal` (including typed `"si"`/`"yes"` confirmation for Delete Group & Delete Account), wired 100% IT/EN localization across all components, added View-Once support for generic files, upgraded `AudioPlayer` to the singleton service with real decoded peak waveforms and `MediaSession` controls, added hold-to-record + slide-left-to-cancel + slide-up-to-lock voice recording, added cross-browser `jsQR` + QR image upload scanning, and upgraded `ImageEditorModal` with non-destructive eraser layer, zoom/pan, RGB sliders, and inline text overlay.
+- **Discovery, Privacy, Outbox & PWA**: Wired full searchable Emoji Picker (`emoji.family` + offline categories + recents), Pollinations account key verifier (balance/usage), live fake-chat Glassmorphism preview, Haversine distance & accuracy badges on shared locations, touch swipe-to-reply and long-press menus, Desktop Notifications + Web Audio mention alarm chime, offline Outbox bubbles (retry/cancel) & chat list draft/pending previews, strict-CSP Live Dictation (Web Speech API) & manual voice-note transcripts, `ThreeTapDetector` decoy trigger, PWA update (`SKIP_WAITING`, cache `v4`) & install prompts, `DiagnosticsModal`, and `ErrorBoundary`.
+
 ## [79.4 (beta)] - 2026-12-25 (versionCode 79)
 
 ### End-to-End Encryption Hardening & Reliable Key Realignment

@@ -6,6 +6,7 @@
 
 import {
   CRYPTO_CONSTANTS,
+  type DeviceLinkQrPayload,
   type IdentityKeyPair,
   type KeyBundleUploadPayload,
   type OneTimePreKey,
@@ -18,7 +19,7 @@ import {
   type TofuEvaluationResult,
   type TrustRecord,
 } from '../types/crypto';
-import { sha256, sha512 } from './kdf';
+import { sha256, sha256Hex, sha512 } from './kdf';
 import {
   generateEcdhKeyPair,
   generateEcdsaKeyPair,
@@ -59,6 +60,82 @@ export function defaultInitialOpkId(nowMs: number = Date.now(), minOpkId: number
   const candidate = CRYPTO_CONSTANTS.MIN_VALID_OPK_ID + Math.max(1, nowSec % 5_000_000) * 100 + 1;
   const next = Math.max(candidate, minOpkId > 0 ? minOpkId + 1 : 0);
   return Math.min(next, MAX_JAVA_INT32 - CRYPTO_CONSTANTS.DEFAULT_OPK_BATCH_SIZE - 1);
+}
+
+export function buildDeviceCertSignedData(
+  userId: number,
+  deviceNum: number,
+  devIkSignPubB64: string,
+  devIkDhPubB64: string,
+  certTs: number,
+): Uint8Array<ArrayBuffer> {
+  return utf8Encode(
+    `${CRYPTO_CONSTANTS.DEVICE_CERT_PREFIX}|${userId}|${deviceNum}|${devIkSignPubB64}|${devIkDhPubB64}|${certTs}`,
+  );
+}
+
+/** Sign a secondary device identity certificate using the primary device's `IK_sign`. */
+export async function signDeviceCert(
+  primaryIkSignPrivB64: string,
+  userId: number,
+  deviceNum: number,
+  devIkSignPubB64: string,
+  devIkDhPubB64: string,
+  certTs: number = Date.now(),
+): Promise<{ authCertSig: string; authCertTs: number }> {
+  const authCertSig = await signEcdsaDerB64(
+    primaryIkSignPrivB64,
+    buildDeviceCertSignedData(userId, deviceNum, devIkSignPubB64, devIkDhPubB64, certTs),
+  );
+  return { authCertSig, authCertTs: certTs };
+}
+
+/** Verify a `CC-DEV-CERT-v1` device certificate signed by the user's primary `IK_sign`. */
+export async function verifyDeviceCert(
+  primaryIkSignPubB64: string,
+  userId: number,
+  deviceNum: number,
+  devIkSignPubB64: string,
+  devIkDhPubB64: string,
+  certTs: number,
+  authCertSig: string | null | undefined,
+): Promise<boolean> {
+  if (!authCertSig || !Number.isInteger(userId) || userId <= 0) return false;
+  if (!Number.isInteger(deviceNum) || deviceNum <= 0) return false;
+  if (!Number.isFinite(certTs) || certTs <= 0) return false;
+  return verifyEcdsaDerB64(
+    primaryIkSignPubB64,
+    buildDeviceCertSignedData(userId, deviceNum, devIkSignPubB64, devIkDhPubB64, certTs),
+    authCertSig,
+  );
+}
+
+/** Build `cryptionchat://link?v=1&pair=<pairId>&fp=<shortSha256>&label=<urlencoded>` QR URI. */
+export async function buildDeviceLinkQrUri(
+  pairId: string,
+  ikSignPubB64: string,
+  deviceLabel: string,
+): Promise<string> {
+  const fpHex = (await sha256Hex(ikSignPubB64)).slice(0, 16);
+  const label = encodeURIComponent((deviceLabel || 'Web Browser').slice(0, 48));
+  return `cryptionchat://link?v=1&pair=${encodeURIComponent(pairId)}&fp=${fpHex}&label=${label}`;
+}
+
+/** Parse and validate `cryptionchat://link?v=1&pair=...&fp=...&label=...` QR URI. */
+export function parseDeviceLinkQrUri(uri: string): DeviceLinkQrPayload | null {
+  try {
+    const parsed = new URL(uri.trim());
+    if (parsed.protocol.toLowerCase() !== 'cryptionchat:') return null;
+    if (parsed.hostname.toLowerCase() !== 'link') return null;
+    if (parsed.searchParams.get('v') !== '1') return null;
+    const pair = parsed.searchParams.get('pair')?.trim() ?? '';
+    const fp = parsed.searchParams.get('fp')?.trim().toLowerCase() ?? '';
+    const label = parsed.searchParams.get('label')?.trim() ?? '';
+    if (!pair || !/^[0-9a-f]{8,64}$/.test(fp)) return null;
+    return { v: 1, pair, fp, label };
+  } catch {
+    return null;
+  }
 }
 
 export function buildIkDhSignedData(ikDhPubB64: string): Uint8Array<ArrayBuffer> {
@@ -465,7 +542,8 @@ export function verifyQrForPeer(
 }
 
 /**
- * Pure TOFU fail-closed evaluation matching Android `IdentityKeyManager.evaluateOrPinIdentity`.
+ * Pure TOFU fail-closed evaluation matching Android `IdentityKeyManager.evaluateOrPinIdentity`,
+ * extended with optional per-device `deviceNum` and primary-certified device metadata.
  */
 export async function evaluateOrPinIdentity(
   existing: TrustRecord | null,
@@ -473,16 +551,42 @@ export async function evaluateOrPinIdentity(
   ikSignPubB64: string,
   ikDhPubB64: string,
   nowMs: number = Date.now(),
+  options?: {
+    deviceNum?: number;
+    authByDeviceNum?: number | null;
+    authCertSig?: string | null;
+    authCertTs?: number | null;
+    /** When true, caller verified a valid `CC-DEV-CERT-v1` sig from primary IK_sign. */
+    certifiedByPrimary?: boolean;
+    /** If primary is VERIFIED, allow certified sibling device to inherit VERIFIED state. */
+    primaryTrustState?: TrustRecord['trustState'];
+  },
 ): Promise<TofuEvaluationResult> {
+  const deviceNum = options?.deviceNum && options.deviceNum > 0 ? options.deviceNum : 1;
   if (existing) {
     const sameKeys =
       existing.ikSignPubB64 === ikSignPubB64 && existing.ikDhPubB64 === ikDhPubB64;
     if (sameKeys) {
-      const allowed = existing.trustState !== 'KEY_CHANGED';
+      const nextState =
+        existing.trustState === 'KEY_CHANGED'
+          ? 'KEY_CHANGED'
+          : options?.certifiedByPrimary && options.primaryTrustState === 'VERIFIED'
+            ? 'VERIFIED'
+            : existing.trustState;
+      const merged: TrustRecord = {
+        ...existing,
+        deviceNum,
+        trustState: nextState,
+        verifiedAt:
+          nextState === 'VERIFIED' && existing.verifiedAt === null ? nowMs : existing.verifiedAt,
+        ...(options?.authByDeviceNum !== undefined ? { authByDeviceNum: options.authByDeviceNum } : {}),
+        ...(options?.authCertSig !== undefined ? { authCertSig: options.authCertSig } : {}),
+        ...(options?.authCertTs !== undefined ? { authCertTs: options.authCertTs } : {}),
+      };
       return {
-        allowed,
+        allowed: nextState !== 'KEY_CHANGED',
         changed: false,
-        record: existing,
+        record: merged,
       };
     }
   }
@@ -490,17 +594,48 @@ export async function evaluateOrPinIdentity(
   const fingerprintHex = await computeIdentityFingerprint(peerUserId, ikSignPubB64, ikDhPubB64);
 
   if (!existing) {
+    const trustState: TrustRecord['trustState'] =
+      options?.certifiedByPrimary && options.primaryTrustState === 'VERIFIED'
+        ? 'VERIFIED'
+        : 'UNVERIFIED';
     return {
       allowed: true,
       changed: false,
       record: {
         peerUserId,
+        deviceNum,
         ikSignPubB64,
         ikDhPubB64,
         fingerprintHex,
-        trustState: 'UNVERIFIED',
+        trustState,
         firstSeenAt: nowMs,
-        verifiedAt: null,
+        verifiedAt: trustState === 'VERIFIED' ? nowMs : null,
+        authByDeviceNum: options?.authByDeviceNum ?? null,
+        authCertSig: options?.authCertSig ?? null,
+        authCertTs: options?.authCertTs ?? null,
+      },
+    };
+  }
+
+  // Primary-certified rotation on a secondary device: allow clean update without KEY_CHANGED storm.
+  if (options?.certifiedByPrimary && deviceNum > 1) {
+    const trustState: TrustRecord['trustState'] =
+      options.primaryTrustState === 'VERIFIED' ? 'VERIFIED' : 'UNVERIFIED';
+    return {
+      allowed: true,
+      changed: true,
+      record: {
+        peerUserId,
+        deviceNum,
+        ikSignPubB64,
+        ikDhPubB64,
+        fingerprintHex,
+        trustState,
+        firstSeenAt: nowMs,
+        verifiedAt: trustState === 'VERIFIED' ? nowMs : null,
+        authByDeviceNum: options.authByDeviceNum ?? null,
+        authCertSig: options.authCertSig ?? null,
+        authCertTs: options.authCertTs ?? null,
       },
     };
   }
@@ -511,12 +646,16 @@ export async function evaluateOrPinIdentity(
     changed: true,
     record: {
       peerUserId,
+      deviceNum,
       ikSignPubB64,
       ikDhPubB64,
       fingerprintHex,
       trustState: 'KEY_CHANGED',
       firstSeenAt: existing.firstSeenAt,
       verifiedAt: null,
+      authByDeviceNum: options?.authByDeviceNum ?? null,
+      authCertSig: options?.authCertSig ?? null,
+      authCertTs: options?.authCertTs ?? null,
     },
   };
 }

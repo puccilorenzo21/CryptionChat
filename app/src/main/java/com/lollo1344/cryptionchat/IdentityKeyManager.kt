@@ -47,10 +47,20 @@ object IdentityKeyManager {
 
     interface TrustedIdentityStore {
         fun getByPeerId(peerUserId: Int): TrustedIdentityEntity?
+        fun getByPeerAndDevice(peerUserId: Int, deviceNum: Int): TrustedIdentityEntity? =
+            if (deviceNum <= 1) getByPeerId(peerUserId) else null
+        fun getAllForPeer(peerUserId: Int): List<TrustedIdentityEntity> =
+            listOfNotNull(getByPeerId(peerUserId))
         fun getAll(): List<TrustedIdentityEntity>
         fun upsert(entity: TrustedIdentityEntity)
         fun updateTrustState(peerUserId: Int, trustState: String, verifiedAt: Long?)
+        fun updateTrustStateForDevice(peerUserId: Int, deviceNum: Int, trustState: String, verifiedAt: Long?) {
+            if (deviceNum <= 1) updateTrustState(peerUserId, trustState, verifiedAt)
+        }
         fun deleteByPeerId(peerUserId: Int)
+        fun deleteByPeerAndDevice(peerUserId: Int, deviceNum: Int) {
+            if (deviceNum <= 1) deleteByPeerId(peerUserId)
+        }
         fun clearAll()
     }
 
@@ -67,15 +77,33 @@ object IdentityKeyManager {
     }
 
     class InMemoryTrustedIdentityStore : TrustedIdentityStore {
-        private val map = ConcurrentHashMap<Int, TrustedIdentityEntity>()
-        override fun getByPeerId(peerUserId: Int): TrustedIdentityEntity? = map[peerUserId]
-        override fun getAll(): List<TrustedIdentityEntity> = map.values.sortedBy { it.peerUserId }
-        override fun upsert(entity: TrustedIdentityEntity) { map[entity.peerUserId] = entity }
-        override fun updateTrustState(peerUserId: Int, trustState: String, verifiedAt: Long?) {
-            val current = map[peerUserId] ?: return
-            map[peerUserId] = current.copy(trustState = trustState, verifiedAt = verifiedAt)
+        private val map = ConcurrentHashMap<String, TrustedIdentityEntity>()
+        private fun k(peerUserId: Int, deviceNum: Int) = "${peerUserId}_$deviceNum"
+        override fun getByPeerId(peerUserId: Int): TrustedIdentityEntity? =
+            map[k(peerUserId, 1)] ?: map.values.filter { it.peerUserId == peerUserId }.minByOrNull { it.deviceNum }
+        override fun getByPeerAndDevice(peerUserId: Int, deviceNum: Int): TrustedIdentityEntity? =
+            map[k(peerUserId, deviceNum.coerceAtLeast(1))]
+        override fun getAllForPeer(peerUserId: Int): List<TrustedIdentityEntity> =
+            map.values.filter { it.peerUserId == peerUserId }.sortedBy { it.deviceNum }
+        override fun getAll(): List<TrustedIdentityEntity> =
+            map.values.sortedWith(compareBy<TrustedIdentityEntity> { it.peerUserId }.thenBy { it.deviceNum })
+        override fun upsert(entity: TrustedIdentityEntity) {
+            map[k(entity.peerUserId, entity.deviceNum.coerceAtLeast(1))] = entity
         }
-        override fun deleteByPeerId(peerUserId: Int) { map.remove(peerUserId) }
+        override fun updateTrustState(peerUserId: Int, trustState: String, verifiedAt: Long?) {
+            updateTrustStateForDevice(peerUserId, 1, trustState, verifiedAt)
+        }
+        override fun updateTrustStateForDevice(peerUserId: Int, deviceNum: Int, trustState: String, verifiedAt: Long?) {
+            val key = k(peerUserId, deviceNum.coerceAtLeast(1))
+            val current = map[key] ?: return
+            map[key] = current.copy(trustState = trustState, verifiedAt = verifiedAt)
+        }
+        override fun deleteByPeerId(peerUserId: Int) {
+            map.entries.removeIf { it.value.peerUserId == peerUserId }
+        }
+        override fun deleteByPeerAndDevice(peerUserId: Int, deviceNum: Int) {
+            map.remove(k(peerUserId, deviceNum.coerceAtLeast(1)))
+        }
         override fun clearAll() { map.clear() }
     }
 
@@ -157,6 +185,20 @@ object IdentityKeyManager {
             null
         }
 
+        override fun getByPeerAndDevice(peerUserId: Int, deviceNum: Int): TrustedIdentityEntity? = try {
+            AppDatabase.getInstance(appContext).trustedIdentityDao().getByPeerAndDeviceSync(peerUserId, deviceNum.coerceAtLeast(1))
+        } catch (e: Exception) {
+            logError("Errore lettura trusted_identities per dispositivo", e)
+            null
+        }
+
+        override fun getAllForPeer(peerUserId: Int): List<TrustedIdentityEntity> = try {
+            AppDatabase.getInstance(appContext).trustedIdentityDao().getAllForPeerSync(peerUserId)
+        } catch (e: Exception) {
+            logError("Errore lista trusted_identities per peer", e)
+            emptyList()
+        }
+
         override fun getAll(): List<TrustedIdentityEntity> = try {
             AppDatabase.getInstance(appContext).trustedIdentityDao().getAllSync()
         } catch (e: Exception) {
@@ -173,8 +215,12 @@ object IdentityKeyManager {
         }
 
         override fun updateTrustState(peerUserId: Int, trustState: String, verifiedAt: Long?) {
+            updateTrustStateForDevice(peerUserId, 1, trustState, verifiedAt)
+        }
+
+        override fun updateTrustStateForDevice(peerUserId: Int, deviceNum: Int, trustState: String, verifiedAt: Long?) {
             try {
-                AppDatabase.getInstance(appContext).trustedIdentityDao().updateTrustStateSync(peerUserId, trustState, verifiedAt)
+                AppDatabase.getInstance(appContext).trustedIdentityDao().updateTrustStateForDeviceSync(peerUserId, deviceNum.coerceAtLeast(1), trustState, verifiedAt)
             } catch (e: Exception) {
                 logError("Errore aggiornamento stato trusted_identities", e)
             }
@@ -185,6 +231,14 @@ object IdentityKeyManager {
                 AppDatabase.getInstance(appContext).trustedIdentityDao().deleteByPeerIdSync(peerUserId)
             } catch (e: Exception) {
                 logError("Errore eliminazione trusted_identities", e)
+            }
+        }
+
+        override fun deleteByPeerAndDevice(peerUserId: Int, deviceNum: Int) {
+            try {
+                AppDatabase.getInstance(appContext).trustedIdentityDao().deleteByPeerAndDeviceSync(peerUserId, deviceNum.coerceAtLeast(1))
+            } catch (e: Exception) {
+                logError("Errore eliminazione trusted_identities per dispositivo", e)
             }
         }
 
@@ -274,7 +328,13 @@ object IdentityKeyManager {
         val spkSigB64: String,
         val spkCreatedAt: Long,
         val opkId: Int? = null,
-        val opkPubB64: String? = null
+        val opkPubB64: String? = null,
+        val deviceNum: Int = 1,
+        val authByDeviceNum: Int? = null,
+        val authCertSig: String? = null,
+        val authCertTs: Long? = null,
+        val platform: String? = null,
+        val isPrimary: Boolean? = null
     )
 
     data class TofuEvaluation(
@@ -345,9 +405,110 @@ object IdentityKeyManager {
     private fun opkStorePref(userId: Int) = "ikm_opk_store_$userId"
     private fun opkPendingPref(userId: Int) = "ikm_opk_pending_$userId"
     private fun opkArchivePref(userId: Int) = "ikm_opk_archive_$userId"
-    private fun peerResolvedAtPref(peerUserId: Int) = "ikm_peer_resolved_at_$peerUserId"
-    private fun peerRejectedKeysPref(peerUserId: Int) = "ikm_peer_rejected_ik_$peerUserId"
-    private fun peerPrevKeyPref(peerUserId: Int) = "ikm_peer_prev_ik_$peerUserId"
+    private fun peerResolvedAtPref(peerUserId: Int, deviceNum: Int = 1) =
+        if (deviceNum <= 1) "ikm_peer_resolved_at_$peerUserId" else "ikm_peer_resolved_at_${peerUserId}_d$deviceNum"
+    private fun peerRejectedKeysPref(peerUserId: Int, deviceNum: Int = 1) =
+        if (deviceNum <= 1) "ikm_peer_rejected_ik_$peerUserId" else "ikm_peer_rejected_ik_${peerUserId}_d$deviceNum"
+    private fun peerPrevKeyPref(peerUserId: Int, deviceNum: Int = 1) =
+        if (deviceNum <= 1) "ikm_peer_prev_ik_$peerUserId" else "ikm_peer_prev_ik_${peerUserId}_d$deviceNum"
+    private fun myDeviceNumPref(userId: Int) = "ikm_my_device_num_$userId"
+    private fun myIsPrimaryPref(userId: Int) = "ikm_my_is_primary_$userId"
+    private fun myDeviceCertifiedPref(userId: Int) = "ikm_my_certified_$userId"
+
+    fun getMyDeviceNum(context: Context? = null, userId: Int = 0): Int {
+        synchronized(lock) {
+            ensureAndroidStores(context)
+            val uid = resolveUserId(userId.takeIf { it > 0 })
+            if (uid <= 0) return 1
+            return keyStorage.getInt(myDeviceNumPref(uid), 1).coerceAtLeast(1)
+        }
+    }
+
+    fun setMyDeviceNum(context: Context? = null, userId: Int, deviceNum: Int) {
+        if (userId <= 0 || deviceNum <= 0) return
+        synchronized(lock) {
+            ensureAndroidStores(context)
+            keyStorage.putInt(myDeviceNumPref(userId), deviceNum)
+        }
+    }
+
+    fun isMyDevicePrimary(context: Context? = null, userId: Int): Boolean {
+        synchronized(lock) {
+            ensureAndroidStores(context)
+            return keyStorage.getInt(myIsPrimaryPref(userId), if (getMyDeviceNum(context, userId) == 1) 1 else 0) == 1
+        }
+    }
+
+    fun setMyDevicePrimary(context: Context? = null, userId: Int, isPrimary: Boolean) {
+        if (userId <= 0) return
+        synchronized(lock) {
+            ensureAndroidStores(context)
+            keyStorage.putInt(myIsPrimaryPref(userId), if (isPrimary) 1 else 0)
+        }
+    }
+
+    fun isMyDeviceCertified(context: Context? = null, userId: Int): Boolean {
+        synchronized(lock) {
+            ensureAndroidStores(context)
+            return keyStorage.getInt(myDeviceCertifiedPref(userId), if (getMyDeviceNum(context, userId) == 1) 1 else 0) == 1
+        }
+    }
+
+    fun setMyDeviceCertified(context: Context? = null, userId: Int, certified: Boolean) {
+        if (userId <= 0) return
+        synchronized(lock) {
+            ensureAndroidStores(context)
+            keyStorage.putInt(myDeviceCertifiedPref(userId), if (certified) 1 else 0)
+        }
+    }
+
+    /**
+     * Canonical payload for `CC-DEV-CERT-v1`: primary device's `IK_sign` certifies a sibling device's identity keys.
+     */
+    fun buildDeviceCertSignedData(
+        userId: Int,
+        deviceNum: Int,
+        devIkSignPubB64: String,
+        devIkDhPubB64: String,
+        certTs: Long
+    ): ByteArray =
+        "CC-DEV-CERT-v1|$userId|$deviceNum|$devIkSignPubB64|$devIkDhPubB64|$certTs".toByteArray(Charsets.UTF_8)
+
+    fun signDeviceCert(
+        context: Context? = null,
+        myUserId: Int,
+        targetDeviceNum: Int,
+        devIkSignPubB64: String,
+        devIkDhPubB64: String,
+        certTs: Long = System.currentTimeMillis()
+    ): Pair<String, Long>? {
+        if (myUserId <= 0 || targetDeviceNum <= 0) return null
+        if (!isValidEcPublicKey(devIkSignPubB64) || !isValidEcPublicKey(devIkDhPubB64)) return null
+        val myIdentity = ensureLocalIdentity(context, myUserId)
+        val sig = EcdhHelper.signData(
+            myIdentity.ikSignPrivB64,
+            buildDeviceCertSignedData(myUserId, targetDeviceNum, devIkSignPubB64, devIkDhPubB64, certTs)
+        ) ?: return null
+        return Pair(sig, certTs)
+    }
+
+    fun verifyDeviceCert(
+        userId: Int,
+        deviceNum: Int,
+        devIkSignPubB64: String,
+        devIkDhPubB64: String,
+        certTs: Long?,
+        certSigB64: String?,
+        primaryIkSignPubB64: String
+    ): Boolean {
+        if (userId <= 0 || deviceNum <= 0 || certTs == null || certTs <= 0L || certSigB64.isNullOrBlank()) return false
+        if (!isValidEcPublicKey(devIkSignPubB64) || !isValidEcPublicKey(devIkDhPubB64) || !isValidEcPublicKey(primaryIkSignPubB64)) return false
+        return EcdhHelper.verifySignature(
+            pubB64 = primaryIkSignPubB64,
+            dataBytes = buildDeviceCertSignedData(userId, deviceNum, devIkSignPubB64, devIkDhPubB64, certTs),
+            sigB64 = certSigB64
+        )
+    }
 
     private fun peerIdentityHash(ikSignPubB64: String, ikDhPubB64: String): String =
         DoubleRatchetHelper.sha256Hex("$ikSignPubB64|$ikDhPubB64")
@@ -1078,29 +1239,67 @@ object IdentityKeyManager {
         peerUserId: Int,
         ikSignPubB64: String,
         ikDhPubB64: String
-    ): TofuEvaluation = evaluateOrPinIdentity(null, peerUserId, ikSignPubB64, ikDhPubB64)
+    ): TofuEvaluation = evaluateOrPinIdentity(null, peerUserId, ikSignPubB64, ikDhPubB64, 1)
 
     fun evaluateOrPinIdentity(
         context: Context?,
         peerUserId: Int,
         ikSignPubB64: String,
-        ikDhPubB64: String
+        ikDhPubB64: String,
+        deviceNum: Int = 1,
+        authByDeviceNum: Int? = null,
+        authCertSig: String? = null,
+        authCertTs: Long? = null,
+        platform: String? = null,
+        isPrimary: Boolean = (deviceNum <= 1)
     ): TofuEvaluation {
         synchronized(lock) {
             ensureAndroidStores(context)
+            val effectiveDevNum = deviceNum.coerceAtLeast(1)
             val now = System.currentTimeMillis()
             val fpHex = EcdhHelper.computeIdentityFingerprint(peerUserId, ikSignPubB64, ikDhPubB64)
-            val existing = identityStore.getByPeerId(peerUserId)
+            val existing = identityStore.getByPeerAndDevice(peerUserId, effectiveDevNum)
+
+            // Verify CC-DEV-CERT-v1 strictly against primary device (device_num=1 / isPrimary)
+            val certIssuer = authByDeviceNum ?: 1
+            val primaryPinned = if (effectiveDevNum > 1 && certIssuer == 1 && !authCertSig.isNullOrBlank() && authCertTs != null) {
+                identityStore.getByPeerAndDevice(peerUserId, 1)?.takeIf { it.isPrimary }
+            } else null
+            val hasValidPrimaryCert = primaryPinned != null &&
+                primaryPinned.trustState != TrustedIdentityEntity.STATE_KEY_CHANGED &&
+                verifyDeviceCert(
+                    userId = peerUserId,
+                    deviceNum = effectiveDevNum,
+                    devIkSignPubB64 = ikSignPubB64,
+                    devIkDhPubB64 = ikDhPubB64,
+                    certTs = authCertTs,
+                    certSigB64 = authCertSig,
+                    primaryIkSignPubB64 = primaryPinned.ikSignPubB64
+                )
+            val certifiedTrustState = if (hasValidPrimaryCert && primaryPinned != null) {
+                if (primaryPinned.trustState == TrustedIdentityEntity.STATE_VERIFIED) {
+                    TrustedIdentityEntity.STATE_VERIFIED
+                } else {
+                    TrustedIdentityEntity.STATE_UNVERIFIED
+                }
+            } else null
 
             if (existing == null) {
+                val initialState = certifiedTrustState ?: TrustedIdentityEntity.STATE_UNVERIFIED
                 val fresh = TrustedIdentityEntity(
                     peerUserId = peerUserId,
+                    deviceNum = effectiveDevNum,
                     ikSignPubB64 = ikSignPubB64,
                     ikDhPubB64 = ikDhPubB64,
                     fingerprintHex = fpHex,
-                    trustState = TrustedIdentityEntity.STATE_UNVERIFIED,
+                    trustState = initialState,
                     firstSeenAt = now,
-                    verifiedAt = null
+                    verifiedAt = if (initialState == TrustedIdentityEntity.STATE_VERIFIED) now else null,
+                    authByDeviceNum = if (hasValidPrimaryCert) certIssuer else authByDeviceNum,
+                    authCertSig = if (hasValidPrimaryCert) authCertSig else null,
+                    authCertTs = if (hasValidPrimaryCert) authCertTs else null,
+                    platform = platform,
+                    isPrimary = isPrimary
                 )
                 identityStore.upsert(fresh)
                 return TofuEvaluation(
@@ -1116,34 +1315,80 @@ object IdentityKeyManager {
 
             val keysMatch = existing.ikSignPubB64 == ikSignPubB64 && existing.ikDhPubB64 == ikDhPubB64
             if (keysMatch) {
-                val allowed = existing.trustState != TrustedIdentityEntity.STATE_KEY_CHANGED
+                val upgraded = if (hasValidPrimaryCert &&
+                    (existing.authCertSig != authCertSig ||
+                        (certifiedTrustState == TrustedIdentityEntity.STATE_VERIFIED && existing.trustState == TrustedIdentityEntity.STATE_UNVERIFIED))
+                ) {
+                    existing.copy(
+                        trustState = if (existing.trustState == TrustedIdentityEntity.STATE_KEY_CHANGED) existing.trustState else (certifiedTrustState ?: existing.trustState),
+                        verifiedAt = if (certifiedTrustState == TrustedIdentityEntity.STATE_VERIFIED) (existing.verifiedAt ?: now) else existing.verifiedAt,
+                        authByDeviceNum = certIssuer,
+                        authCertSig = authCertSig,
+                        authCertTs = authCertTs,
+                        platform = platform ?: existing.platform,
+                        isPrimary = isPrimary
+                    ).also { identityStore.upsert(it) }
+                } else {
+                    existing
+                }
+                val allowed = upgraded.trustState != TrustedIdentityEntity.STATE_KEY_CHANGED
                 return TofuEvaluation(
                     peerUserId = peerUserId,
-                    trustState = existing.trustState,
+                    trustState = upgraded.trustState,
                     allowed = allowed,
                     isFirstContact = false,
                     keyChanged = !allowed,
-                    fingerprintHex = existing.fingerprintHex,
-                    entity = existing
+                    fingerprintHex = upgraded.fingerprintHex,
+                    entity = upgraded
                 )
             }
 
-            // Chiave cambiata: Fail-Closed -> salva la vecchia chiave sostituita e blocca finché l'utente non conferma
+            // Valid CC-DEV-CERT-v1 from the already-pinned primary authorises a newly linked/rotated secondary device
+            if (hasValidPrimaryCert && certifiedTrustState != null) {
+                val updated = existing.copy(
+                    ikSignPubB64 = ikSignPubB64,
+                    ikDhPubB64 = ikDhPubB64,
+                    fingerprintHex = fpHex,
+                    trustState = certifiedTrustState,
+                    verifiedAt = if (certifiedTrustState == TrustedIdentityEntity.STATE_VERIFIED) now else null,
+                    authByDeviceNum = certIssuer,
+                    authCertSig = authCertSig,
+                    authCertTs = authCertTs,
+                    platform = platform ?: existing.platform,
+                    isPrimary = isPrimary
+                )
+                identityStore.upsert(updated)
+                return TofuEvaluation(
+                    peerUserId = peerUserId,
+                    trustState = updated.trustState,
+                    allowed = true,
+                    isFirstContact = false,
+                    keyChanged = false,
+                    fingerprintHex = fpHex,
+                    entity = updated
+                )
+            }
+
+            // Chiave cambiata senza certificato valido: Fail-Closed per questo specifico dispositivo
             if (existing.trustState != TrustedIdentityEntity.STATE_KEY_CHANGED) {
                 keyStorage.putString(
-                    peerPrevKeyPref(peerUserId),
+                    peerPrevKeyPref(peerUserId, effectiveDevNum),
                     gson.toJson(PreviousPeerKeyRecord(existing.ikSignPubB64, existing.ikDhPubB64))
                 )
             } else {
-                // Se un'altra chiave arriva mentre siamo già in STATE_KEY_CHANGED, traccia quella scartata nella denylist
-                recordRejectedPeerIdentityLocked(peerUserId, existing.ikSignPubB64, existing.ikDhPubB64)
+                recordRejectedPeerIdentityLocked(peerUserId, existing.ikSignPubB64, existing.ikDhPubB64, effectiveDevNum)
             }
             val changed = existing.copy(
                 ikSignPubB64 = ikSignPubB64,
                 ikDhPubB64 = ikDhPubB64,
                 fingerprintHex = fpHex,
                 trustState = TrustedIdentityEntity.STATE_KEY_CHANGED,
-                verifiedAt = null
+                verifiedAt = null,
+                authByDeviceNum = null,
+                authCertSig = null,
+                authCertTs = null,
+                platform = platform ?: existing.platform,
+                isPrimary = isPrimary
             )
             identityStore.upsert(changed)
             return TofuEvaluation(
@@ -1158,8 +1403,8 @@ object IdentityKeyManager {
         }
     }
 
-    private fun loadRejectedKeyHashesLocked(peerUserId: Int): MutableList<String> {
-        val json = keyStorage.getString(peerRejectedKeysPref(peerUserId)) ?: return mutableListOf()
+    private fun loadRejectedKeyHashesLocked(peerUserId: Int, deviceNum: Int = 1): MutableList<String> {
+        val json = keyStorage.getString(peerRejectedKeysPref(peerUserId, deviceNum)) ?: return mutableListOf()
         return try {
             gson.fromJson(json, RejectedKeyListWrapper::class.java)?.hashes?.toMutableList() ?: mutableListOf()
         } catch (_: Exception) {
@@ -1167,30 +1412,29 @@ object IdentityKeyManager {
         }
     }
 
-    private fun recordRejectedPeerIdentityLocked(peerUserId: Int, ikSignPubB64: String, ikDhPubB64: String) {
+    private fun recordRejectedPeerIdentityLocked(peerUserId: Int, ikSignPubB64: String, ikDhPubB64: String, deviceNum: Int = 1) {
         if (ikSignPubB64.isBlank() || ikDhPubB64.isBlank()) return
         val hash = peerIdentityHash(ikSignPubB64, ikDhPubB64)
-        val hashes = loadRejectedKeyHashesLocked(peerUserId)
+        val hashes = loadRejectedKeyHashesLocked(peerUserId, deviceNum)
         hashes.remove(hash)
         hashes.add(hash)
         while (hashes.size > MAX_REJECTED_PEER_KEYS) {
             hashes.removeAt(0)
         }
-        keyStorage.putString(peerRejectedKeysPref(peerUserId), gson.toJson(RejectedKeyListWrapper(hashes)))
+        keyStorage.putString(peerRejectedKeysPref(peerUserId, deviceNum), gson.toJson(RejectedKeyListWrapper(hashes)))
     }
 
-    private fun promotePreviousKeyToRejectedLocked(peerUserId: Int, acceptedSign: String, acceptedDh: String) {
-        val prevJson = keyStorage.getString(peerPrevKeyPref(peerUserId)) ?: return
+    private fun promotePreviousKeyToRejectedLocked(peerUserId: Int, acceptedSign: String, acceptedDh: String, deviceNum: Int = 1) {
+        val prevJson = keyStorage.getString(peerPrevKeyPref(peerUserId, deviceNum)) ?: return
         val prev = try { gson.fromJson(prevJson, PreviousPeerKeyRecord::class.java) } catch (_: Exception) { null }
         if (prev != null && (prev.ikSignPubB64 != acceptedSign || prev.ikDhPubB64 != acceptedDh)) {
-            recordRejectedPeerIdentityLocked(peerUserId, prev.ikSignPubB64, prev.ikDhPubB64)
+            recordRejectedPeerIdentityLocked(peerUserId, prev.ikSignPubB64, prev.ikDhPubB64, deviceNum)
         }
-        keyStorage.remove(peerPrevKeyPref(peerUserId))
-        // Rimuovi dalla denylist la chiave appena accettata esplicitamente
+        keyStorage.remove(peerPrevKeyPref(peerUserId, deviceNum))
         val acceptedHash = peerIdentityHash(acceptedSign, acceptedDh)
-        val hashes = loadRejectedKeyHashesLocked(peerUserId)
+        val hashes = loadRejectedKeyHashesLocked(peerUserId, deviceNum)
         if (hashes.remove(acceptedHash)) {
-            keyStorage.putString(peerRejectedKeysPref(peerUserId), gson.toJson(RejectedKeyListWrapper(hashes)))
+            keyStorage.putString(peerRejectedKeysPref(peerUserId, deviceNum), gson.toJson(RejectedKeyListWrapper(hashes)))
         }
     }
 
@@ -1198,13 +1442,14 @@ object IdentityKeyManager {
         context: Context? = null,
         peerUserId: Int,
         ikSignPubB64: String,
-        ikDhPubB64: String
+        ikDhPubB64: String,
+        deviceNum: Int = 1
     ): Boolean {
         if (peerUserId <= 0 || ikSignPubB64.isBlank() || ikDhPubB64.isBlank()) return false
         synchronized(lock) {
             ensureAndroidStores(context)
             val hash = peerIdentityHash(ikSignPubB64, ikDhPubB64)
-            return loadRejectedKeyHashesLocked(peerUserId).contains(hash)
+            return loadRejectedKeyHashesLocked(peerUserId, deviceNum).contains(hash)
         }
     }
 
@@ -1212,37 +1457,45 @@ object IdentityKeyManager {
         peerUserId: Int,
         ikSignPubB64: String? = null,
         ikDhPubB64: String? = null
-    ): TrustedIdentityEntity? = confirmVerifiedIdentity(null, peerUserId, ikSignPubB64, ikDhPubB64)
+    ): TrustedIdentityEntity? = confirmVerifiedIdentity(null, peerUserId, ikSignPubB64, ikDhPubB64, 1)
 
     fun confirmVerifiedIdentity(
         context: Context?,
         peerUserId: Int,
         ikSignPubB64: String? = null,
-        ikDhPubB64: String? = null
+        ikDhPubB64: String? = null,
+        deviceNum: Int = 1
     ): TrustedIdentityEntity? {
         synchronized(lock) {
             ensureAndroidStores(context)
+            val effectiveDevNum = deviceNum.coerceAtLeast(1)
             val now = System.currentTimeMillis()
-            val existing = identityStore.getByPeerId(peerUserId)
+            val existing = identityStore.getByPeerAndDevice(peerUserId, effectiveDevNum)
             val signKey = ikSignPubB64?.takeIf { it.isNotBlank() } ?: existing?.ikSignPubB64 ?: return null
             val dhKey = ikDhPubB64?.takeIf { it.isNotBlank() } ?: existing?.ikDhPubB64 ?: return null
             if (existing != null && (existing.ikSignPubB64 != signKey || existing.ikDhPubB64 != dhKey)) {
-                recordRejectedPeerIdentityLocked(peerUserId, existing.ikSignPubB64, existing.ikDhPubB64)
+                recordRejectedPeerIdentityLocked(peerUserId, existing.ikSignPubB64, existing.ikDhPubB64, effectiveDevNum)
             }
-            promotePreviousKeyToRejectedLocked(peerUserId, signKey, dhKey)
+            promotePreviousKeyToRejectedLocked(peerUserId, signKey, dhKey, effectiveDevNum)
             val fpHex = EcdhHelper.computeIdentityFingerprint(peerUserId, signKey, dhKey)
 
             val updated = TrustedIdentityEntity(
                 peerUserId = peerUserId,
+                deviceNum = effectiveDevNum,
                 ikSignPubB64 = signKey,
                 ikDhPubB64 = dhKey,
                 fingerprintHex = fpHex,
                 trustState = TrustedIdentityEntity.STATE_VERIFIED,
                 firstSeenAt = existing?.firstSeenAt ?: now,
-                verifiedAt = now
+                verifiedAt = now,
+                authByDeviceNum = existing?.authByDeviceNum,
+                authCertSig = existing?.authCertSig,
+                authCertTs = existing?.authCertTs,
+                platform = existing?.platform,
+                isPrimary = existing?.isPrimary ?: (effectiveDevNum == 1)
             )
             identityStore.upsert(updated)
-            keyStorage.putLong(peerResolvedAtPref(peerUserId), now)
+            keyStorage.putLong(peerResolvedAtPref(peerUserId, effectiveDevNum), now)
             return updated
         }
     }
@@ -1251,67 +1504,91 @@ object IdentityKeyManager {
         peerUserId: Int,
         ikSignPubB64: String? = null,
         ikDhPubB64: String? = null
-    ): TrustedIdentityEntity? = acceptKeyChange(null, peerUserId, ikSignPubB64, ikDhPubB64)
+    ): TrustedIdentityEntity? = acceptKeyChange(null, peerUserId, ikSignPubB64, ikDhPubB64, 1)
 
     fun acceptKeyChange(
         context: Context?,
         peerUserId: Int,
         ikSignPubB64: String? = null,
-        ikDhPubB64: String? = null
+        ikDhPubB64: String? = null,
+        deviceNum: Int = 1
     ): TrustedIdentityEntity? {
         synchronized(lock) {
             ensureAndroidStores(context)
+            val effectiveDevNum = deviceNum.coerceAtLeast(1)
             val now = System.currentTimeMillis()
-            val existing = identityStore.getByPeerId(peerUserId)
+            val existing = identityStore.getByPeerAndDevice(peerUserId, effectiveDevNum)
             val signKey = ikSignPubB64?.takeIf { it.isNotBlank() } ?: existing?.ikSignPubB64 ?: return null
             val dhKey = ikDhPubB64?.takeIf { it.isNotBlank() } ?: existing?.ikDhPubB64 ?: return null
             if (existing != null && (existing.ikSignPubB64 != signKey || existing.ikDhPubB64 != dhKey)) {
-                recordRejectedPeerIdentityLocked(peerUserId, existing.ikSignPubB64, existing.ikDhPubB64)
+                recordRejectedPeerIdentityLocked(peerUserId, existing.ikSignPubB64, existing.ikDhPubB64, effectiveDevNum)
             }
-            promotePreviousKeyToRejectedLocked(peerUserId, signKey, dhKey)
+            promotePreviousKeyToRejectedLocked(peerUserId, signKey, dhKey, effectiveDevNum)
             val fpHex = EcdhHelper.computeIdentityFingerprint(peerUserId, signKey, dhKey)
 
             val updated = TrustedIdentityEntity(
                 peerUserId = peerUserId,
+                deviceNum = effectiveDevNum,
                 ikSignPubB64 = signKey,
                 ikDhPubB64 = dhKey,
                 fingerprintHex = fpHex,
                 trustState = TrustedIdentityEntity.STATE_UNVERIFIED,
                 firstSeenAt = existing?.firstSeenAt ?: now,
-                verifiedAt = null
+                verifiedAt = null,
+                authByDeviceNum = existing?.authByDeviceNum,
+                authCertSig = existing?.authCertSig,
+                authCertTs = existing?.authCertTs,
+                platform = existing?.platform,
+                isPrimary = existing?.isPrimary ?: (effectiveDevNum == 1)
             )
             identityStore.upsert(updated)
-            keyStorage.putLong(peerResolvedAtPref(peerUserId), now)
+            keyStorage.putLong(peerResolvedAtPref(peerUserId, effectiveDevNum), now)
             return updated
         }
     }
 
-    fun getPeerIdentityResolvedAt(context: Context? = null, peerUserId: Int): Long {
+    fun getPeerIdentityResolvedAt(context: Context? = null, peerUserId: Int, deviceNum: Int = 1): Long {
         synchronized(lock) {
             ensureAndroidStores(context)
-            val stored = keyStorage.getLong(peerResolvedAtPref(peerUserId), 0L)
-            val verified = identityStore.getByPeerId(peerUserId)?.verifiedAt ?: 0L
+            val effectiveDevNum = deviceNum.coerceAtLeast(1)
+            val stored = keyStorage.getLong(peerResolvedAtPref(peerUserId, effectiveDevNum), 0L)
+            val verified = identityStore.getByPeerAndDevice(peerUserId, effectiveDevNum)?.verifiedAt ?: 0L
             return maxOf(stored, verified)
         }
     }
 
-    fun isOlderThanPeerResolution(context: Context? = null, peerUserId: Int, messageTs: Long): Boolean {
+    fun isOlderThanPeerResolution(context: Context? = null, peerUserId: Int, messageTs: Long, deviceNum: Int = 1): Boolean {
         if (messageTs <= 0L) return false
-        val resolvedAt = getPeerIdentityResolvedAt(context, peerUserId)
+        val resolvedAt = getPeerIdentityResolvedAt(context, peerUserId, deviceNum)
         return resolvedAt > 0L && messageTs < resolvedAt
     }
 
-    fun getTrustedIdentity(context: Context? = null, peerUserId: Int): TrustedIdentityEntity? {
+    fun getTrustedIdentity(context: Context? = null, peerUserId: Int, deviceNum: Int = 1): TrustedIdentityEntity? {
         synchronized(lock) {
             ensureAndroidStores(context)
-            return identityStore.getByPeerId(peerUserId)
+            return if (deviceNum <= 1) {
+                identityStore.getByPeerAndDevice(peerUserId, 1) ?: identityStore.getByPeerId(peerUserId)
+            } else {
+                identityStore.getByPeerAndDevice(peerUserId, deviceNum)
+            }
         }
     }
 
-    fun isIdentityAllowedForSend(context: Context? = null, peerUserId: Int): Boolean {
+    fun getAllTrustedIdentitiesForPeer(context: Context? = null, peerUserId: Int): List<TrustedIdentityEntity> {
         synchronized(lock) {
             ensureAndroidStores(context)
-            val existing = identityStore.getByPeerId(peerUserId) ?: return true
+            return identityStore.getAllForPeer(peerUserId)
+        }
+    }
+
+    fun isIdentityAllowedForSend(context: Context? = null, peerUserId: Int, deviceNum: Int = 1): Boolean {
+        synchronized(lock) {
+            ensureAndroidStores(context)
+            val existing = if (deviceNum <= 1) {
+                identityStore.getByPeerAndDevice(peerUserId, 1) ?: identityStore.getByPeerId(peerUserId)
+            } else {
+                identityStore.getByPeerAndDevice(peerUserId, deviceNum)
+            } ?: return true
             return existing.trustState != TrustedIdentityEntity.STATE_KEY_CHANGED
         }
     }

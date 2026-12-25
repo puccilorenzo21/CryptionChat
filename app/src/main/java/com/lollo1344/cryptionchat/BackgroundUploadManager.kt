@@ -49,6 +49,7 @@ object BackgroundUploadManager {
     enum class UploadOutcome {
         SUCCESS,
         RETRY_LATER,
+        DEVICES_CHANGED,
         CANCELLED_OR_MISSING
     }
 
@@ -475,22 +476,14 @@ object BackgroundUploadManager {
             }
             val prefs = SecurePrefs.get(appCtx)
             return if (isPrivateChat) {
-                val peerId = prefs.getInt("private_peer_uid_$groupId", -1).takeIf { it > 0 }
-                    ?: LocalChatMetaCache.loadMembers(prefs, groupId).firstOrNull { it.userId != userId }?.userId
-                    ?: -1
-                if (peerId > 0 &&
-                    DoubleRatchetHelper.hasPairwiseSession(peerId) &&
-                    IdentityKeyManager.isIdentityAllowedForSend(appCtx, peerId)
-                ) {
-                    DoubleRatchetHelper.encryptMessage(DoubleRatchetHelper.pairwiseSessionKey(peerId), metaJson)
-                } else {
-                    null
-                }
+                // Defer 1:1 v2 encryption to PendingMessageManager so full multi-device fan-out runs cleanly on IO
+                null
             } else {
                 val members = LocalChatMetaCache.loadMembers(prefs, groupId)
                 val epoch = prefs.getInt("membership_epoch_$groupId", 1).coerceAtLeast(1)
+                val myDev = IdentityKeyManager.getMyDeviceNum(appCtx, userId)
                 if (E2eeSessionOrchestrator.canEncryptGroupLocallyFast(appCtx, userId, groupId, members, epoch)) {
-                    SenderKeyHelper.encryptGroupMessage(groupId, userId, metaJson)
+                    SenderKeyHelper.encryptGroupMessage(groupId, userId, metaJson, myDev)
                 } else {
                     null
                 }
@@ -608,7 +601,10 @@ object BackgroundUploadManager {
                 replyToMessageId = safeReplyId?.toString()?.toRequestBody("text/plain".toMediaTypeOrNull()),
                 isViewOnce = msg.isViewOnce.toString().toRequestBody("text/plain".toMediaTypeOrNull()),
                 mentionedUsersJson = msg.mentionedUsersJson?.toRequestBody("text/plain".toMediaTypeOrNull()),
-                messageType = typeBody
+                messageType = typeBody,
+                envelopesJson = msg.envelopesJson?.toRequestBody("text/plain".toMediaTypeOrNull()),
+                clientMsgId = tempId.toRequestBody("text/plain".toMediaTypeOrNull()),
+                expectedDevices = msg.expectedDevices?.toRequestBody("text/plain".toMediaTypeOrNull())
             )
 
             activeCalls[tempId] = call
@@ -621,6 +617,10 @@ object BackgroundUploadManager {
             } else if (response.isSuccessful && response.body()?.status == "success") {
                 notifyFinished(appCtx, tempId, fileName, isSuccess = true)
                 UploadOutcome.SUCCESS
+            } else if (response.code() == 409 && msg.isPrivateChat && isV2Upload) {
+                Log.w(TAG, "Upload file HTTP 409 (devices_changed): ricalcolo fan-out per tempId=$tempId")
+                notifyFinished(appCtx, tempId, fileName, isSuccess = false)
+                UploadOutcome.DEVICES_CHANGED
             } else {
                 Log.w(TAG, "Invio file rimandato (risposta server non valida): tempId=$tempId")
                 notifyFinished(appCtx, tempId, fileName, isSuccess = false)

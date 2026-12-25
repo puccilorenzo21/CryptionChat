@@ -76,9 +76,9 @@ export const GroupInfoDrawer: React.FC<GroupInfoDrawerProps> = ({
     <aside className="side-drawer">
       <div className="sidebar-header">
         <h2 style={{ margin: 0, fontSize: 17, fontWeight: 700 }}>
-          {chat.is_private_chat ? 'Chat Info' : 'Group Info'}
+          {chat.is_private_chat ? l('Chat Info', 'Info Chat') : l('Group Info', 'Info Gruppo')}
         </h2>
-        <button type="button" className="icon-btn" onClick={onClose}>
+        <button type="button" className="icon-btn" onClick={onClose} aria-label={l('Close', 'Chiudi')}>
           <X size={20} />
         </button>
       </div>
@@ -112,12 +112,12 @@ export const GroupInfoDrawer: React.FC<GroupInfoDrawerProps> = ({
                 }}
               />
               <button type="button" className="btn btn-secondary btn-sm" onClick={() => fileRef.current?.click()}>
-                <Camera size={14} /> Photo
+                <Camera size={14} /> {l('Photo', 'Foto')}
               </button>
               <button type="button" className="btn btn-tonal btn-sm" onClick={onOpenAiGroupPicture}>
                 <Sparkles size={14} /> AI
               </button>
-              <button type="button" className="btn btn-danger btn-sm" onClick={onRemoveGroupPicture}>
+              <button type="button" className="btn btn-danger btn-sm" onClick={onRemoveGroupPicture} title={l('Remove photo', 'Rimuovi foto')}>
                 <Trash2 size={14} />
               </button>
             </div>
@@ -127,7 +127,7 @@ export const GroupInfoDrawer: React.FC<GroupInfoDrawerProps> = ({
         {isAdmin && (
           <div className="section-card flex-col gap-3">
             <div className="field-group">
-              <label className="field-label">Group Name</label>
+              <label className="field-label">{l('Group Name', 'Nome del gruppo')}</label>
               <div className="flex gap-2">
                 <input
                   type="text"
@@ -141,15 +141,15 @@ export const GroupInfoDrawer: React.FC<GroupInfoDrawerProps> = ({
                   disabled={!nameDraft.trim()}
                   onClick={() => onUpdateGroupName(nameDraft.trim())}
                 >
-                  Save
+                  {l('Save', 'Salva')}
                 </button>
               </div>
             </div>
 
             <div className="flex items-center justify-between gap-2">
               <div>
-                <div style={{ fontSize: 13.5, fontWeight: 600 }}>Only admins can send</div>
-                <div style={{ fontSize: 11.5, color: 'var(--color-on-surface-variant)' }}>Broadcast mode</div>
+                <div style={{ fontSize: 13.5, fontWeight: 600 }}>{l('Only admins can send', 'Solo gli admin possono scrivere')}</div>
+                <div style={{ fontSize: 11.5, color: 'var(--color-on-surface-variant)' }}>{l('Broadcast mode', 'Modalità annuncio')}</div>
               </div>
               <button
                 type="button"
@@ -167,9 +167,9 @@ export const GroupInfoDrawer: React.FC<GroupInfoDrawerProps> = ({
         <div className="section-card flex-col gap-3">
           <div className="field-group">
             <div className="flex justify-between">
-              <label className="field-label">Auto-Delete Timer</label>
+              <label className="field-label">{l('Auto-Delete Timer', 'Timer auto-eliminazione')}</label>
               <span className="mono" style={{ fontSize: 12 }}>
-                {autoDelete === 0 ? 'Never' : `${autoDelete} min`}
+                {autoDelete === 0 ? l('Never', 'Mai') : `${autoDelete} min`}
               </span>
             </div>
             <input
@@ -184,12 +184,12 @@ export const GroupInfoDrawer: React.FC<GroupInfoDrawerProps> = ({
           </div>
 
           <button type="button" className="btn btn-tonal w-full btn-sm" onClick={onRotateSenderKey}>
-            <RefreshCw size={14} /> {chat.is_private_chat ? 'Rekey Double Ratchet' : 'Rotate Sender Key (Epoch +1)'}
+            <RefreshCw size={14} /> {chat.is_private_chat ? l('Rekey Double Ratchet', 'Rigenera Double Ratchet') : l('Rotate Sender Key (Epoch +1)', 'Ruota Sender Key (Epoch +1)')}
           </button>
 
           {!chat.is_private_chat && (
             <button type="button" className="btn btn-secondary w-full btn-sm" onClick={onOpenInvite}>
-              <UserPlus size={14} /> Invite Link & QR Code
+              <UserPlus size={14} /> {l('Invite Link & QR Code', 'Link di invito e QR')}
             </button>
           )}
         </div>
@@ -208,7 +208,7 @@ export const GroupInfoDrawer: React.FC<GroupInfoDrawerProps> = ({
                     {m.is_admin && <Crown size={13} color="#FFC107" />}
                   </div>
                   <div className="grouped-row-sub">
-                    {m.is_online ? 'Online' : m.last_seen ? `${m.last_seen.slice(11, 16)} UTC` : 'Offline'}
+                    {m.is_online ? l('Online', 'Online') : m.last_seen ? `${m.last_seen.slice(11, 16)} UTC` : l('Offline', 'Offline')}
                   </div>
                 </div>
                 {m.user_id !== currentUserId && (
@@ -216,7 +216,7 @@ export const GroupInfoDrawer: React.FC<GroupInfoDrawerProps> = ({
                     <button
                       type="button"
                       className="icon-btn icon-btn-sm"
-                      title="Verify Safety Number"
+                      title={l('Verify Safety Number', 'Verifica codice sicurezza')}
                       onClick={() => onVerifyMember(m.user_id)}
                     >
                       <ShieldCheck size={15} />
@@ -226,7 +226,7 @@ export const GroupInfoDrawer: React.FC<GroupInfoDrawerProps> = ({
                         <button
                           type="button"
                           className="icon-btn icon-btn-sm"
-                          title={m.is_admin ? 'Remove admin' : 'Make admin'}
+                          title={m.is_admin ? l('Remove admin', 'Rimuovi admin') : l('Make admin', 'Promuovi admin')}
                           onClick={() => onPromoteMember(m.user_id, !m.is_admin)}
                         >
                           <Crown size={15} color={m.is_admin ? '#FFC107' : undefined} />
@@ -234,7 +234,7 @@ export const GroupInfoDrawer: React.FC<GroupInfoDrawerProps> = ({
                         <button
                           type="button"
                           className="icon-btn icon-btn-sm icon-btn-danger"
-                          title="Kick member"
+                          title={l('Kick member', 'Espelli membro')}
                           onClick={() => onKickMember(m.user_id)}
                         >
                           <UserMinus size={15} />
@@ -251,7 +251,7 @@ export const GroupInfoDrawer: React.FC<GroupInfoDrawerProps> = ({
         <div className="flex-col gap-2">
           {!chat.is_private_chat && (
             <button type="button" className="btn btn-secondary w-full" onClick={onLeaveGroup}>
-              <LogOut size={15} /> Leave Group
+              <LogOut size={15} /> {l('Leave Group', 'Abbandona Gruppo')}
             </button>
           )}
           <button type="button" className="btn btn-danger w-full" onClick={onDeleteGroup}>

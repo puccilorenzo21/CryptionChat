@@ -1,15 +1,24 @@
 import React, { useEffect, useState } from 'react';
 import QRCode from 'qrcode';
-import { Copy, QrCode, RefreshCw, ShieldAlert, ShieldCheck } from 'lucide-react';
+import { Copy, Globe, QrCode, RefreshCw, ShieldAlert, ShieldCheck, Smartphone } from 'lucide-react';
 import type { SafetyVerificationInfo } from '../../types';
 import { Modal } from '../common/Modal';
 import { useI18n } from '../common/i18n';
+
+export interface PeerDeviceBadge {
+  deviceNum: number;
+  platform: string;
+  isPrimary?: boolean;
+  certified?: boolean;
+  trustState?: string;
+}
 
 interface SafetyVerificationModalProps {
   open: boolean;
   onClose: () => void;
   contactName: string;
   info: SafetyVerificationInfo | null;
+  peerDevices?: PeerDeviceBadge[];
   onMarkVerified: () => void;
   onAcceptKeyChange: () => void;
   onRotateChatKeys: () => void;
@@ -23,6 +32,7 @@ export const SafetyVerificationModal: React.FC<SafetyVerificationModalProps> = (
   onClose,
   contactName,
   info,
+  peerDevices = [],
   onMarkVerified,
   onAcceptKeyChange,
   onRotateChatKeys,
@@ -33,7 +43,7 @@ export const SafetyVerificationModal: React.FC<SafetyVerificationModalProps> = (
   const [qrUrl, setQrUrl] = useState<string | null>(null);
   const [pasteVal, setPasteVal] = useState('');
   const [scanResult, setScanResult] = useState<{ ok: boolean; message: string } | null>(null);
-  const { t } = useI18n();
+  const { t, l } = useI18n();
 
   useEffect(() => {
     if (!open || !info?.qrUri) {
@@ -54,26 +64,50 @@ export const SafetyVerificationModal: React.FC<SafetyVerificationModalProps> = (
 
   const statusBadge =
     info?.trustState === 'VERIFIED' ? (
-      <span className="badge badge-verified"><ShieldCheck size={13} /> Verified</span>
+      <span className="badge badge-verified"><ShieldCheck size={13} /> {l('Verified', 'Verificato')}</span>
     ) : info?.trustState === 'KEY_CHANGED' ? (
-      <span className="badge badge-danger"><ShieldAlert size={13} /> Key Changed (Blocked)</span>
+      <span className="badge badge-danger"><ShieldAlert size={13} /> {l('Key Changed (Blocked)', 'Chiave cambiata (Bloccato)')}</span>
     ) : (
-      <span className="badge badge-unverified"><ShieldCheck size={13} /> Unverified (TOFU)</span>
+      <span className="badge badge-unverified"><ShieldCheck size={13} /> {l('Unverified (TOFU)', 'Non verificato (TOFU)')}</span>
     );
 
   return (
     <Modal open={open} onClose={onClose} title={t('safety_number_title')} subtitle={contactName} size="md">
       {!info ? (
         <div style={{ padding: 28, textAlign: 'center', color: 'var(--color-on-surface-variant)' }}>
-          Establishing peer identity keys...
+          {l('Establishing peer identity keys...', 'Recupero chiavi identità del contatto...')}
         </div>
       ) : (
         <div className="flex-col gap-4" style={{ textAlign: 'center' }}>
           <div className="flex justify-center">{statusBadge}</div>
 
+          {peerDevices.length > 0 && (
+            <div className="section-card flex-col gap-2" style={{ marginBottom: 0 }}>
+              <div className="field-label">{l('Active Contact Devices', 'Dispositivi attivi del contatto')}</div>
+              <div className="device-badge-row">
+                {peerDevices.map((d) => {
+                  const isWeb = d.platform?.toLowerCase() === 'web';
+                  const isCert = !!d.certified;
+                  const label = d.isPrimary
+                    ? l(`Primary #${d.deviceNum}`, `Principale #${d.deviceNum}`)
+                    : `${isWeb ? 'Web' : 'Android'} #${d.deviceNum}`;
+                  return (
+                    <span
+                      key={d.deviceNum}
+                      className={`badge ${isCert || d.isPrimary ? 'badge-verified' : 'badge-unverified'}`}
+                    >
+                      {isWeb ? <Globe size={11} /> : <Smartphone size={11} />}
+                      {label} [{isCert ? l('Certified', 'Certificato') : d.isPrimary ? l('Primary', 'Primario') : 'TOFU'}]
+                    </span>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+
           {info.safetyEmojis.length > 0 && (
             <div className="section-card" style={{ marginBottom: 0 }}>
-              <div className="field-label" style={{ marginBottom: 8 }}>66-Bit Safety Emojis</div>
+              <div className="field-label" style={{ marginBottom: 8 }}>{l('66-Bit Safety Emojis', 'Emoji di sicurezza (66 bit)')}</div>
               <div style={{ fontSize: 26, letterSpacing: '0.16em' }}>{info.safetyEmojis.join(' ')}</div>
             </div>
           )}
@@ -81,7 +115,7 @@ export const SafetyVerificationModal: React.FC<SafetyVerificationModalProps> = (
           {chunks.length > 0 && (
             <div className="flex-col gap-2">
               <div className="flex items-center justify-between">
-                <span className="field-label">60-Digit Safety Number</span>
+                <span className="field-label">{l('60-Digit Safety Number', 'Codice di sicurezza a 60 cifre')}</span>
                 <button
                   type="button"
                   className="btn btn-ghost btn-sm"
@@ -90,7 +124,7 @@ export const SafetyVerificationModal: React.FC<SafetyVerificationModalProps> = (
                     onCopy?.(info.safetyNumber60);
                   }}
                 >
-                  <Copy size={13} /> Copy
+                  <Copy size={13} /> {l('Copy', 'Copia')}
                 </button>
               </div>
               <div className="safety-digits">
@@ -104,7 +138,7 @@ export const SafetyVerificationModal: React.FC<SafetyVerificationModalProps> = (
           {qrUrl && (
             <div className="flex-col items-center gap-2">
               <div style={{ padding: 12, borderRadius: 16, background: '#FFFFFF', display: 'inline-flex' }}>
-                <img src={qrUrl} alt="Safety QR" style={{ width: 184, height: 184 }} />
+                <img src={qrUrl} alt={l('Safety QR', 'QR di sicurezza')} style={{ width: 184, height: 184 }} />
               </div>
               <button type="button" className="btn btn-tonal btn-sm" onClick={onOpenScanner}>
                 <QrCode size={15} /> {t('action_scan_contact_qr')}
@@ -113,7 +147,7 @@ export const SafetyVerificationModal: React.FC<SafetyVerificationModalProps> = (
           )}
 
           <div className="section-card flex-col gap-2" style={{ marginBottom: 0, textAlign: 'left' }}>
-            <label className="field-label">Or paste contact's QR payload to verify</label>
+            <label className="field-label">{l("Or paste contact's QR payload to verify", 'Oppure incolla il payload QR del contatto')}</label>
             <div className="flex gap-2">
               <input
                 type="text"
@@ -131,7 +165,7 @@ export const SafetyVerificationModal: React.FC<SafetyVerificationModalProps> = (
                   setScanResult(res);
                 }}
               >
-                Verify
+                {l('Verify', 'Verifica')}
               </button>
             </div>
             {scanResult && (

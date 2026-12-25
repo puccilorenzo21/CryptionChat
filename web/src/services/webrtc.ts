@@ -1,6 +1,6 @@
-﻿/**
+/**
  * WebRTC voice call controller & Metered.ca dual-account TURN/STUN manager.
- * Aligned with web/docs/SPEC-API.md Â§4 (single-offer, 150ms ICE batching,
+ * Aligned with web/docs/SPEC-API.md §4 (single-offer, 150ms ICE batching,
  * 2.5s disconnected ICE restart, 12h TURN cache, 2.5s timeout, GCM1 hooks).
  */
 
@@ -29,7 +29,7 @@ const CALL_FETCH_TIMEOUT_MS = 2_500;
 const LOLLO2_SOFT_LIMIT_BYTES = 400 * 1024 * 1024; // 400 MB soft cap on 500 MB trial
 
 const LEGACY_ICE_CACHE_STORAGE_KEY = 'cc_metered_ice_cache_v1';
-const LEGACY_USAGE_STORAGE_KEY = 'cc_metered_lollo2_usage_v1';
+const LEGACY_USAGE_STORAGE_KEY = 'cc_metered_account2_usage_v1';
 
 const ICE_CANDIDATE_BATCH_MS = 150;
 const ICE_RESTART_DELAY_MS = 2_500;
@@ -455,13 +455,25 @@ export interface ExtendedCallStats extends CallStats {
 
 export interface WebRtcCallHooks {
   /** Encrypts signaling JSON using GCM1 (does NOT advance Double Ratchet). */
-  encryptSignal: (json: string) => Promise<string>;
+  encryptSignal: (json: string, recipientDeviceNum?: number) => Promise<string>;
   /** Decrypts incoming GCM1 signaling payload to JSON string. */
-  decryptSignal: (encrypted: string) => Promise<string>;
+  decryptSignal: (encrypted: string, senderDeviceNum?: number) => Promise<string>;
   /** Sends an already-encrypted signaling payload to `api.php?action=send_signal`. */
-  sendEncryptedSignal: (callId: number, type: CallSignalType, encryptedPayload: string) => Promise<void>;
-  /** Calls `initiate_call` and returns the created `call_id`. */
-  initiateCall?: (peerUserId: number, groupId: number) => Promise<number>;
+  sendEncryptedSignal: (
+    callId: number,
+    type: CallSignalType,
+    encryptedPayload: string,
+    recipientDeviceNum?: number,
+  ) => Promise<void>;
+  /** Calls `initiate_call` and returns `call_id` + active callee device list. */
+  initiateCall?: (
+    peerUserId: number,
+    groupId: number,
+  ) => Promise<{ call_id: number; caller_device_num?: number; callee_devices?: Array<{ user_id: number; device_num: number }> } | number>;
+  /** Atomically claims an incoming call (`answer_call`) so sibling devices stop ringing. */
+  answerCallRemote?: (
+    callId: number,
+  ) => Promise<{ ok: boolean; unavailable?: boolean; caller_device_num?: number; receiver_device_num?: number }>;
   /** Calls `end_call` on the backend. */
   endCallRemote?: (callId: number) => Promise<void>;
   /** Notifies the polling loop whenever `activeCallId` transitions so it can abort & switch speed. */
@@ -527,6 +539,8 @@ export class WebRtcCallController {
   private isAnswered = false;
   private pendingOfferSdp: RTCSessionDescriptionInit | null = null;
   private deferredAnswerSdp: RTCSessionDescriptionInit | null = null;
+  private targetCalleeDeviceNums: number[] = [];
+  private targetCallerDeviceNum = 1;
   private readonly pendingRemoteCandidates: RTCIceCandidateInit[] = [];
   private readonly processedSignalIds = new Set<number>();
 
@@ -565,6 +579,10 @@ export class WebRtcCallController {
 
   getState(): CallState {
     return { ...this.state, stats: { ...this.state.stats } };
+  }
+
+  isBusy(): boolean {
+    return this.state.status !== 'idle' && this.state.status !== 'ended' && this.state.status !== 'failed';
   }
 
   getExtendedStats(): ExtendedCallStats {
@@ -656,13 +674,21 @@ export class WebRtcCallController {
     this.tonePlayer.startRingback();
 
     try {
-      const callIdPromise = this.hooks.initiateCall
+      const initPromise = this.hooks.initiateCall
         ? this.hooks.initiateCall(params.peerUserId, params.groupId)
         : Promise.resolve(-1);
       const pcPromise = this.initPeerConnection(token, Boolean(params.protectIp));
 
-      const [callId] = await Promise.all([callIdPromise, pcPromise]);
+      const [initResult] = await Promise.all([initPromise, pcPromise]);
       if (token !== this.activeSessionToken || !this.pc) return;
+
+      const callId = typeof initResult === 'number' ? initResult : initResult.call_id;
+      if (typeof initResult !== 'number') {
+        this.state.callerDeviceNum = initResult.caller_device_num;
+        this.targetCalleeDeviceNums = (initResult.callee_devices ?? []).map((d) => d.device_num);
+      } else {
+        this.targetCalleeDeviceNums = [];
+      }
 
       if (callId > 0) {
         this.state.callId = callId;
@@ -702,19 +728,27 @@ export class WebRtcCallController {
   prepareIncomingCall(params: {
     callId: number;
     callerId: number;
+    callerDeviceNum?: number;
     groupId: number;
     callerUsername: string;
     callerAvatarUrl?: string | null;
     protectIp?: boolean;
   }): void {
+    // Busy guard: never tear down an already active/ringing call!
+    if (this.isBusy() && this.state.callId !== params.callId) {
+      return;
+    }
     this.cleanupSession(false);
     this.activeSessionToken++;
+    this.targetCallerDeviceNum = params.callerDeviceNum && params.callerDeviceNum > 0 ? params.callerDeviceNum : 1;
+    this.targetCalleeDeviceNums = [];
     this.state = {
       ...createIdleCallState(),
       status: 'ringing_incoming',
       callId: params.callId,
       groupId: params.groupId,
       peerUserId: params.callerId,
+      callerDeviceNum: this.targetCallerDeviceNum,
       peerUsername: params.callerUsername,
       peerAvatarUrl: params.callerAvatarUrl ?? null,
       isIncoming: true,
@@ -729,10 +763,33 @@ export class WebRtcCallController {
     this.emit();
   }
 
-  /** Accepts the ringing incoming call, creating PC & sending deferred/fresh answer. */
+  /** Accepts the ringing incoming call, atomically claiming it on server when supported. */
   async answerIncomingCall(protectIp?: boolean): Promise<void> {
     if (!this.state.isIncoming || !this.state.callId) return;
     const token = this.activeSessionToken;
+    const callId = this.state.callId;
+
+    if (this.hooks?.answerCallRemote) {
+      const claim: {
+        ok: boolean;
+        unavailable?: boolean;
+        caller_device_num?: number;
+        receiver_device_num?: number;
+      } = await this.hooks.answerCallRemote(callId).catch(() => ({ ok: false, unavailable: false }));
+      if (token !== this.activeSessionToken) return;
+      if (claim.unavailable) {
+        this.cleanupSession(true);
+        this.state.status = 'ended';
+        this.state.statusLabel = 'Answered on another device';
+        this.tonePlayer.stop();
+        this.hooks.onActiveCallIdChange?.(null);
+        this.emit();
+        return;
+      }
+      if (claim.caller_device_num) this.targetCallerDeviceNum = claim.caller_device_num;
+      if (claim.receiver_device_num) this.state.receiverDeviceNum = claim.receiver_device_num;
+    }
+
     this.isAnswered = true;
     if (typeof protectIp === 'boolean') this.state.protectIp = protectIp;
     this.state.status = 'connecting';
@@ -774,10 +831,21 @@ export class WebRtcCallController {
 
       let parsed: WebRtcSignal;
       try {
-        const plain = await this.hooks.decryptSignal(sig.payload);
+        const plain = await this.hooks.decryptSignal(sig.payload, sig.sender_device_num);
         parsed = JSON.parse(plain) as WebRtcSignal;
       } catch {
         continue;
+      }
+      if (
+        !this.state.isIncoming &&
+        sig.sender_device_num &&
+        sig.sender_device_num > 0 &&
+        !Array.isArray(parsed) &&
+        parsed.type === 'answer'
+      ) {
+        // Lock outgoing call to the callee device that actually answered!
+        this.state.receiverDeviceNum = sig.sender_device_num;
+        this.targetCalleeDeviceNums = [sig.sender_device_num];
       }
 
       if (token !== this.activeSessionToken) return;
@@ -852,6 +920,23 @@ export class WebRtcCallController {
 
   /** Marks call ended remotely (e.g. `unified_poll` returned `call_ended: true`). */
   handleRemoteCallEnded(): void {
+    void this.endCall(false);
+  }
+
+  /** Stops ringing silently when another sibling device accepted or ended this call. */
+  handleAnsweredElsewhere(callId: number): void {
+    if (this.state.callId !== callId) return;
+    if (this.state.status !== 'ringing_incoming') return;
+    this.tonePlayer.stop();
+    this.cleanupSession(true);
+    this.state.status = 'ended';
+    this.state.statusLabel = 'Answered on another device';
+    this.hooks?.onActiveCallIdChange?.(null);
+    this.emit();
+  }
+
+  handleEndedElsewhere(callId: number): void {
+    if (this.state.callId !== callId) return;
     void this.endCall(false);
   }
 
@@ -1067,14 +1152,29 @@ export class WebRtcCallController {
   private async sendSignal(type: CallSignalType, payload: WebRtcSignal): Promise<void> {
     if (!this.hooks || !this.state.callId || this.state.callId <= 0) return;
     const callId = this.state.callId;
-    const encrypted = await this.hooks.encryptSignal(JSON.stringify(payload));
-    for (let attempt = 1; attempt <= SIGNAL_MAX_RETRIES; attempt++) {
+    const rawJson = JSON.stringify(payload);
+    // Outgoing caller fans out per callee device; incoming callee targets caller's device.
+    const recipients: number[] = this.state.isIncoming
+      ? [this.targetCallerDeviceNum > 0 ? this.targetCallerDeviceNum : 1]
+      : this.targetCalleeDeviceNums.length > 0
+        ? this.targetCalleeDeviceNums
+        : [0];
+
+    for (const recipientDev of recipients) {
+      let encrypted: string;
       try {
-        await this.hooks.sendEncryptedSignal(callId, type, encrypted);
-        return;
+        encrypted = await this.hooks.encryptSignal(rawJson, recipientDev > 0 ? recipientDev : undefined);
       } catch {
-        if (attempt < SIGNAL_MAX_RETRIES) {
-          await new Promise((resolve) => setTimeout(resolve, SIGNAL_RETRY_DELAY_MS));
+        continue;
+      }
+      for (let attempt = 1; attempt <= SIGNAL_MAX_RETRIES; attempt++) {
+        try {
+          await this.hooks.sendEncryptedSignal(callId, type, encrypted, recipientDev);
+          break;
+        } catch {
+          if (attempt < SIGNAL_MAX_RETRIES) {
+            await new Promise((resolve) => setTimeout(resolve, SIGNAL_RETRY_DELAY_MS));
+          }
         }
       }
     }
@@ -1223,6 +1323,7 @@ export class WebRtcCallController {
     this.processedSignalIds.clear();
     this.pendingOfferSdp = null;
     this.deferredAnswerSdp = null;
+    this.targetCalleeDeviceNums = [];
     this.initialOfferCreated = false;
     this.prevBytesRx = 0;
     this.prevBytesTx = 0;

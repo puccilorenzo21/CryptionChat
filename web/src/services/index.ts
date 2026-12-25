@@ -41,6 +41,12 @@ export {
   voiceTranscriber,
   isWebSpeechSupported,
   speechLocaleForLang,
+  TRANSCRIPTION_MODEL_CATALOG,
+  isNeuralModelDownloadSupported,
+  getCachedTranscriptionModelIds,
+  downloadTranscriptionModel,
+  deleteTranscriptionModel,
+  type TranscriptionModelDescriptor,
   type SpeechSegment,
   type AudioEnergyAnalysis,
   type TranscriptRecord,
@@ -121,3 +127,21 @@ export {
   type ScreenshotDeterrentOptions,
   type CamouflagePreset,
 } from './privacyGuards';
+
+export {
+  isNotificationApiSupported,
+  getNotificationPermission,
+  requestNotificationPermission,
+  mentionAlarm,
+  playSoftMessageChime,
+  showMessageNotification,
+  type ShowNotificationOptions,
+} from './notifications';
+
+export {
+  compressImageIfNeeded,
+  type ImageCompressOptions,
+  type CompressedImageResult,
+} from './mediaCompress';
+
+export { pwaService, type PwaState } from './pwa';

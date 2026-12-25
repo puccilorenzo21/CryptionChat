@@ -48,6 +48,7 @@ class CallActivity : BaseActivity(), CallManager.CallStateListener {
     private var intentGroupIv: String? = null
     private var intentOtherUserName: String = ""
     private var intentProfilePic: String? = null
+    private var intentCallerDeviceNum: Int = 1
 
     private var hasPlayedConnectionFeedback = false
     private var isInitializingCallKeys = false
@@ -84,7 +85,7 @@ class CallActivity : BaseActivity(), CallManager.CallStateListener {
                     if (json != null) CallManager.processSignalJson(json)
                 }
                 NotificationService.ACTION_CALL_ENDED -> {
-                    CallManager.endCall()
+                    CallManager.endCallFromElsewhere()
                 }
             }
         }
@@ -132,6 +133,7 @@ class CallActivity : BaseActivity(), CallManager.CallStateListener {
         otherUserId = intent.getIntExtra("OTHER_USER_ID", -1)
         intentOtherUserName = intent.getStringExtra("OTHER_USERNAME") ?: getString(R.string.default_user_label)
         intentProfilePic = intent.getStringExtra("PROFILE_PIC")
+        intentCallerDeviceNum = intent.getIntExtra("CALLER_DEVICE_NUM", 1).coerceAtLeast(1)
 
         val isZk = prefs.getBoolean("is_zk_$intentGroupId", false)
         intentGroupKey = intent.getStringExtra("GROUP_KEY")?.takeIf { isValidAesHexKey(it) }
@@ -158,7 +160,12 @@ class CallActivity : BaseActivity(), CallManager.CallStateListener {
                     binding.textStatus.text = getString(R.string.call_status_deriving_keys)
                     lifecycleScope.launch {
                         val callKeys = withContext(Dispatchers.IO) {
-                            E2eeSessionOrchestrator.deriveZeroKnowledgeCallKeysSync(this@CallActivity, myUserId, otherUserId)
+                            E2eeSessionOrchestrator.deriveZeroKnowledgeCallKeysSync(
+                                this@CallActivity,
+                                myUserId,
+                                otherUserId,
+                                if (isIncoming) intentCallerDeviceNum else 1
+                            )
                         }
                         if (isFinishing || isDestroyed) return@launch
                         if (callKeys != null) {
@@ -295,7 +302,8 @@ class CallActivity : BaseActivity(), CallManager.CallStateListener {
 
             CallManager.prepareIncomingCall(
                 applicationContext, intentCallId, intentGroupId, otherUserId,
-                intentGroupKey, intentGroupIv, intentOtherUserName, intentProfilePic
+                intentGroupKey, intentGroupIv, intentOtherUserName, intentProfilePic,
+                intentCallerDeviceNum
             )
         } else {
             binding.actionLayout.visibility = View.VISIBLE
@@ -448,7 +456,12 @@ class CallActivity : BaseActivity(), CallManager.CallStateListener {
                             binding.textStatus.text = getString(R.string.call_status_deriving_keys)
                             lifecycleScope.launch {
                                 val callKeys = withContext(Dispatchers.IO) {
-                                    E2eeSessionOrchestrator.deriveZeroKnowledgeCallKeysSync(this@CallActivity, myUserId, otherUserId)
+                                    E2eeSessionOrchestrator.deriveZeroKnowledgeCallKeysSync(
+                                        this@CallActivity,
+                                        myUserId,
+                                        otherUserId,
+                                        if (isIncoming) intentCallerDeviceNum else 1
+                                    )
                                 }
                                 if (isFinishing || isDestroyed) return@launch
                                 isInitializingCallKeys = false
@@ -479,7 +492,12 @@ class CallActivity : BaseActivity(), CallManager.CallStateListener {
                 if (myUserId > 0 && otherUserId > 0) {
                     lifecycleScope.launch {
                         val callKeys = withContext(Dispatchers.IO) {
-                            E2eeSessionOrchestrator.deriveZeroKnowledgeCallKeysSync(this@CallActivity, myUserId, otherUserId)
+                            E2eeSessionOrchestrator.deriveZeroKnowledgeCallKeysSync(
+                                this@CallActivity,
+                                myUserId,
+                                otherUserId,
+                                if (isIncoming) intentCallerDeviceNum else 1
+                            )
                         }
                         if (isFinishing || isDestroyed) return@launch
                         isInitializingCallKeys = false

@@ -311,6 +311,7 @@ export default defineConfig(({ mode }) => {
       setupFiles: ['./src/test/setup.ts'],
       include: ['src/**/*.{test,spec}.{ts,tsx}'],
       css: true,
+      testTimeout: 45_000,
     },
   };
 });

@@ -986,7 +986,20 @@ export async function getMediaCacheSize(): Promise<number> {
     if (typeof r.size === 'number') {
       total += r.size;
     } else if (r.cipher?.ciphertextB64) {
-      total += Math.floor((r.cipher.ciphertextB64.length * 3) / 4);
+      if (r.cipher.version >= CIPHER_VERSION) {
+        try {
+          const payload = await decryptPayload<EncryptedMediaPayload>(
+            r.cipher,
+            IDB_STORES.MEDIA_CACHE,
+            String(r.cacheKey),
+          );
+          total += typeof payload.size === 'number' ? payload.size : Math.floor((payload.bytesB64.length * 3) / 4);
+        } catch {
+          total += Math.floor((r.cipher.ciphertextB64.length * 9) / 16);
+        }
+      } else {
+        total += Math.floor((r.cipher.ciphertextB64.length * 3) / 4);
+      }
     }
   }
   return total;
@@ -1061,6 +1074,8 @@ const TURN_CACHE_SETTING_ID = 'metered_turn_cache_v2';
 const TRANSCRIPTS_SETTING_ID = 'voice_transcripts_v1';
 const USER_BIO_SETTING_ID = 'user_local_bio_v1';
 const LAST_DIST_ID_SETTING_ID = 'last_dist_id_cursor_v1';
+const LAST_SYNC_EVENT_ID_SETTING_ID = 'last_sync_event_id_cursor_v1';
+const LAST_MSG_ID_SETTING_ID = 'last_msg_id_cursor_v1';
 
 export async function saveEncryptedTurnCache<T>(cache: T): Promise<void> {
   await saveSettingRecord(TURN_CACHE_SETTING_ID, cache);
@@ -1100,5 +1115,23 @@ export async function saveLastDistIdCursor(distId: number): Promise<void> {
 
 export async function loadLastDistIdCursor(): Promise<number> {
   const val = await loadSettingRecord<number>(LAST_DIST_ID_SETTING_ID);
+  return typeof val === 'number' && Number.isFinite(val) && val > 0 ? Math.trunc(val) : 0;
+}
+
+export async function saveLastSyncEventIdCursor(eventId: number): Promise<void> {
+  await saveSettingRecord(LAST_SYNC_EVENT_ID_SETTING_ID, Math.max(0, Math.trunc(eventId)));
+}
+
+export async function loadLastSyncEventIdCursor(): Promise<number> {
+  const val = await loadSettingRecord<number>(LAST_SYNC_EVENT_ID_SETTING_ID);
+  return typeof val === 'number' && Number.isFinite(val) && val > 0 ? Math.trunc(val) : 0;
+}
+
+export async function saveLastMessageIdCursor(msgId: number): Promise<void> {
+  await saveSettingRecord(LAST_MSG_ID_SETTING_ID, Math.max(0, Math.trunc(msgId)));
+}
+
+export async function loadLastMessageIdCursor(): Promise<number> {
+  const val = await loadSettingRecord<number>(LAST_MSG_ID_SETTING_ID);
   return typeof val === 'number' && Number.isFinite(val) && val > 0 ? Math.trunc(val) : 0;
 }

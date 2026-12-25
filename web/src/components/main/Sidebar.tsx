@@ -1,7 +1,9 @@
 import React, { useMemo, useState } from 'react';
 import {
+  Activity,
   Camera,
   ChevronRight,
+  Download,
   EyeOff,
   Flame,
   Info,
@@ -39,6 +41,13 @@ interface SidebarProps {
   theme: ThemeMode;
   networkQuality: NetworkQuality;
   isPolling?: boolean;
+  deviceNum?: number;
+  isPrimaryDevice?: boolean;
+  activeDevicesCount?: number;
+  failedOutboxChatIds?: Set<number>;
+  canInstallPwa?: boolean;
+  onInstallPwa?: () => void;
+  onOpenDiagnostics?: () => void;
   onSelectChat: (chatId: number) => void;
   onOpenSearchUsers: () => void;
   onOpenAddGroup: () => void;
@@ -77,6 +86,13 @@ export const Sidebar: React.FC<SidebarProps> = ({
   theme,
   networkQuality,
   isPolling = true,
+  deviceNum,
+  isPrimaryDevice,
+  activeDevicesCount,
+  failedOutboxChatIds,
+  canInstallPwa = false,
+  onInstallPwa,
+  onOpenDiagnostics,
   onSelectChat,
   onOpenSearchUsers,
   onOpenAddGroup,
@@ -100,13 +116,13 @@ export const Sidebar: React.FC<SidebarProps> = ({
   onOpenBugReport,
   onClearCache,
   onDeleteAccount,
-  appVersion = '79.1 (beta)',
+  appVersion = '79.5 (beta)',
 }) => {
   const [filterMode, setFilterMode] = useState<'all' | 'chats' | 'groups'>('all');
   const [searchQuery, setSearchQuery] = useState('');
   const [openMenuId, setOpenMenuId] = useState<number | null>(null);
   const avatarInputRef = React.useRef<HTMLInputElement | null>(null);
-  const { t } = useI18n();
+  const { t, l } = useI18n();
   const it = language === 'it';
 
   const totalUnread = useMemo(
@@ -142,19 +158,29 @@ export const Sidebar: React.FC<SidebarProps> = ({
 
     let preview: string;
     let isDraft = false;
+    let pendingState: 'queued' | 'sent' | 'failed' | null = null;
     if (chat.draftText) {
-      preview = `✏️ ${it ? 'Bozza' : 'Draft'}: ${chat.draftText}`;
+      preview = `✏️ ${l('Draft', 'Bozza')}: ${chat.draftText}`;
       isDraft = true;
     } else if (chat.pendingPreview) {
-      preview = `${chat.pendingStatus === 1 ? '✓' : '⏳'} ${it ? 'Tu' : 'You'}: ${chat.pendingPreview}`;
+      if (chat.pendingStatus === 1) {
+        preview = `✓ ${l('You', 'Tu')}: ${chat.pendingPreview}`;
+        pendingState = 'sent';
+      } else if (failedOutboxChatIds?.has(chat.id)) {
+        preview = `⚠ ${l('Failed', 'Fallito')}: ${chat.pendingPreview}`;
+        pendingState = 'failed';
+      } else {
+        preview = `⏳ ${l('You', 'Tu')}: ${chat.pendingPreview}`;
+        pendingState = 'queued';
+      }
     } else if (chat.decryptedPreview) {
       preview = getMessagePreview(chat.decryptedPreview);
     } else if (chat.last_message) {
       preview = getMessagePreview(chat.last_message);
     } else if (!chat.is_private_chat && chat.group_code) {
-      preview = `${it ? 'Codice' : 'Code'}: ${chat.group_code}`;
+      preview = `${l('Code', 'Codice')}: ${chat.group_code}`;
     } else {
-      preview = it ? 'Nessun messaggio' : 'No messages';
+      preview = l('No messages', 'Nessun messaggio');
     }
 
     return (
@@ -190,12 +216,18 @@ export const Sidebar: React.FC<SidebarProps> = ({
             <span className="chat-card-name truncate">{displayName}</span>
             <span className="chat-card-time">
               {chat.isPinned && <Pin size={12} />}
-              {formatChatListTime(chat.last_message_timestamp, it ? 'Ieri' : 'Yesterday')}
+              {formatChatListTime(chat.last_message_timestamp, l('Yesterday', 'Ieri'))}
             </span>
           </div>
           <div className="chat-card-bottom">
             <span className={`chat-card-preview truncate ${isDraft ? 'draft' : ''}`}>{preview}</span>
             <div className="flex items-center gap-1">
+              {pendingState === 'failed' && (
+                <span className="chat-card-pending-badge failed">{l('Retry', 'Riprova')}</span>
+              )}
+              {pendingState === 'queued' && (
+                <span className="chat-card-pending-badge">{l('Queued', 'In coda')}</span>
+              )}
               {chat.unread_count > 0 && (
                 <span className="badge-unread">{chat.unread_count > 99 ? '99+' : chat.unread_count}</span>
               )}
@@ -206,7 +238,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
                   e.stopPropagation();
                   setOpenMenuId(openMenuId === chat.id ? null : chat.id);
                 }}
-                aria-label="Chat options"
+                aria-label={l('Chat options', 'Opzioni chat')}
               >
                 <MoreVertical size={16} />
               </button>
@@ -229,7 +261,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
               }}
             >
               <Pin size={15} />
-              {chat.isPinned ? (it ? 'Rimuovi fissata' : 'Unpin chat') : (it ? 'Fissa chat' : 'Pin chat')}
+              {chat.isPinned ? l('Unpin chat', 'Rimuovi fissata') : l('Pin chat', 'Fissa chat')}
             </button>
             {!chat.is_private_chat && (
               <button
@@ -240,7 +272,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
                   setOpenMenuId(null);
                 }}
               >
-                <UserPlus size={15} /> {it ? 'Invita / QR' : 'Invite / QR'}
+                <UserPlus size={15} /> {l('Invite / QR', 'Invita / QR')}
               </button>
             )}
             {!chat.is_private_chat && (
@@ -252,7 +284,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
                   setOpenMenuId(null);
                 }}
               >
-                <LogOut size={15} /> {it ? 'Abbandona gruppo' : 'Leave group'}
+                <LogOut size={15} /> {l('Leave group', 'Abbandona gruppo')}
               </button>
             )}
             <button
@@ -264,7 +296,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
               }}
             >
               <Trash2 size={15} />
-              {chat.is_private_chat ? (it ? 'Elimina chat' : 'Delete chat') : (it ? 'Elimina gruppo' : 'Delete group')}
+              {chat.is_private_chat ? l('Delete chat', 'Elimina chat') : l('Delete group', 'Elimina gruppo')}
             </button>
           </div>
         )}
@@ -287,7 +319,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
             type="button"
             className="icon-btn icon-btn-sm"
             onClick={onToggleCamouflage}
-            title={it ? 'Modalità Stealth / Camouflage' : 'Stealth Tab Camouflage'}
+            title={l('Stealth Tab Camouflage', 'Modalità Stealth / Camouflage')}
           >
             <EyeOff size={18} />
           </button>
@@ -295,7 +327,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
             type="button"
             className="icon-btn icon-btn-sm icon-btn-danger"
             onClick={onTriggerPanic}
-            title={it ? 'Panic Wipe immediato' : 'Emergency Panic Wipe'}
+            title={l('Emergency Panic Wipe', 'Panic Wipe immediato')}
           >
             <Flame size={18} />
           </button>
@@ -305,7 +337,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
                 type="button"
                 className="icon-btn icon-btn-sm"
                 onClick={onOpenQrScanner}
-                title={it ? 'Scansiona QR' : 'Scan QR'}
+                title={l('Scan QR', 'Scansiona QR')}
               >
                 <QrCode size={18} />
               </button>
@@ -313,7 +345,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
                 type="button"
                 className="icon-btn icon-btn-sm"
                 onClick={onOpenSearchUsers}
-                title={it ? 'Cerca utenti (Ctrl+K)' : 'Search users (Ctrl+K)'}
+                title={l('Search users (Ctrl+K)', 'Cerca utenti (Ctrl+K)')}
               >
                 <Search size={18} />
               </button>
@@ -332,12 +364,13 @@ export const Sidebar: React.FC<SidebarProps> = ({
                 }`}
               />
               {networkQuality === 'DISCONNECTED'
-                ? (it ? 'Offline' : 'Offline')
+                ? l('Offline', 'Offline')
                 : networkQuality === 'POOR'
-                  ? (it ? 'Connessione debole' : 'Weak signal')
+                  ? l('Weak signal', 'Connessione debole')
                   : isPolling
-                    ? 'E2EE · Live'
-                    : (it ? 'Connesso' : 'Connected')}
+                    ? `E2EE · ${l('Live', 'Live')}`
+                    : l('Connected', 'Connesso')}
+              {deviceNum !== undefined && deviceNum > 1 ? ` · #${deviceNum}` : ''}
             </span>
             <button
               type="button"
@@ -345,7 +378,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
               onClick={onOpenSearchUsers}
               style={{ marginLeft: 'auto', cursor: 'pointer' }}
             >
-              <UserPlus size={12} /> {it ? 'Nuova chat' : 'New chat'}
+              <UserPlus size={12} /> {l('New chat', 'Nuova chat')}
             </button>
           </div>
 
@@ -356,7 +389,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
                 type="text"
                 className="input"
                 style={{ paddingTop: 8, paddingBottom: 8, borderRadius: 999 }}
-                placeholder={it ? 'Filtra chat o gruppi...' : 'Filter chats or groups...'}
+                placeholder={l('Filter chats or groups...', 'Filtra chat o gruppi...')}
                 value={searchQuery}
                 onChange={(e) => setSearchQuery(e.target.value)}
               />
@@ -378,21 +411,21 @@ export const Sidebar: React.FC<SidebarProps> = ({
               className={`chip ${filterMode === 'all' ? 'active' : ''}`}
               onClick={() => setFilterMode('all')}
             >
-              {it ? 'Tutte' : 'All'}
+              {l('All', 'Tutte')}
             </button>
             <button
               type="button"
               className={`chip ${filterMode === 'chats' ? 'active' : ''}`}
               onClick={() => setFilterMode('chats')}
             >
-              <MessageSquare size={12} /> {it ? 'Chat' : 'Chats'}
+              <MessageSquare size={12} /> {l('Chats', 'Chat')}
             </button>
             <button
               type="button"
               className={`chip ${filterMode === 'groups' ? 'active' : ''}`}
               onClick={() => setFilterMode('groups')}
             >
-              <Users size={12} /> {it ? 'Gruppi' : 'Groups'}
+              <Users size={12} /> {l('Groups', 'Gruppi')}
             </button>
           </div>
 
@@ -414,7 +447,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
                 <MessageSquare size={46} />
                 <div style={{ fontWeight: 600 }}>{t('main_no_active_chats')}</div>
                 <button type="button" className="btn btn-tonal btn-sm" onClick={onOpenSearchUsers}>
-                  <Search size={14} /> {it ? 'Cerca un utente' : 'Find a user'}
+                  <Search size={14} /> {l('Find a user', 'Cerca un utente')}
                 </button>
               </div>
             )}
@@ -424,8 +457,8 @@ export const Sidebar: React.FC<SidebarProps> = ({
             type="button"
             className="sidebar-fab"
             onClick={onOpenAddGroup}
-            title={it ? 'Crea o unisciti a un gruppo' : 'Create or join a group'}
-            aria-label="New group"
+            title={l('Create or join a group', 'Crea o unisciti a un gruppo')}
+            aria-label={l('New group', 'Nuovo gruppo')}
           >
             <Plus size={26} />
           </button>
@@ -443,7 +476,10 @@ export const Sidebar: React.FC<SidebarProps> = ({
               onClick={onOpenProfileModal}
             />
             <div style={{ fontSize: 20, fontWeight: 700, marginTop: 4 }}>{currentUsername}</div>
-            <span className="badge badge-verified">{it ? 'Account Attivo · E2EE v2' : 'Active Account · E2EE v2'}</span>
+            <span className="badge badge-verified">
+              {l('Active Account · E2EE v2', 'Account Attivo · E2EE v2')}
+              {deviceNum !== undefined ? ` · #${deviceNum}${isPrimaryDevice ? ' Primary' : ''}` : ''}
+            </span>
           </div>
 
           <input
@@ -462,7 +498,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
             <button type="button" className="grouped-row" onClick={() => avatarInputRef.current?.click()}>
               <div className="grouped-row-icon"><Camera size={18} /></div>
               <div className="grouped-row-text">
-                <div className="grouped-row-title">{it ? 'Cambia Immagine' : 'Change Image'}</div>
+                <div className="grouped-row-title">{l('Change Image', 'Cambia Immagine')}</div>
                 <div className="grouped-row-sub">JPG, PNG, GIF (&lt; 8 MB)</div>
               </div>
               <ChevronRight size={17} color="var(--color-on-surface-variant)" />
@@ -471,7 +507,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
               <div className="grouped-row-icon"><Sparkles size={18} /></div>
               <div className="grouped-row-text">
                 <div className="grouped-row-title" style={{ color: 'var(--color-primary)' }}>
-                  {it ? 'Genera Avatar con AI' : 'Generate Profile Photo with AI'}
+                  {l('Generate Profile Photo with AI', 'Genera Avatar con AI')}
                 </div>
                 <div className="grouped-row-sub">Pollinations AI</div>
               </div>
@@ -480,27 +516,27 @@ export const Sidebar: React.FC<SidebarProps> = ({
             <button type="button" className="grouped-row" onClick={onRemoveOwnAvatar}>
               <div className="grouped-row-icon danger"><Trash2 size={18} /></div>
               <div className="grouped-row-text">
-                <div className="grouped-row-title danger">{it ? 'Rimuovi Immagine' : 'Remove Image'}</div>
+                <div className="grouped-row-title danger">{l('Remove Image', 'Rimuovi Immagine')}</div>
               </div>
             </button>
             <button type="button" className="grouped-row" onClick={onOpenChangeUsername}>
               <div className="grouped-row-icon"><User size={18} /></div>
               <div className="grouped-row-text">
-                <div className="grouped-row-title">{it ? 'Cambia Username' : 'Change Username'}</div>
+                <div className="grouped-row-title">{l('Change Username', 'Cambia Username')}</div>
               </div>
               <ChevronRight size={17} color="var(--color-on-surface-variant)" />
             </button>
             <button type="button" className="grouped-row" onClick={onOpenProfileModal}>
               <div className="grouped-row-icon"><QrCode size={18} /></div>
               <div className="grouped-row-text">
-                <div className="grouped-row-title">{it ? 'Mia Impronta & QR' : 'My Fingerprint & QR'}</div>
+                <div className="grouped-row-title">{l('My Fingerprint & QR', 'Mia Impronta & QR')}</div>
               </div>
               <ChevronRight size={17} color="var(--color-on-surface-variant)" />
             </button>
           </div>
 
           <button type="button" className="btn btn-danger w-full" onClick={onLogout}>
-            <LogOut size={16} /> {it ? 'Esci (Log Out)' : 'Log Out'}
+            <LogOut size={16} /> {l('Log Out', 'Esci (Log Out)')}
           </button>
         </div>
       )}
@@ -508,19 +544,31 @@ export const Sidebar: React.FC<SidebarProps> = ({
       {activeTab === 'settings' && (
         <div className="sidebar-body" style={{ paddingTop: 12 }}>
           <div className="grouped-card">
+            <button type="button" className="grouped-row" onClick={() => onOpenSettingsSection('devices')}>
+              <div className="grouped-row-icon"><QrCode size={18} /></div>
+              <div className="grouped-row-text">
+                <div className="grouped-row-title">{l('Linked Devices', 'Dispositivi collegati')}</div>
+                <div className="grouped-row-sub">
+                  {activeDevicesCount !== undefined
+                    ? l(`${activeDevicesCount} active devices`, `${activeDevicesCount} dispositivi attivi`)
+                    : l('Android + Web multi-device', 'Multi-dispositivo Android + Web')}
+                </div>
+              </div>
+              <ChevronRight size={17} />
+            </button>
             <button type="button" className="grouped-row" onClick={() => onOpenSettingsSection('security')}>
               <div className="grouped-row-icon"><Shield size={18} /></div>
               <div className="grouped-row-text">
-                <div className="grouped-row-title">{it ? 'Account, Privacy e Sicurezza' : 'Account, Privacy & Security'}</div>
-                <div className="grouped-row-sub">{it ? 'App Lock, E2EE, Panic Code, Tor' : 'App Lock, E2EE, Panic Code, Tor'}</div>
+                <div className="grouped-row-title">{l('Account, Privacy & Security', 'Account, Privacy e Sicurezza')}</div>
+                <div className="grouped-row-sub">{l('App Lock, E2EE, Zero Knowledge, Tor', 'App Lock, E2EE, Zero Knowledge, Tor')}</div>
               </div>
               <ChevronRight size={17} />
             </button>
             <button type="button" className="grouped-row" onClick={() => onOpenSettingsSection('emergency')}>
               <div className="grouped-row-icon danger"><Flame size={18} /></div>
               <div className="grouped-row-text">
-                <div className="grouped-row-title">{it ? 'Trigger di Emergenza' : 'Emergency Triggers'}</div>
-                <div className="grouped-row-sub">{it ? 'Panic Code, Kill Switch, Dead Man' : 'Panic Code, Kill Switch, Dead Man'}</div>
+                <div className="grouped-row-title">{l('Emergency Triggers', 'Trigger di Emergenza')}</div>
+                <div className="grouped-row-sub">{l('Panic Code, Kill Switch, Dead Man', 'Panic Code, Kill Switch, Dead Man')}</div>
               </div>
               <ChevronRight size={17} />
             </button>
@@ -530,7 +578,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
             <button type="button" className="grouped-row" onClick={onToggleTheme}>
               <div className="grouped-row-icon"><Palette size={18} /></div>
               <div className="grouped-row-text">
-                <div className="grouped-row-title">{it ? 'Tema' : 'Theme'}</div>
+                <div className="grouped-row-title">{l('Theme', 'Tema')}</div>
                 <div className="grouped-row-sub">{theme.toUpperCase()}</div>
               </div>
               <ChevronRight size={17} />
@@ -538,46 +586,64 @@ export const Sidebar: React.FC<SidebarProps> = ({
             <button type="button" className="grouped-row" onClick={() => onOpenSettingsSection('appearance')}>
               <div className="grouped-row-icon"><Sparkles size={18} /></div>
               <div className="grouped-row-text">
-                <div className="grouped-row-title">{it ? 'Trasparenza, Sfondo & AI' : 'Glassmorphism, Background & AI'}</div>
+                <div className="grouped-row-title">{l('Glassmorphism, Background & AI', 'Trasparenza, Sfondo & AI')}</div>
               </div>
               <ChevronRight size={17} />
             </button>
             <button type="button" className="grouped-row" onClick={onToggleLanguage}>
               <div className="grouped-row-icon"><Info size={18} /></div>
               <div className="grouped-row-text">
-                <div className="grouped-row-title">{it ? 'Lingua' : 'Language'}</div>
-                <div className="grouped-row-sub">{language === 'it' ? 'Italiano' : 'English'}</div>
+                <div className="grouped-row-title">{l('Language', 'Lingua')}</div>
+                <div className="grouped-row-sub">{it ? 'Italiano' : 'English'}</div>
               </div>
               <ChevronRight size={17} />
             </button>
             <button type="button" className="grouped-row" onClick={() => onOpenSettingsSection('audio')}>
               <div className="grouped-row-icon"><Settings size={18} /></div>
               <div className="grouped-row-text">
-                <div className="grouped-row-title">{it ? 'Notifiche, Trascrizione & Server' : 'Notifications, Audio & Server'}</div>
+                <div className="grouped-row-title">{l('Notifications, Audio & AI', 'Notifiche, Trascrizione e AI')}</div>
               </div>
               <ChevronRight size={17} />
             </button>
           </div>
 
           <div className="grouped-card">
+            {canInstallPwa && onInstallPwa && (
+              <button type="button" className="grouped-row" onClick={onInstallPwa}>
+                <div className="grouped-row-icon"><Download size={18} /></div>
+                <div className="grouped-row-text">
+                  <div className="grouped-row-title">{l('Install Web App (PWA)', 'Installa App Web (PWA)')}</div>
+                </div>
+                <ChevronRight size={17} />
+              </button>
+            )}
+            {onOpenDiagnostics && (
+              <button type="button" className="grouped-row" onClick={onOpenDiagnostics}>
+                <div className="grouped-row-icon"><Activity size={18} /></div>
+                <div className="grouped-row-text">
+                  <div className="grouped-row-title">{l('Web Diagnostics', 'Diagnostica Web')}</div>
+                </div>
+                <ChevronRight size={17} />
+              </button>
+            )}
             <button type="button" className="grouped-row" onClick={onClearCache}>
               <div className="grouped-row-icon"><Trash2 size={18} /></div>
               <div className="grouped-row-text">
-                <div className="grouped-row-title">{it ? 'Gestisci Archiviazione (Cache)' : 'Manage Storage (Clear Cache)'}</div>
+                <div className="grouped-row-title">{l('Manage Storage (Clear Cache)', 'Gestisci Archiviazione (Cache)')}</div>
               </div>
               <ChevronRight size={17} />
             </button>
             <button type="button" className="grouped-row" onClick={onOpenBugReport}>
               <div className="grouped-row-icon"><Info size={18} /></div>
               <div className="grouped-row-text">
-                <div className="grouped-row-title">{it ? 'Segnala un problema / Idea' : 'Report a Problem / Suggest'}</div>
+                <div className="grouped-row-title">{l('Report a Problem / Suggest', 'Segnala un problema / Idea')}</div>
               </div>
               <ChevronRight size={17} />
             </button>
             <button type="button" className="grouped-row" onClick={onDeleteAccount}>
               <div className="grouped-row-icon danger"><Trash2 size={18} /></div>
               <div className="grouped-row-text">
-                <div className="grouped-row-title danger">{it ? 'Elimina Account' : 'Delete Account Permanently'}</div>
+                <div className="grouped-row-title danger">{l('Delete Account Permanently', 'Elimina Account')}</div>
               </div>
             </button>
           </div>
@@ -585,15 +651,17 @@ export const Sidebar: React.FC<SidebarProps> = ({
           <div className="section-card flex-col items-center gap-2" style={{ textAlign: 'center', borderRadius: 24 }}>
             <img src="./icon-192.png" alt="CryptionChat" style={{ width: 52, height: 52, borderRadius: 16 }} />
             <div style={{ fontSize: 16, fontWeight: 700 }}>CryptionChat Web</div>
-            <div style={{ fontSize: 12, color: 'var(--color-on-surface-variant)' }}>Version {appVersion} · E2EE v2</div>
+            <div style={{ fontSize: 12, color: 'var(--color-on-surface-variant)' }}>
+              {l('Version', 'Versione')} {appVersion} · E2EE v2
+            </div>
             <button type="button" className="btn btn-tonal btn-sm" onClick={onOpenChangelog}>
-              {it ? 'Novità & Changelog' : "What's New & Changelog"}
+              {l("What's New & Changelog", 'Novità & Changelog')}
             </button>
           </div>
         </div>
       )}
 
-      <nav className="bottom-nav" aria-label="Primary">
+      <nav className="bottom-nav" aria-label={l('Primary', 'Navigazione principale')}>
         <button
           type="button"
           className={`bottom-nav-item ${activeTab === 'chats' ? 'active' : ''}`}

@@ -1,9 +1,9 @@
-﻿/**
+/**
  * Shared E2EE & cryptography TypeScript contracts for CryptionChat Web.
  * Strictly aligned with web/docs/SPEC-CRYPTO.md (Android E2EE v2 wire compatibility).
  */
 
-export type E2eeProtocolPrefix = 'DR1:' | 'SK1:' | 'GCM1:';
+export type E2eeProtocolPrefix = 'DR1:' | 'SK1:' | 'SK2:' | 'GCM1:';
 
 export type FileStreamFormat = 'CTR2' | 'CTR1' | 'CBC';
 
@@ -15,7 +15,9 @@ export type KeyDistributionType =
   | 'pairwise_rekey'
   | 'sender_key_request'
   | 'pairwise_rekey_request'
-  | 'identity_changed';
+  | 'identity_changed'
+  | 'history_sync'
+  | 'device_cert_ready';
 
 /** Local device identity keys on curve secp256r1 / NIST P-256 (SPKI / PKCS#8 standard Base64). */
 export interface IdentityKeyPair {
@@ -89,13 +91,33 @@ export interface PublicIdentityKeys {
   identity_dh_sig_v2?: string | null;
 }
 
-/** Remote PreKeyBundle returned by `get_prekey_bundle`. */
-export interface PeerBundle {
-  user_id: number;
+/** Per-device public identity record returned by `get_identity_keys(include_devices=1)` or `list_devices`. */
+export interface DeviceIdentityRecord {
+  device_num: number;
+  platform: 'android' | 'web' | string;
+  is_primary: boolean;
   identity_sign_key: string;
   identity_dh_key: string;
   identity_dh_sig: string;
   identity_dh_sig_v2?: string | null;
+  auth_by_device_num?: number | null;
+  auth_cert_sig?: string | null;
+  auth_cert_ts?: number | null;
+}
+
+/** Remote PreKeyBundle returned by `get_prekey_bundle` (legacy) or `get_device_bundles` (multi-device). */
+export interface PeerBundle {
+  user_id: number;
+  device_num?: number;
+  platform?: 'android' | 'web' | string;
+  is_primary?: boolean;
+  identity_sign_key: string;
+  identity_dh_key: string;
+  identity_dh_sig: string;
+  identity_dh_sig_v2?: string | null;
+  auth_by_device_num?: number | null;
+  auth_cert_sig?: string | null;
+  auth_cert_ts?: number | null;
   spk_id: number;
   spk_pub: string;
   spk_sig: string;
@@ -104,9 +126,136 @@ export interface PeerBundle {
   opk_pub?: string | null;
 }
 
-/** Persisted TOFU trust entry per peer (`trusted_identities`). */
+/** Multi-device PreKeyBundle returned by `get_device_bundles`. */
+export interface DeviceBundle extends PeerBundle {
+  device_num: number;
+  platform: 'android' | 'web' | string;
+  is_primary: boolean;
+}
+
+/** Active or revoked device entry returned by `list_devices`. */
+export interface DeviceInfo {
+  device_num: number;
+  platform: 'android' | 'web' | string;
+  device_label: string;
+  is_primary: boolean;
+  is_current: boolean;
+  is_online: boolean;
+  last_seen: string | null;
+  created_at: string | null;
+  identity_sign_key: string;
+  identity_dh_key: string;
+  auth_by_device_num: number | null;
+  auth_cert_sig: string | null;
+  auth_cert_ts: number | null;
+  certified: boolean;
+}
+
+export interface DeviceLinkInitResult {
+  pair_id: string;
+  poll_secret: string;
+  expires_at: string;
+  qr_uri: string;
+}
+
+export interface DeviceLinkPollResult {
+  link_status: 'pending' | 'approved' | 'expired';
+  token?: string;
+  user_id?: number;
+  username?: string;
+  email?: string;
+  is_beta_tester?: boolean;
+  profile_picture_url?: string | null;
+  device_num?: number;
+  is_primary?: boolean;
+  device_certified?: boolean;
+  approved_by_device_num?: number;
+  auth_cert_sig?: string;
+  auth_cert_ts?: number;
+}
+
+export interface DeviceLinkInfo {
+  pair_id: string;
+  platform: 'android' | 'web' | string;
+  device_label: string;
+  identity_sign_key: string;
+  identity_dh_key: string;
+  next_device_num: number;
+  expires_at: string;
+}
+
+export interface DeviceLinkApproveResult {
+  device_num: number;
+  device_label: string;
+  platform: string;
+  identity_sign_key: string;
+  identity_dh_key: string;
+}
+
+export interface DeviceLinkQrPayload {
+  v: 1;
+  pair: string;
+  fp: string;
+  label: string;
+}
+
+export interface SyncEventRecord {
+  id: number;
+  user_id?: number;
+  target_device_num?: number;
+  source_device_num?: number;
+  event_type:
+    | 'msg_edited'
+    | 'msg_deleted'
+    | 'chat_read'
+    | 'reaction_updated'
+    | 'call_answered_elsewhere'
+    | 'call_ended_elsewhere'
+    | 'device_list_changed'
+    | 'device_approved'
+    | string;
+  group_id: number | null;
+  payload: Record<string, unknown> | string | null;
+  created_at?: string | null;
+}
+
+export interface HistorySyncMessageItem {
+  id: number;
+  group_id?: number;
+  user_id: number;
+  sender_device_num: number;
+  username?: string;
+  text: string;
+  timestamp: string;
+  message_type?: 'text' | 'image' | 'audio' | 'file';
+  is_edited?: boolean;
+  file_id?: number | null;
+  file_name?: string | null;
+  file_mime_type?: string | null;
+  file_size?: number | null;
+  audio_duration?: number | null;
+  file_key?: string | null;
+  file_iv?: string | null;
+  is_view_once?: boolean;
+  client_msg_id?: string | null;
+  reply_to_message_id?: number | null;
+}
+
+export interface HistorySyncPayload {
+  type?: 'history_sync';
+  ver: 1;
+  group_id: number;
+  is_private_chat: boolean;
+  chunk_index?: number;
+  total_chunks?: number;
+  messages: HistorySyncMessageItem[];
+}
+
+/** Persisted TOFU trust entry per `(peerUserId, deviceNum)` (`trusted_identities`). */
 export interface TrustRecord {
   peerUserId: number;
+  /** Device number (`1` = primary/legacy). */
+  deviceNum?: number;
   ikSignPubB64: string;
   ikDhPubB64: string;
   /** 64-char lowercase hex from 5200x iterated SHA-256. */
@@ -114,6 +263,9 @@ export interface TrustRecord {
   trustState: TrustState;
   firstSeenAt: number;
   verifiedAt: number | null;
+  authByDeviceNum?: number | null;
+  authCertSig?: string | null;
+  authCertTs?: number | null;
 }
 
 export interface TofuEvaluationResult {
@@ -132,6 +284,10 @@ export interface X3dhInitHeader {
   ek_a: string;
   spk_id_b: number;
   opk_id_b?: number | null;
+  /** Optional sender device number (`sdn`) for multi-device sessions. */
+  sdn?: number;
+  /** Optional recipient device number (`rdn`) for multi-device sessions. */
+  rdn?: number;
   ts: number;
 }
 
@@ -149,7 +305,7 @@ export interface RatchetHeader {
   x3dh?: string;
 }
 
-/** Double Ratchet session state (`RatchetSessionState` in SPEC-CRYPTO.md Â§4.4). */
+/** Double Ratchet session state (`RatchetSessionState` in SPEC-CRYPTO.md §4.4). */
 export interface DoubleRatchetState {
   sessionId: string;
   rootKeyB64: string;
@@ -181,11 +337,12 @@ export interface Dr1Envelope {
   raw: string;
 }
 
-/** Parsed `SK1:` group Sender Key wire envelope. */
+/** Parsed `SK1:` or `SK2:` group Sender Key wire envelope. */
 export interface Sk1Envelope {
-  prefix: 'SK1:';
+  prefix: 'SK1:' | 'SK2:';
   groupId: number;
   senderUserId: number;
+  senderDeviceNum: number;
   chainId: number;
   iteration: number;
   payloadB64: string;
@@ -196,10 +353,11 @@ export interface Sk1Envelope {
   raw: string;
 }
 
-/** Group Sender Key state stored under `sk_state_${groupId}_${senderUserId}`. */
+/** Group Sender Key state stored under `sk_state_${groupId}_${senderUserId}[_d${senderDeviceNum}]`. */
 export interface SenderKeyRecord {
   groupId: number;
   senderUserId: number;
+  senderDeviceNum?: number;
   chainId: number;
   iteration: number;
   chainKeyB64: string;
@@ -212,13 +370,17 @@ export interface SenderKeyRecord {
 
 /** Plaintext JSON distributed via DR1 inside `send_key_distribution` (`dist_type="sender_key"`). */
 export interface SenderKeyDistributionMessage {
-  ver: 1;
+  ver: 1 | 2;
   group_id: number;
   sender_user_id: number;
+  sender_device_num?: number;
+  epoch?: number;
   chain_id: number;
   iteration: number;
   chain_key_b64: string;
   sig_pub_b64: string;
+  sig_b64?: string;
+  ik_sig_b64?: string;
 }
 
 /** Plaintext JSON distributed via DR1 (`dist_type="pairwise_rekey"`). */
@@ -255,6 +417,8 @@ export interface KeyDistributionRecord {
   id: number;
   group_id: number;
   sender_id: number;
+  sender_device_num?: number;
+  recipient_device_num?: number;
   epoch: number;
   dist_type: KeyDistributionType | string;
   payload: string;
@@ -346,6 +510,7 @@ export const CRYPTO_CONSTANTS = {
   RECOVERY_MAX_ATTEMPTS: 6,
   RECOVERY_MAX_AGE_MS: 24 * 60 * 60 * 1000,
   RECOVERY_MAX_FUTURE_SKEW_MS: 5 * 60 * 1000,
-  DEVICE_ID_SALT: 'YOUR_STATIC_HARDWARE_SALT',
+  DEVICE_ID_SALT: '_YOUR_STATIC_HARDWARE_SALT_',
+  DEVICE_CERT_PREFIX: 'CC-DEV-CERT-v1',
   PANIC_CODE_PREFIX: 'CryptionChat-Panic-v1:',
 } as const;

@@ -1,4 +1,4 @@
-﻿# CryptionChat Web â€” Backend API, Realtime Polling, Upload & WebRTC Specification (`SPEC-API.md`)
+# CryptionChat Web — Backend API, Realtime Polling, Upload & WebRTC Specification (`SPEC-API.md`)
 
 > Verified directly against `api.php` (3,614 lines, 59 actions), `ApiClient.kt`, `ApiService.kt`, `DataModels.kt`, `NotificationService.kt`, `PollingPowerPolicy.kt`, `BackgroundUploadManager.kt`, `ProgressRequestBody.kt`, `MessageAdapter.kt`, `CallActivity.kt`, `CallManager.kt`, `WebRtcClient.kt`, `MeteredcaManager.kt`, `NetworkQualityMonitor.kt`, `SignalBuffer.kt`, `AIDialogHelper.kt`, `AIImageHelper.kt`, `MaintenanceChecker.kt`, `BaseActivity.kt`, `AuthActivity.kt`, `BanHelper.kt`, `DeviceUtils.kt`, `EncryptionHelper.kt`, `AutoUpdateEvaluator.kt`, `MainActivity.kt`, `ChatActivity.kt`, `LoginActivity.kt`, `RegisterActivity.kt`, `VerifyCodeActivity.kt`, `ForgotPasswordActivity.kt`, `ResetPasswordActivity.kt`, `BugReporter.kt`.
 >
@@ -14,8 +14,8 @@
   https://your-server.example.com/CryptionChat/
   ```
 - **HTTP protocol note:** Android forces `HTTP/1.1` (`ApiClient.kt:151`) to avoid OkHttp HTTP/2 preface errors on Altervista. Browsers handle protocol negotiation automatically.
-- **CRITICAL â€” Request Body Encoding:**
-  `api.php` reads parameters **exclusively** from `$_POST` and `$_FILES` â€” **never** `php://input` JSON!
+- **CRITICAL — Request Body Encoding:**
+  `api.php` reads parameters **exclusively** from `$_POST` and `$_FILES` — **never** `php://input` JSON!
   - Standard actions: `POST api.php` with `application/x-www-form-urlencoded` (`new URLSearchParams(...)`).
   - File/image uploads: `POST api.php` with `multipart/form-data` (`new FormData()`). Do **not** manually set the `Content-Type` header for `FormData` so the browser appends the multipart boundary.
 - **Standard Response Envelope (`config.php` helper `send_response($status, $message, $data = null, $httpCode = 200)`):**
@@ -26,7 +26,7 @@
     "data": null | { ... } | [ ... ]
   }
   ```
-  > Note: `send_response()` is defined in server-only `config.php` (not in this repo). Call sites in `api.php` show 2â€“4 args (`status`, `message`, optional `data`, optional HTTP status code â€” see `upload_group_picture` and `remove_group_picture`).
+  > Note: `send_response()` is defined in server-only `config.php` (not in this repo). Call sites in `api.php` show 2–4 args (`status`, `message`, optional `data`, optional HTTP status code — see `upload_group_picture` and `remove_group_picture`).
   - **HTTP status quirks:** Most `error` and `banned` responses return **HTTP `200 OK`**; always inspect `json.status` in addition to `res.ok`. Exceptions:
     - Auth middleware failure returns **HTTP `401`** with `status: "unauthorized"`.
     - `upload_group_picture` / `remove_group_picture` pass explicit HTTP codes (`400`, `403`, `500`).
@@ -53,7 +53,7 @@
   All other 53 actions require a valid Bearer token for a non-banned user (`is_banned = 0`). The server unconditionally overrides:
   - `$_POST['user_id'] = $authenticated_user_id`
   - If set: `caller_id` (`initiate_call`), `sender_id` (`send_signal`), `admin_id` (`kick_user`), `admin_user_id` (`set_admin_status`), `user1_id` (`start_or_get_private_chat`).
-  > Clients should **still** send those fields because lines 321â€“325 check `isset($_POST[...])`.
+  > Clients should **still** send those fields because lines 321–325 check `isset($_POST[...])`.
 - **401 Unauthorized Handling (`ApiClient.kt:408-444`):**
   On HTTP `401`, if the sent token still matches the stored token, clear session credentials **only** (`user_id`, `auth_token`, etc.) while preserving local E2EE keys, preferences, and encrypted local DB, then stop polling and redirect to Auth screen. Guard against duplicate parallel redirects.
 - **Session Invalidation Events:**
@@ -65,9 +65,9 @@
 ### 1.3 `device_id` Hashing (`DeviceUtils.kt:16-29`, `api.php:90-91`)
 - Android hashes `Settings.Secure.ANDROID_ID` as lowercase 64-char hex:
   ```ts
-  deviceId = sha256Hex(`${rawDeviceId}YOUR_STATIC_HARDWARE_SALT`)
+  deviceId = sha256Hex(`${rawDeviceId}_YOUR_STATIC_HARDWARE_SALT_`)
   ```
-- `api.php` lines 90â€“91 auto-migrate any stored `last_device_id` or `cryptionchat_banned_devices.device_id` shorter than 64 chars using the exact same suffix `YOUR_STATIC_HARDWARE_SALT`.
+- `api.php` lines 90–91 auto-migrate any stored `last_device_id` or `cryptionchat_banned_devices.device_id` shorter than 64 chars using the exact same suffix `_YOUR_STATIC_HARDWARE_SALT_`.
 - **Web implementation:** Generate a persistent random ID (e.g. `crypto.randomUUID()`) stored in `localStorage` (surviving logout, cleared only on panic/wipe) and hash it with `crypto.subtle.digest('SHA-256', ...)` using the exact same salt suffix so it is 64-char lowercase hex.
 
 ### 1.4 Version, Maintenance & Ban Checks
@@ -86,16 +86,16 @@
   - Matches `cryptionchat_banned_devices.device_id`, `cryptionchat_users.email`, or `cryptionchat_users.id`.
   - When response `status === "banned"`: immediately wipe local session credentials AND local encrypted DB/cache (stronger than 401), stop polling, and show the Banned screen.
 
-### 1.5 CORS Situation â€” CRITICAL FINDING
+### 1.5 CORS Situation — CRITICAL FINDING
 - **`api.php` emits ZERO CORS headers:** No `Access-Control-Allow-Origin`, no `Access-Control-Allow-Methods`, no `Access-Control-Allow-Headers`, and no `OPTIONS` preflight handler.
 - Every protected request sends `Authorization: Bearer <token>`, which **always** triggers a CORS preflight `OPTIONS` request in browsers.
 - `api.php:295-297` immediately rejects any request missing `$_POST['action']` (including `OPTIONS`!) with JSON `{"status":"error","message":"Azione non specificata."}` and no `Access-Control-Allow-*` headers.
 - Server-only `config.php` is not present in this repo; Altervista's default PHP/Apache setup does not add CORS headers, and `download.php`, `update.json`, `beta_update.json`, `predefinedimage.json`, `send_feedback.php`, `get_broadcast.php`, `update_version.php` should all be assumed **non-CORS**.
 - **Required Web Architecture:**
-  1. **Local dev:** Configure **Vite dev server proxy** (e.g., `/api` â†’ `https://your-server.example.com/CryptionChat` with `changeOrigin: true` and path rewrite stripping `/api`).
-  2. **Production:** Deploy behind a same-origin path (e.g. `https://your-server.example.com/CryptionChat/web/` â€” only if/when user explicitly approves deployment!) or a reverse proxy / Node proxy forwarding `/api/*` to `https://your-server.example.com/CryptionChat/*`.
+  1. **Local dev:** Configure **Vite dev server proxy** (e.g., `/api` → `https://your-server.example.com/CryptionChat` with `changeOrigin: true` and path rewrite stripping `/api`).
+  2. **Production:** Deploy behind a same-origin path (e.g. `https://your-server.example.com/CryptionChat/web/` — only if/when user explicitly approves deployment!) or a reverse proxy / Node proxy forwarding `/api/*` to `https://your-server.example.com/CryptionChat/*`.
   3. **Images/avatars (`profile_pictures/*`):** Served relative to `BASE_URL`; proxy them through `/api/profile_pictures/...` in dev so `<img>`, canvas, and downloads avoid CORS/tainting issues.
-  4. **External APIs:** Also proxy or test CORS for `metered.live`, `image.pollinations.ai`, `gen.pollinations.ai`, `api.mymemory.translated.net`, and `www.emoji.family` (see Sections 4â€“5).
+  4. **External APIs:** Also proxy or test CORS for `metered.live`, `image.pollinations.ai`, `gen.pollinations.ai`, `api.mymemory.translated.net`, and `www.emoji.family` (see Sections 4–5).
   5. **User-Agent:** Android sets `User-Agent: okhttp/4.12.0` (`ApiClient.kt:35`) "compatibile con `.htaccess`". Browsers forbid JS from setting `User-Agent`; if Altervista `.htaccess` filters browser UAs or accepts them, set `User-Agent: okhttp/4.12.0` on the Vite/Node proxy headers if needed (note: verify during dev testing).
 - **Certificate Pinning (`ApiClient.kt:111-123`):** Android pins Let's Encrypt YR1 / ISRG Root YR / ISRG Root X1 SPKI hashes. Not applicable in browsers (handled by browser root store / OS TLS).
 - **Tor / SOCKS5 Proxy (`ApiClient.kt:164-232`):** Android supports Orbot SOCKS5h fail-closed proxy and blocks incoming calls when active (`NotificationService.kt:888-892`). Browsers cannot open raw SOCKS5 sockets; document as browser-level configuration (Tor Browser / system proxy).
@@ -128,7 +128,7 @@ Unless marked **PUBLIC**, every `POST api.php` action requires header `Authoriza
 
 ### 2.2 Contacts / Chats & Groups (`api.php`)
 
-> **Note:** Private 1-to-1 chats are stored as rows in `cryptionchat_groups` with `is_private_chat = 1` and 2 members (both `is_admin = 1`). There is no separate contacts endpoint â€” contacts are discovered via `search_users` and listed via `get_user_groups`.
+> **Note:** Private 1-to-1 chats are stored as rows in `cryptionchat_groups` with `is_private_chat = 1` and 2 members (both `is_admin = 1`). There is no separate contacts endpoint — contacts are discovered via `search_users` and listed via `get_user_groups`.
 
 | Action | Auth | Exact Request Params (`$_POST`) | Exact Response `data` Shape | Notes / Errors |
 | :--- | :---: | :--- | :--- | :--- |
@@ -179,13 +179,13 @@ Unless marked **PUBLIC**, every `POST api.php` action requires header `Authoriza
 | `edit_message` | Bearer | `action`, `user_id`, `message_id`, `encrypted_new_message` | `null` | Author only (`m.user_id == user_id`). Sets `is_edited = 1`. |
 | `delete_message` | Bearer | `action`, `user_id`, `message_id` | `null` | Author only. Unlinks file if present, deletes reactions, read receipts, view-once rows, message row. |
 | `delete_zk_message` | Bearer | `action`, `user_id`, `message_id` | `null` | Member of group, `message_type = 'text'`, `file_id IS NULL`, AND (`is_private_chat = 1` OR `is_admin = 1` OR author OR `user_id = 0` OR `< 15 min old`). Used for deleting `[ZK_ECDH]` / remote-kill trigger messages. |
-| `delete_all_messages` | Bearer | `action`, `group_id` *(+ Bearer)* | `null` | Private chat member OR group admin (`can_user_manage_group_messages`). Deletes files on disk, file rows, reactions (incl. `'ðŸ“‹'`), read receipts, view-once views, messages. |
+| `delete_all_messages` | Bearer | `action`, `group_id` *(+ Bearer)* | `null` | Private chat member OR group admin (`can_user_manage_group_messages`). Deletes files on disk, file rows, reactions (incl. `'📋'`), read receipts, view-once views, messages. |
 | `set_auto_delete` | Bearer | `action`, `group_id`, `minutes` (int, `0` = off) | `null` | Private chat member OR group admin. Updates `cryptionchat_groups.auto_delete_minutes`. Enforced lazily during `get_messages`. |
 | `mark_messages_as_read` | Bearer | `action`, `user_id`, `group_id` | `null` | Member only. `INSERT IGNORE` all messages in group where `m.user_id != user_id`. |
 | `mark_specific_messages_as_read` | Bearer | `action`, `user_id`, `message_ids` (JSON array string, e.g. `"[101,102]"`) | `null` | Only marks messages in groups user belongs to and not authored by self. |
 | `get_message_read_by` | Bearer | `action`, `user_id`, `message_id` | `Array<{ username: string, read_at: string }>` | Fails with `error` if requesting user has `send_read_receipts = 0`. Only returns readers with `send_read_receipts = 1`. |
 | `update_typing_status` | Bearer | `action`, `user_id`, `group_id`, `is_typing` (bool) | `null` | Cleans rows older than 15s; `get_messages` reports users active within `<= 8s`. |
-| `react_to_message` | Bearer | `action`, `user_id`, `message_id`, `reaction_emoji` (nullable/empty string removes) | `null` | Member only. **Special audit reaction `"ðŸ“‹"`:** Copy-event log! `INSERT IGNORE` with `"ðŸ“‹"` and **never** deleted when setting/clearing normal emoji reactions (`!= 'ðŸ“‹'`). Normal emoji replaces user's previous non-`"ðŸ“‹"` reaction (1 reaction per user per message). |
+| `react_to_message` | Bearer | `action`, `user_id`, `message_id`, `reaction_emoji` (nullable/empty string removes) | `null` | Member only. **Special audit reaction `"📋"`:** Copy-event log! `INSERT IGNORE` with `"📋"` and **never** deleted when setting/clearing normal emoji reactions (`!= '📋'`). Normal emoji replaces user's previous non-`"📋"` reaction (1 reaction per user per message). |
 | `mark_view_once_opened` | Bearer | `action`, `user_id`, `message_id` | `null` | Member only. Records viewer (if != sender) in `cryptionchat_view_once_views`. Once `total_views >= (group_members - 1)`, deletes file on disk, file row, message row, and view rows. |
 | `check_new_messages` | Bearer | `action`, `user_id`, `last_timestamp` | `Array<NewMessageNotification>` | **Legacy** long-poll (45s timeout, `sleep(2)`). Superseded by `unified_poll`. |
 
@@ -215,7 +215,7 @@ Unless marked **PUBLIC**, every `POST api.php` action requires header `Authoriza
       "file_size": null,
       "audio_duration": null,
       "reactions": [
-        { "user_id": 7, "username": "bob", "reaction_emoji": "ðŸ‘", "profile_picture_url": "..." | null }
+        { "user_id": 7, "username": "bob", "reaction_emoji": "👍", "profile_picture_url": "..." | null }
       ],
       "is_view_once": false,
       "is_viewed_by_me": false
@@ -259,7 +259,7 @@ Unless marked **PUBLIC**, every `POST api.php` action requires header `Authoriza
   | :--- | :--- | :---: | :--- |
   | `action` | string | yes | `"unified_poll"` |
   | `user_id` | int | yes | Authenticated user ID (overridden by server from Bearer) |
-  | `last_timestamp` | string | yes | UTC `"YYYY-MM-DD HH:mm:ss"`, initial `"1970-01-01 00:00:00"` (or current UTC on fresh login â€” `LoginActivity.kt:85-88`) |
+  | `last_timestamp` | string | yes | UTC `"YYYY-MM-DD HH:mm:ss"`, initial `"1970-01-01 00:00:00"` (or current UTC on fresh login — `LoginActivity.kt:85-88`) |
   | `last_message_id` | int | no (default `0`) | **Important:** When `> 0`, `api.php:559-585` filters by `m.id > last_message_id` (last 3 days) and ignores `last_timestamp`! Always advance both cursors to the newest received message. |
   | `active_call_id` | int | no | Omit or `0` when idle; set to `call_id` during an active/ringing call. |
   | `device_id` | string | yes | 64-char salted SHA-256 hex; also updated into `cryptionchat_users.last_device_id`. |
@@ -314,15 +314,15 @@ Unless marked **PUBLIC**, every `POST api.php` action requires header `Authoriza
     "has_key_distributions": true
   }
   ```
-  > Only the triggered key(s) are populated per response (`api.php:473-534`). Note `fetch_signals_internal` **deletes** returned signal rows immediately (`api.php:663-666`) â€” treat delivery as consume-once!
+  > Only the triggered key(s) are populated per response (`api.php:473-534`). Note `fetch_signals_internal` **deletes** returned signal rows immediately (`api.php:663-666`) — treat delivery as consume-once!
 
 - **Client Timeout & Abort Rules (`ApiClient.kt:257-260`, `NotificationService.kt:658-675`, `PollingPowerPolicy.kt`):**
   - Client `AbortController` timeout: **`35 s`** direct (must exceed server's 25 s hold; Android uses `50 s` over Tor).
   - **Critical call transition rule:** Whenever `activeCallId` changes (`0 -> callId` or `callId -> 0`), **immediately abort** the in-flight `unified_poll` request and re-issue a new one so SDP/ICE signals aren't stuck waiting up to 25 s on an idle-mode poll!
   - Recommended web re-poll delays (adapted from `PollingPowerPolicy.kt`):
     - Active call: `0 ms` (`1_000 ms` on error).
-    - Foreground tab (visible): `2_500 ms` (or faster while a chat is open? Android uses `2_500 ms` between polls when idle; note `unified_poll` already returns instantly when a message arrives, so `250â€“2500 ms` pause after an event/timeout keeps load low).
-    - Background tab (`document.hidden`): `4_000 ms` (or `10_000â€“15_000 ms`, always `< 45 s` incoming call window).
+    - Foreground tab (visible): `2_500 ms` (or faster while a chat is open? Android uses `2_500 ms` between polls when idle; note `unified_poll` already returns instantly when a message arrives, so `250–2500 ms` pause after an event/timeout keeps load low).
+    - Background tab (`document.hidden`): `4_000 ms` (or `10_000–15_000 ms`, always `< 45 s` incoming call window).
     - Error backoff: exponential `5s -> 10s -> 20s -> 40s -> 60s` max.
     - Key distribution fallback sync (`fetch_key_distributions` with `group_id=0`): immediately on `has_key_distributions` or new messages, and periodically every `5 min` (tab visible) / `15 min` (hidden).
   - **Note:** `unified_poll` does **not** return typing status, read receipts, or edits/deletes. Android refreshes the open chat via `get_messages` when open or when `NEW_MESSAGE_RECEIVED` fires.
@@ -343,17 +343,17 @@ Unless marked **PUBLIC**, every `POST api.php` action requires header `Authoriza
 | :--- | :--- | :--- | :--- | :--- |
 | `update_version.php` | `POST` (form, Bearer sent by interceptor) | `user_id`, `version_name`, `version_code` | `BaseResponse` | `ApiService.kt:116`, `MainActivity.kt:2782` |
 | `send_feedback.php` | `POST` (form, Bearer sent by interceptor) | `user_id`, `username`, `feedback_text`, `app_version`, `device_model`, `device_brand`, `os_version` | `BaseResponse` | `ApiService.kt:374`, `MainActivity.kt:2821` |
-| `get_broadcast.php` | `GET` (Bearer sent by interceptor) | â€” | `{ status, message, data: { messageId: long, messageTitle: string, messageText: string, isActive: bool } }` | `ApiService.kt:385`, `MainActivity.kt:2744` |
+| `get_broadcast.php` | `GET` (Bearer sent by interceptor) | — | `{ status, message, data: { messageId: long, messageTitle: string, messageText: string, isActive: bool } }` | `ApiService.kt:385`, `MainActivity.kt:2744` |
 | `download.php` | `GET` (Bearer sent by interceptor) | Query: `user_id`, `file_id`. Optional header: `Range: bytes=<offset>-` | Binary encrypted stream (`200` or `206`, `416` invalid range). Errors may return `text/*`, `html`, or `json`! | `ApiService.kt:368`, `MessageAdapter.kt:390`, `ChatActivity.kt:4050` |
 | `update.json` | `GET` (`Cache-Control: no-cache`) | Query: `t=<timestampMs>` | `{ versionCode, versionName?, changelog, isForced, minimumVersionCode, maintenance_mode: bool, maintenance_message: string, isStrict?: bool }` | `ApiService.kt:349`, `DataModels.kt:304-313` |
 | `beta_update.json` | `GET` (`Cache-Control: no-cache`) | Query: `t=<timestampMs>` | `{ updateId, versionCode, versionName?, changelog, downloadUrl, minimumVersionCode?, isForced?, isStrict? }` | `ApiService.kt:353`, `DataModels.kt:315-324` |
-| `predefinedimage.json` | `GET` | â€” | `{ images: string[] }` (background URLs) | `ApiService.kt:455`, `MainActivity.kt:1172`, `ChatActivity.kt:5195` |
+| `predefinedimage.json` | `GET` | — | `{ images: string[] }` (background URLs) | `ApiService.kt:455`, `MainActivity.kt:1172`, `ChatActivity.kt:5195` |
 | `join.php` | Browser deep-link | Query: `code=<invite_or_group_code>` | HTML redirect / deep-link landing page | `MainActivity.kt:2717, 3104, 3116` |
 | `app-<abi>-release.apk` / `app-<abi>-pre_release.apk` | `GET` | Query: `t=<cacheBuster>` | Android APK (not used by Web) | `AutoUpdateManager.kt:1548-1550` |
-| `profile_pictures/<file>` | `GET` | â€” | Avatar image binary (`jpg`/`jpeg`/`png`/`gif`) | Returned by `upload_profile_picture`, `upload_group_picture`, `get_user_groups`, `get_messages`, etc. |
-| `upload_profile_picture.php` | *(legacy, unused)* | Mentioned only in `ApiClient.kt:275` timeout check & `Overview.md`; app uses `api.php` `action=upload_profile_picture`. | â€” | `ApiClient.kt:275` |
-| `upload_apk.php` | *(server release tool, unused by app)* | Mentioned only in `ApiClient.kt:274` & `Overview.md` (`chunks_tmp/`). | â€” | `ApiClient.kt:274` |
-| `log_uploader.php` | *(disabled)* | Explicitly disabled in `BugReporter.kt:12` & `CrashReporter.kt:12` (anti-forensics, zero network upload). | â€” | `BugReporter.kt:12` |
+| `profile_pictures/<file>` | `GET` | — | Avatar image binary (`jpg`/`jpeg`/`png`/`gif`) | Returned by `upload_profile_picture`, `upload_group_picture`, `get_user_groups`, `get_messages`, etc. |
+| `upload_profile_picture.php` | *(legacy, unused)* | Mentioned only in `ApiClient.kt:275` timeout check & `Overview.md`; app uses `api.php` `action=upload_profile_picture`. | — | `ApiClient.kt:275` |
+| `upload_apk.php` | *(server release tool, unused by app)* | Mentioned only in `ApiClient.kt:274` & `Overview.md` (`chunks_tmp/`). | — | `ApiClient.kt:274` |
+| `log_uploader.php` | *(disabled)* | Explicitly disabled in `BugReporter.kt:12` & `CrashReporter.kt:12` (anti-forensics, zero network upload). | — | `BugReporter.kt:12` |
 
 ### 2.8 Features with NO Server Endpoint
 - **Stickers:** No sticker API on server. Stickers are sent as normal image attachments (e.g. `image/webp` with `skipCompression = true` via `send_file`). Packs/favorites are local-only (IndexedDB/ZIP import-export).
@@ -365,13 +365,13 @@ Unless marked **PUBLIC**, every `POST api.php` action requires header `Authoriza
 
 ## 3. File & Media Upload / Download Flow
 
-### 3.1 Attachment Upload (`send_file`) â€” NOT HTTP-Chunked!
-> **Important distinction:** `api.php` `handle_send_file` (`api.php:920-1049`) accepts a **single `multipart/form-data` POST** containing `$_FILES['encrypted_file']` â€” it does **not** implement HTTP chunked upload. The file payload *itself* is encrypted using **CTR2 chunked Encrypt-then-MAC** (64 KB chunks inside one binary blob) before upload (`EncryptionHelper.kt:256-321`).
+### 3.1 Attachment Upload (`send_file`) — NOT HTTP-Chunked!
+> **Important distinction:** `api.php` `handle_send_file` (`api.php:920-1049`) accepts a **single `multipart/form-data` POST** containing `$_FILES['encrypted_file']` — it does **not** implement HTTP chunked upload. The file payload *itself* is encrypted using **CTR2 chunked Encrypt-then-MAC** (64 KB chunks inside one binary blob) before upload (`EncryptionHelper.kt:256-321`).
 
 **Step-by-step client pipeline (`BackgroundUploadManager.kt`):**
 1. **Optional client-side compression** (skip for GIF, WebP stickers, or `skipCompression = true`):
    - Images: resize/JPEG-compress (fallback max `1080x1920`, quality `85`).
-   - Videos: transcode (â‰¤ 20 MB â†’ 720p @ ~1.1 Mbps, 20â€“50 MB â†’ 480p @ ~650 kbps, > 50 MB â†’ 360p @ ~400 kbps, 30 fps). On web, skip or use optional canvas resize for images / MediaRecorder limits for video.
+   - Videos: transcode (≤ 20 MB → 720p @ ~1.1 Mbps, 20–50 MB → 480p @ ~650 kbps, > 50 MB → 360p @ ~400 kbps, 30 fps). On web, skip or use optional canvas resize for images / MediaRecorder limits for video.
    - Audio: extract duration in ms (`audioDuration`).
 2. **Generate per-file keys (`BackgroundUploadManager.kt:360-361`):**
    - **E2EE v2:** random 32-byte `file_key` (64 hex chars) + random 16-byte `file_iv` (32 hex chars).
@@ -413,7 +413,7 @@ Unless marked **PUBLIC**, every `POST api.php` action requires header `Authoriza
    - **Progress reporting on Web:** `fetch()` does not expose upload progress in browsers; use **`XMLHttpRequest`** with `xhr.upload.onprogress` for `0..100%` progress and `xhr.abort()` for cancellation.
    - **Timeouts:** Android uses `10 min` read/write timeout & `45 s` connect timeout for multipart uploads (`ApiClient.kt:309-315`).
    - **Server storage:** Saved to `uploads/file_<uniqid>.enc`. Returns `{ status: "success", message: "File inviato con successo." }`.
-   - **Note:** Server does **not** impose an explicit max file size in `handle_send_file` â€” limits are governed by Altervista PHP `upload_max_filesize` / `post_max_size`.
+   - **Note:** Server does **not** impose an explicit max file size in `handle_send_file` — limits are governed by Altervista PHP `upload_max_filesize` / `post_max_size`.
 
 ### 3.2 Attachment Download (`download.php`) & Resumable Range Flow
 - **Endpoint (`MessageAdapter.kt:390`, `ChatActivity.kt:4050`):**
@@ -422,17 +422,17 @@ Unless marked **PUBLIC**, every `POST api.php` action requires header `Authoriza
   Authorization: Bearer <token>
   Range: bytes=<existingLength>-   (optional, when resuming partial download)
   ```
-  > Android also adds `Connection: close` and `Accept-Encoding: identity` (`ApiService.kt:366`). Both are **forbidden request headers** in browser `fetch()`/`XHR` â€” omit them on web (browser handles them; Vite proxy can optionally add `Accept-Encoding: identity`).
+  > Android also adds `Connection: close` and `Accept-Encoding: identity` (`ApiService.kt:366`). Both are **forbidden request headers** in browser `fetch()`/`XHR` — omit them on web (browser handles them; Vite proxy can optionally add `Accept-Encoding: identity`).
 - **Validation & Retry (`MessageAdapter.kt:379-461`):**
   - Up to **6 retry attempts** (3 attempts for view-once in `ChatActivity.kt:4046`).
   - If HTTP `416` (Range Not Satisfiable): discard partial buffer and restart from byte `0`.
   - Accept only HTTP `200` or `206` (Partial Content).
-  - **CRITICAL error check (`MessageAdapter.kt:408-412`):** Reject if response `Content-Type` starts with `text/` or contains `html` or `json` â€” `download.php` can return PHP errors/access-denied as text/html/json!
+  - **CRITICAL error check (`MessageAdapter.kt:408-412`):** Reject if response `Content-Type` starts with `text/` or contains `html` or `json` — `download.php` can return PHP errors/access-denied as text/html/json!
   - Verify `bytesCopied === totalSize` when `Content-Length` is present, and minimum encrypted length `>= 16` bytes.
 - **Decryption (`EncryptionHelper.kt:329-472`):**
   - Parse `FileMetadata` from decrypted `message.message` (`file_key`, `file_iv` for v2; else group `key`/`iv` for v1).
   - Detect header magic (first 4 bytes of first 20 bytes):
-    - `"CTR2"`: Verify per-chunk HMAC-SHA256, `chunkLen <= 1_048_576`, `isFinal âˆˆ {0,1}`, no trailing bytes after final chunk, decrypt AES-256-CTR.
+    - `"CTR2"`: Verify per-chunk HMAC-SHA256, `chunkLen <= 1_048_576`, `isFinal ∈ {0,1}`, no trailing bytes after final chunk, decrypt AES-256-CTR.
     - `"CTR1"`: Legacy AES-256-CTR (bytes 4..20 = IV, no MAC).
     - Otherwise: Legacy AES-256-CBC/PKCS5Padding with group key/IV.
   - Note: Android skips re-downloading its own uploaded files by keeping local staged files; web can cache decrypted/encrypted blobs in IndexedDB/OPFS.
@@ -460,7 +460,7 @@ Unless marked **PUBLIC**, every `POST api.php` action requires header `Authoriza
   - Derives deterministic Zero-Knowledge call key & IV via ECDH between local `ikDhPrivB64` and peer's pinned `ikDhPubB64` (`EcdhHelper.computeSharedAesKey(...)`).
   - Refuses if peer trust state is `STATE_KEY_CHANGED` (TOFU block).
   - Fallback: if `callKeys == null`, calls `get_messages` to try legacy keys (`fetchGroupKeysAndStart`).
-- **Cipher:** Every signaling payload is encrypted via `EncryptionHelper.encryptDirect(json, keyHex, ivHex)` â†’ **`GCM1:` + Base64(12B random IV + AES-256-GCM(PAD1(utf8Json)))**. Does **NOT** advance the Double Ratchet!
+- **Cipher:** Every signaling payload is encrypted via `EncryptionHelper.encryptDirect(json, keyHex, ivHex)` → **`GCM1:` + Base64(12B random IV + AES-256-GCM(PAD1(utf8Json)))**. Does **NOT** advance the Double Ratchet!
 
 ### 4.2 Signaling Payload Schemas (`DataModels.kt:364-378`, `CallManager.kt:539-642`)
 Outer `send_signal` params: `action="send_signal"`, `call_id`, `sender_id`, `type`, `payload` (`GCM1:...`).
@@ -477,8 +477,8 @@ Inner decrypted JSON (`WebRtcSignal`):
 ### 4.3 Voice Call Sequence
 1. **Caller (`CallManager.kt:226-268`):**
    - Create audio-only `RTCPeerConnection` (in parallel with fetching ICE servers) and attach `getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true } })`.
-   - Call `createOffer({ offerToReceiveAudio: true })` â†’ `setLocalDescription(offer)`. Buffer offer if `call_id` not yet returned.
-   - Call `POST api.php` `action=initiate_call` (`caller_id`, `receiver_id`, `group_id`) â†’ get `call_id`.
+   - Call `createOffer({ offerToReceiveAudio: true })` → `setLocalDescription(offer)`. Buffer offer if `call_id` not yet returned.
+   - Call `POST api.php` `action=initiate_call` (`caller_id`, `receiver_id`, `group_id`) → get `call_id`.
    - Set `activeCallIdForPolling = call_id` and **immediately abort** idle `unified_poll` so poll switches to 50 ms call-signal mode.
    - Flush pending `offer` FIRST, then any buffered `candidates_batch` signals!
 2. **Callee (`NotificationService.kt:754-760, 887-938`, `CallManager.kt:270-316`):**
@@ -486,7 +486,7 @@ Inner decrypted JSON (`WebRtcSignal`):
    - Preload ICE servers immediately while ringing (ring timeout: `60 s`; server `offering` window: `45 s`).
    - Set `activeCallIdForPolling = call_id` (restart `unified_poll` immediately in call mode!).
    - Derive ZK call keys, create audio-only `RTCPeerConnection`, drain buffered signals.
-   - On receiving `"offer"`: `setRemoteDescription(offer)`, drain queued remote ICE candidates, `createAnswer()` â†’ `setLocalDescription(answer)`. Cache as `deferredAnswerSdp` if user hasn't clicked Answer yet; send immediately if already answered (handles ICE restart offers!).
+   - On receiving `"offer"`: `setRemoteDescription(offer)`, drain queued remote ICE candidates, `createAnswer()` → `setLocalDescription(answer)`. Cache as `deferredAnswerSdp` if user hasn't clicked Answer yet; send immediately if already answered (handles ICE restart offers!).
    - On user pressing Answer: send `deferredAnswerSdp` (or create & send answer if not yet created).
 3. **Ongoing Call Maintenance (`CallManager.kt:89-152`, `WebRtcClient.kt:67-175`):**
    - **WebRTC Config:** `bundlePolicy: "max-bundle"`, `rtcpMuxPolicy: "require"`, `iceCandidatePoolSize: 1`, `iceTransportPolicy: protectIp ? "relay" : "all"` (IP-protection toggle forces TURN relay only).
@@ -497,7 +497,7 @@ Inner decrypted JSON (`WebRtcSignal`):
    - **Reconnection & ICE Restart:**
      - On `DISCONNECTED`: wait **`2.5 s`**; caller triggers `restartIce()` + `createOffer({ iceRestart: true })` (min interval `3 s`).
      - On `FAILED`: caller triggers immediate ICE restart.
-     - Hard reconnection timeout: **`15 s`** â†’ call `endCall()`.
+     - Hard reconnection timeout: **`15 s`** → call `endCall()`.
    - **Hangup:** Call `POST api.php` `action=end_call` (`call_id`, `user_id`), stop tracks, close `RTCPeerConnection`, reset `activeCallIdForPolling = 0` (restarting `unified_poll` in idle mode).
 
 > **Updated (Phase 2 Hardening):** `api.php` now exposes authenticated `action=get_turn_credentials` (`preferred_app`: `'lollo2' | 'lollo1344'`), returning `{ status: 'success', message, data: { app_name, ice_servers } }`. The Web client MUST fetch TURN credentials exclusively through this endpoint (never embedding Metered.ca API keys or static TURN credentials in client bundles) and cache the 12h result + monthly quota counter in encrypted, user-scoped IndexedDB (falling back to stale cache then `stun:stun.relay.metered.ca:80`).
@@ -508,31 +508,31 @@ Inner decrypted JSON (`WebRtcSignal`):
 
 ### 4.4 Metered.ca TURN/STUN Integration & Fallback (`MeteredcaManager.kt`)
 - **Two-account failover:**
-  1. **Primary (Account 2 â€” `"lollo2"`):** Global low-latency trial (500 MB monthly quota, **soft cap `400 MB` = `419_430_400` bytes** tracked client-side per `YYYY-MM` via `getStats()` RX+TX delta bytes).
-  2. **Fallback (Account 1 â€” `"lollo1344"`):** Standard tier (20 GB monthly quota).
+  1. **Primary (Account 2 — `"lollo2"`):** Global low-latency trial (500 MB monthly quota, **soft cap `400 MB` = `419_430_400` bytes** tracked client-side per `YYYY-MM` via `getStats()` RX+TX delta bytes).
+  2. **Fallback (Account 1 — `"lollo1344"`):** Standard tier (20 GB monthly quota).
 - **Dynamic credentials endpoint (`MeteredcaManager.kt:248`):**
   ```http
   GET https://<appName>.metered.live/api/v1/turn/credentials?apiKey=<API_KEY>
   ```
   Returns JSON array of `RTCIceServer`-compatible objects: `[{ urls: string[], username?: string, credential?: string }, ...]`.
-  > **Secrets handling:** Account API keys and static fallback credentials are defined in `MeteredcaManager.kt` lines 24â€“29 (`API1_KEY`, `API2_KEY`) and lines 315â€“316 / 332â€“333 (`user`, `pass`). Do **not** commit raw keys into docs or public web bundles; inject via `.env.local` (`VITE_METERED_*`) or a server/dev proxy route if needed.
+  > **Secrets handling:** Account API keys and static fallback credentials are defined in `MeteredcaManager.kt` lines 24–29 (`API1_KEY`, `API2_KEY`) and lines 315–316 / 332–333 (`user`, `pass`). Do **not** commit raw keys into docs or public web bundles; inject via `.env.local` (`VITE_METERED_*`) or a server/dev proxy route if needed.
 - **Caching & Timeout Strategy (`MeteredcaManager.kt:34-36, 195-232`):**
   - Cache TTL: **`12 hours`** (`43_200_000 ms`), stored alongside `appName` and `timestampMs`.
   - Preload on app startup and on incoming call notification.
-  - Per-HTTP fetch timeout: `4 s`; call-path wait cap: **`2.5 s`** â€” if slower or failing, use stale cache (if compatible with quota), else static fallback servers:
+  - Per-HTTP fetch timeout: `4 s`; call-path wait cap: **`2.5 s`** — if slower or failing, use stale cache (if compatible with quota), else static fallback servers:
     - STUN: `stun:stun.relay.metered.ca:80`
     - Account 2 (`lollo2`) static TURN/TURNS: `turn:global.relay.metered.ca:80`, `turn:global.relay.metered.ca:80?transport=tcp`, `turn:global.relay.metered.ca:443`, `turns:global.relay.metered.ca:443?transport=tcp`
     - Account 1 (`lollo1344`) static TURN/TURNS: `turn:standard.relay.metered.ca:80`, `turn:standard.relay.metered.ca:80?transport=tcp`, `turn:standard.relay.metered.ca:443`, `turns:standard.relay.metered.ca:443?transport=tcp`
-- **Browser note:** `MeteredcaManager.kt` parses `obj.getJSONArray("urls")`; note some TURN responses may return `urls` as a single string or array â€” handle both `Array.isArray(obj.urls) ? obj.urls : [obj.urls]` in TypeScript.
+- **Browser note:** `MeteredcaManager.kt` parses `obj.getJSONArray("urls")`; note some TURN responses may return `urls` as a single string or array — handle both `Array.isArray(obj.urls) ? obj.urls : [obj.urls]` in TypeScript.
 
 ---
 
 ## 5. AI Image Generation (`AIDialogHelper.kt`, `AIImageHelper.kt`) & Other External APIs
 
-> **Important finding:** There is **NO conversational AI / LLM text assistant** in `AIDialogHelper.kt` or elsewhere in the Android codebase. `AIDialogHelper.kt` and `AIImageHelper.kt` implement **AI Image Generation** (for chat/home backgrounds and avatars) via **Pollinations AI** + optional Italianâ†’English prompt translation via **MyMemory**.
+> **Important finding:** There is **NO conversational AI / LLM text assistant** in `AIDialogHelper.kt` or elsewhere in the Android codebase. `AIDialogHelper.kt` and `AIImageHelper.kt` implement **AI Image Generation** (for chat/home backgrounds and avatars) via **Pollinations AI** + optional Italian→English prompt translation via **MyMemory**.
 
 ### 5.1 Image Generation Pipeline (`AIImageHelper.kt:31-150`)
-1. **ITâ†’EN Auto-Translation (only when UI locale is `"it"`):**
+1. **IT→EN Auto-Translation (only when UI locale is `"it"`):**
    ```http
    GET https://api.mymemory.translated.net/get?q=<encodeURIComponent(prompt)>&langpair=it|en
    ```
@@ -560,9 +560,9 @@ Inner decrypted JSON (`WebRtcSignal`):
 
 ### 5.3 Pollinations Account Verification & Quota Endpoints (`AIDialogHelper.kt:456-554`)
 All use `Authorization: Bearer <pollinations_api_key>`:
-- `GET https://gen.pollinations.ai/account/profile` â†’ `{ name?, githubUsername?, image? }`
-- `GET https://gen.pollinations.ai/account/balance` â†’ `{ allowance?, pack?, total? }` **or** `{ balance? }`
-- `GET https://gen.pollinations.ai/account/key/usage` â†’ `{ usage: Array<{ cost_usd?: number }> }` (summed for total cost + request count)
+- `GET https://gen.pollinations.ai/account/profile` → `{ name?, githubUsername?, image? }`
+- `GET https://gen.pollinations.ai/account/balance` → `{ allowance?, pack?, total? }` **or** `{ balance? }`
+- `GET https://gen.pollinations.ai/account/key/usage` → `{ usage: Array<{ cost_usd?: number }> }` (summed for total cost + request count)
 
 ### 5.4 Built-In AI Style Preset Prompts (`AIDialogHelper.kt:68-79`)
 | Preset ID | Prompt |

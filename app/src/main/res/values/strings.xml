@@ -1104,4 +1104,27 @@
     <string name="e2ee_server_mismatch_msg">The encryption identity stored on the server is different from this device (for example after reinstalling or logging in from another device/Web).\n\nDo you want to publish this device\'s keys to the server and renegotiate your chats?</string>
     <string name="e2ee_server_mismatch_use_this_device">Use this device\'s keys</string>
     <string name="e2ee_server_mismatch_resolved">Server updated with this device\'s keys and chat realignment started.</string>
+    <string name="sec_linked_devices_title">Linked Devices</string>
+    <string name="sec_linked_devices_desc">Use Android &amp; Web simultaneously, approve QR logins, or revoke devices.</string>
+    <string name="linked_devices_title">Linked Devices</string>
+    <string name="linked_devices_subtitle">All active devices linked to your account can send and receive end-to-end encrypted messages at the same time.</string>
+    <string name="linked_devices_scan_qr">Link Web Device (Scan QR)</string>
+    <string name="linked_devices_empty">No active devices found.</string>
+    <string name="linked_devices_badge_current">This device</string>
+    <string name="linked_devices_badge_primary">Primary</string>
+    <string name="linked_devices_badge_certified">Verified</string>
+    <string name="linked_devices_badge_uncertified">Pending</string>
+    <string name="linked_devices_online">Online</string>
+    <string name="linked_devices_approve">Approve</string>
+    <string name="linked_devices_revoke">Revoke</string>
+    <string name="linked_devices_revoke_confirm_title">Revoke device?</string>
+    <string name="linked_devices_revoke_confirm_msg">This device (%1$s) will be logged out immediately and removed from your active E2EE device list.</string>
+    <string name="linked_devices_revoked_ok">Device revoked.</string>
+    <string name="linked_devices_approved_ok">Device #%1$d linked and certified! Syncing recent history...</string>
+    <string name="linked_devices_approve_confirm_title">Link new device?</string>
+    <string name="linked_devices_approve_confirm_msg">Approve access for:\n• %1$s (%2$s)\n• Fingerprint: %3$s</string>
+    <string name="linked_devices_approve_btn">Approve &amp; Sync</string>
+    <string name="linked_devices_cert_ok">Device verified and history sync started.</string>
+    <string name="linked_devices_error_fmt">Error: %1$s</string>
+    <string name="linked_devices_only_primary">Only your primary device can approve and certify new devices.</string>
 </resources>

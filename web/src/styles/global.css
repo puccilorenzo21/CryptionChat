@@ -8,7 +8,9 @@ html, body, #root {
   margin: 0;
   padding: 0;
   width: 100%;
+  max-width: 100vw;
   height: 100%;
+  height: 100dvh;
   overflow: hidden;
   font-family: var(--font-sans);
   font-size: 14px;
@@ -396,7 +398,9 @@ a {
   position: relative;
   display: flex;
   width: 100%;
+  max-width: 100vw;
   height: 100%;
+  height: 100dvh;
   overflow: hidden;
   background: var(--color-background);
 }
@@ -1199,6 +1203,9 @@ button.grouped-row:hover {
 .composer-stack {
   position: relative;
   z-index: var(--z-sticky);
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
   padding: 6px 12px max(10px, env(safe-area-inset-bottom));
   display: flex;
   flex-direction: column;
@@ -1209,6 +1216,7 @@ button.grouped-row:hover {
   display: flex;
   align-items: center;
   gap: 10px;
+  min-width: 0;
   padding: 8px 12px;
   border-radius: var(--radius-md);
   background: var(--color-surface-container);
@@ -1219,10 +1227,15 @@ button.grouped-row:hover {
   display: flex;
   align-items: flex-end;
   gap: 8px;
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
 }
 .composer-pill {
   position: relative;
-  flex: 1;
+  flex: 1 1 0%;
+  min-width: 0;
+  max-width: 100%;
   display: flex;
   align-items: flex-end;
   gap: 4px;
@@ -1235,8 +1248,21 @@ button.grouped-row:hover {
   -webkit-backdrop-filter: blur(var(--cc-surface-blur));
   box-shadow: var(--shadow-sm);
 }
+.composer-pill > .icon-btn {
+  flex-shrink: 0;
+}
+.composer-emoji-popover {
+  position: absolute;
+  bottom: 100%;
+  left: 0;
+  margin-bottom: 8px;
+  z-index: 45;
+  max-width: calc(100vw - 16px);
+}
 .composer-textarea {
-  flex: 1;
+  flex: 1 1 0%;
+  min-width: 0;
+  width: 0;
   max-height: 136px;
   min-height: 36px;
   padding: 8px 6px;
@@ -1245,6 +1271,11 @@ button.grouped-row:hover {
   background: transparent;
   resize: none;
   line-height: 1.4;
+}
+.composer-textarea:disabled {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
 }
 .composer-fab {
   width: 48px;
@@ -1263,12 +1294,14 @@ button.grouped-row:hover {
   color: var(--color-on-secondary-container);
 }
 .recording-pill {
-  flex: 1;
+  flex: 1 1 0%;
+  min-width: 0;
+  max-width: 100%;
   display: flex;
   align-items: center;
-  gap: 10px;
+  gap: 8px;
   min-height: 48px;
-  padding: 6px 12px;
+  padding: 6px 10px;
   border-radius: var(--radius-sheet);
   background: var(--color-surface-container);
   border: 1px solid var(--color-error);
@@ -1822,13 +1855,78 @@ button.grouped-row:hover {
 @media (max-width: 767px) {
   .sidebar {
     width: 100%;
+    height: 100%;
+    height: 100dvh;
     border-right: none;
   }
   .main-stage {
     position: fixed;
-    inset: 0;
+    top: 0;
+    left: 0;
+    right: 0;
+    bottom: 0;
     z-index: var(--z-drawer);
     width: 100%;
+    max-width: 100vw;
+    height: 100%;
+    height: 100dvh;
+    overflow: hidden;
+  }
+  .chat-topbar {
+    padding: 6px 6px;
+    gap: 4px;
+    width: 100%;
+    max-width: 100vw;
+  }
+  .chat-topbar-info {
+    gap: 8px;
+    padding: 4px;
+  }
+  .chat-topbar-name {
+    font-size: 15px;
+  }
+  .composer-stack {
+    padding: 6px 8px max(8px, env(safe-area-inset-bottom));
+  }
+  .composer-row {
+    gap: 6px;
+  }
+  .composer-pill {
+    min-height: 44px;
+    padding: 3px 4px;
+    gap: 2px;
+  }
+  .composer-textarea {
+    font-size: 16px;
+    padding: 8px 4px;
+  }
+  .composer-fab {
+    width: 44px;
+    height: 44px;
+  }
+  .recording-pill {
+    min-height: 44px;
+    gap: 6px;
+    padding: 4px 8px;
+  }
+  .composer-emoji-popover {
+    position: fixed;
+    left: 8px;
+    right: 8px;
+    bottom: calc(64px + env(safe-area-inset-bottom));
+    margin-bottom: 0;
+    display: flex;
+    justify-content: center;
+  }
+  .composer-emoji-popover .emoji-picker {
+    width: 100%;
+    max-width: 100%;
+  }
+  .composer-secondary-action {
+    display: none;
+  }
+  .popover-menu {
+    max-width: calc(100vw - 16px);
   }
   .app-shell.no-active-chat .main-stage {
     display: none;
@@ -1838,6 +1936,7 @@ button.grouped-row:hover {
   }
   .side-drawer {
     width: 100%;
+    height: 100dvh;
   }
   .modal-backdrop {
     align-items: flex-end;
@@ -1846,7 +1945,7 @@ button.grouped-row:hover {
   .modal-card {
     border-radius: var(--radius-sheet) var(--radius-sheet) 0 0;
     max-width: 100% !important;
-    max-height: 92vh;
+    max-height: 92dvh;
   }
   .modal-handle {
     display: block;
@@ -1862,4 +1961,190 @@ button.grouped-row:hover {
 
 @media (min-width: 768px) {
   .mobile-only { display: none !important; }
+}
+
+/* ==========================================
+   Emoji Picker, Swipe-Reply, Glass Preview & Multi-Device UI
+   ========================================== */
+.emoji-picker {
+  width: 300px;
+  max-width: min(92vw, 320px);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px;
+  border-radius: 16px;
+  background: var(--color-surface-container);
+  border: 1px solid var(--color-outline-variant);
+  box-shadow: var(--shadow-lg);
+}
+.emoji-picker.compact {
+  width: 268px;
+}
+.emoji-picker-cats {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px;
+  border-bottom: 1px solid var(--color-outline-variant);
+  padding-bottom: 4px;
+}
+.emoji-picker-grid {
+  display: grid;
+  grid-template-columns: repeat(8, 1fr);
+  gap: 2px;
+  max-height: 210px;
+  overflow-y: auto;
+}
+.emoji-picker-cell {
+  width: 32px;
+  height: 32px;
+  border-radius: 8px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 19px;
+  transition: background var(--dur-fast);
+}
+.emoji-picker-cell:hover {
+  background: var(--cc-hover-overlay);
+}
+
+.msg-swipe-reply-hint {
+  position: absolute;
+  left: -28px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  border-radius: 50%;
+  background: var(--color-surface-container);
+  border: 1px solid var(--color-outline-variant);
+  color: var(--color-primary);
+  pointer-events: none;
+}
+
+.msg-bubble.outbox-failed {
+  border: 1px solid var(--color-error);
+}
+
+.rec-gesture-hint {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 4px 12px;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--color-on-surface-variant);
+}
+
+.glass-preview-stage {
+  position: relative;
+  border-radius: 16px;
+  overflow: hidden;
+  border: 1px solid var(--color-outline-variant);
+  background: radial-gradient(circle at 20% 20%, #3b82f6 0%, #6d28d9 48%, #0f172a 100%);
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.glass-preview-toolbar {
+  padding: 8px 12px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 12px;
+  font-weight: 700;
+  color: #fff;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.14);
+}
+.glass-preview-messages {
+  padding: 6px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.glass-preview-bubble {
+  max-width: 78%;
+  padding: 7px 11px;
+  border-radius: 14px;
+  font-size: 12px;
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
+}
+.glass-preview-bubble.in {
+  align-self: flex-start;
+  color: #e2e8f0;
+}
+.glass-preview-bubble.out {
+  align-self: flex-end;
+  color: #0b192c;
+}
+.glass-preview-input {
+  margin: 0 10px 10px;
+  padding: 7px 12px;
+  border-radius: 999px;
+  font-size: 12px;
+  color: #e2e8f0;
+  border: 1px solid rgba(255, 255, 255, 0.16);
+}
+
+.linked-device-card {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 10px 12px;
+  border-radius: 14px;
+  background: var(--color-surface-high);
+  border: 1px solid var(--color-outline-variant);
+}
+.linked-device-icon {
+  width: 36px;
+  height: 36px;
+  border-radius: 10px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--color-primary-container);
+  color: var(--color-on-primary-container);
+  flex-shrink: 0;
+}
+.device-badge-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  justify-content: center;
+}
+.chat-card-pending-badge {
+  font-size: 10.5px;
+  font-weight: 700;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--color-warning-container);
+  color: var(--color-on-warning-container);
+}
+.chat-card-pending-badge.failed {
+  background: var(--color-error-container);
+  color: var(--color-on-error-container);
+}
+.pwa-banner {
+  position: fixed;
+  bottom: 16px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: var(--z-modal);
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 10px 16px;
+  border-radius: 999px;
+  background: var(--color-primary-container);
+  color: var(--color-on-primary-container);
+  border: 1px solid var(--color-primary);
+  box-shadow: var(--shadow-lg);
+  font-size: 13px;
+  font-weight: 600;
 }

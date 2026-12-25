@@ -28,5 +28,7 @@ data class LocalMessageEntity(
     val audioDuration: Int?,
     val reactionsJson: String?,
     val isViewOnce: Boolean,
-    val isViewedByMe: Boolean
+    val isViewedByMe: Boolean,
+    val senderDeviceNum: Int = 1,
+    val clientMsgId: String? = null
 )

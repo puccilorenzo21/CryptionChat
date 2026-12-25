@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { Camera, RefreshCw } from 'lucide-react';
 import { Modal } from './Modal';
+import { useI18n } from './i18n';
 
 interface CameraCaptureModalProps {
   open: boolean;
@@ -13,8 +14,9 @@ export const CameraCaptureModal: React.FC<CameraCaptureModalProps> = ({
   open,
   onClose,
   onCapture,
-  title = 'Camera',
+  title,
 }) => {
+  const { l } = useI18n();
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
   const [facing, setFacing] = useState<'user' | 'environment'>('environment');
@@ -35,7 +37,7 @@ export const CameraCaptureModal: React.FC<CameraCaptureModalProps> = ({
         if (videoRef.current) videoRef.current.srcObject = stream;
       })
       .catch((err) => {
-        if (active) setError(err instanceof Error ? err.message : 'Camera permission denied');
+        if (active) setError(err instanceof Error ? err.message : l('Camera permission denied', 'Permesso fotocamera negato'));
       });
 
     return () => {
@@ -43,7 +45,7 @@ export const CameraCaptureModal: React.FC<CameraCaptureModalProps> = ({
       streamRef.current?.getTracks().forEach((t) => t.stop());
       streamRef.current = null;
     };
-  }, [open, facing]);
+  }, [open, facing, l]);
 
   const handleSnap = () => {
     const video = videoRef.current;
@@ -70,7 +72,7 @@ export const CameraCaptureModal: React.FC<CameraCaptureModalProps> = ({
     <Modal
       open={open}
       onClose={onClose}
-      title={title}
+      title={title ?? l('Camera', 'Fotocamera')}
       size="md"
       footer={
         <>
@@ -79,10 +81,10 @@ export const CameraCaptureModal: React.FC<CameraCaptureModalProps> = ({
             className="btn btn-secondary"
             onClick={() => setFacing((f) => (f === 'user' ? 'environment' : 'user'))}
           >
-            <RefreshCw size={16} /> Flip
+            <RefreshCw size={16} /> {l('Flip', 'Gira')}
           </button>
           <button type="button" className="btn btn-primary" onClick={handleSnap} disabled={!!error}>
-            <Camera size={16} /> Capture
+            <Camera size={16} /> {l('Capture', 'Scatta')}
           </button>
         </>
       }

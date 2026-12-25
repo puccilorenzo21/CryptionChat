@@ -57,7 +57,9 @@ data class PendingMessage(
     val seqId: Long = 0L,
     val createdAtMs: Long = System.currentTimeMillis(),
     val deliveryState: Int = PendingMessageManager.STATE_QUEUED,
-    val sentAtMonotonicMs: Long = 0L
+    val sentAtMonotonicMs: Long = 0L,
+    val envelopesJson: String? = null,
+    val expectedDevices: String? = null
 )
 
 data class PendingGroupPreview(
@@ -88,7 +90,9 @@ object PendingMessageManager {
             encryptedMessage: String,
             fileKeyHex: String?,
             fileIvHex: String?,
-            e2eeVersion: Int
+            e2eeVersion: Int,
+            envelopesJson: String? = null,
+            expectedDevices: String? = null
         )
         fun updateMediaPrepared(
             tempId: String,
@@ -134,14 +138,18 @@ object PendingMessageManager {
             encryptedMessage: String,
             fileKeyHex: String?,
             fileIvHex: String?,
-            e2eeVersion: Int
+            e2eeVersion: Int,
+            envelopesJson: String?,
+            expectedDevices: String?
         ) {
             val cur = map[tempId] ?: return
             map[tempId] = cur.copy(
                 encryptedMessage = encryptedMessage,
                 fileKeyHex = fileKeyHex ?: cur.fileKeyHex,
                 fileIvHex = fileIvHex ?: cur.fileIvHex,
-                e2eeVersion = e2eeVersion
+                e2eeVersion = e2eeVersion,
+                envelopesJson = envelopesJson,
+                expectedDevices = expectedDevices
             )
         }
 
@@ -229,7 +237,9 @@ object PendingMessageManager {
                         fileIvHex = e.fileIvHex,
                         seqId = e.seqId,
                         createdAtMs = e.createdAtMs,
-                        deliveryState = STATE_QUEUED
+                        deliveryState = STATE_QUEUED,
+                        envelopesJson = e.envelopesJson,
+                        expectedDevices = e.expectedDevices
                     )
                 }
             } catch (e: Exception) {
@@ -268,7 +278,9 @@ object PendingMessageManager {
                     e2eeVersion = message.e2eeVersion,
                     fileKeyHex = message.fileKeyHex,
                     fileIvHex = message.fileIvHex,
-                    createdAtMs = message.createdAtMs
+                    createdAtMs = message.createdAtMs,
+                    envelopesJson = message.envelopesJson,
+                    expectedDevices = message.expectedDevices
                 )
                 dao().insertOrReplaceSync(entity)
             } catch (e: Exception) {
@@ -282,10 +294,12 @@ object PendingMessageManager {
             encryptedMessage: String,
             fileKeyHex: String?,
             fileIvHex: String?,
-            e2eeVersion: Int
+            e2eeVersion: Int,
+            envelopesJson: String?,
+            expectedDevices: String?
         ) {
             try {
-                dao().updateEncryptionSync(tempId, encryptedMessage, fileKeyHex, fileIvHex, e2eeVersion)
+                dao().updateEncryptionSync(tempId, encryptedMessage, fileKeyHex, fileIvHex, e2eeVersion, envelopesJson, expectedDevices)
             } catch (e: Exception) {
                 safeLogE("Errore aggiornamento cifratura outbox", e)
             }
@@ -526,7 +540,9 @@ object PendingMessageManager {
         encryptedMessage: String,
         fileKeyHex: String? = null,
         fileIvHex: String? = null,
-        e2eeVersion: Int? = null
+        e2eeVersion: Int? = null,
+        envelopesJson: String? = null,
+        expectedDevices: String? = null
     ): Boolean {
         var groupIdToNotify = -1
         var effectiveVersion = 2
@@ -539,7 +555,9 @@ object PendingMessageManager {
                 encryptedMessage = encryptedMessage,
                 fileKeyHex = fileKeyHex ?: cur.fileKeyHex,
                 fileIvHex = fileIvHex ?: cur.fileIvHex,
-                e2eeVersion = effectiveVersion
+                e2eeVersion = effectiveVersion,
+                envelopesJson = envelopesJson,
+                expectedDevices = expectedDevices
             )
             pendingMessages[idx] = next
             groupIdToNotify = cur.groupId
@@ -550,13 +568,34 @@ object PendingMessageManager {
         groupRetryAfterMs.remove(groupIdToNotify)
         val currentBackend = storage
         if (currentBackend is InMemoryOutboxBackend) {
-            currentBackend.updateEncryption(tempId, encryptedMessage, fileKeyHex, fileIvHex, effectiveVersion)
+            currentBackend.updateEncryption(tempId, encryptedMessage, fileKeyHex, fileIvHex, effectiveVersion, envelopesJson, expectedDevices)
         } else {
             pendingScope.launch {
-                currentBackend.updateEncryption(tempId, encryptedMessage, fileKeyHex, fileIvHex, effectiveVersion)
+                currentBackend.updateEncryption(tempId, encryptedMessage, fileKeyHex, fileIvHex, effectiveVersion, envelopesJson, expectedDevices)
             }
         }
         return true
+    }
+
+    fun clearMessageEncryption(tempId: String) {
+        synchronized(pendingMessages) {
+            val idx = pendingMessages.indexOfFirst { it.tempId == tempId }
+            if (idx != -1) {
+                pendingMessages[idx] = pendingMessages[idx].copy(
+                    encryptedMessage = "",
+                    envelopesJson = null,
+                    expectedDevices = null
+                )
+            }
+        }
+        val currentBackend = storage
+        if (currentBackend is InMemoryOutboxBackend) {
+            currentBackend.updateEncryption(tempId, "", null, null, 2, null, null)
+        } else {
+            pendingScope.launch {
+                currentBackend.updateEncryption(tempId, "", null, null, 2, null, null)
+            }
+        }
     }
 
     fun markMediaPrepared(
@@ -677,9 +716,10 @@ object PendingMessageManager {
                 }
 
                 val matchedServerMsg = serverMessages.lastOrNull { sm ->
-                    sm.userId == pm.userId &&
-                        pm.encryptedMessage.isNotBlank() &&
-                        sm.message == pm.encryptedMessage
+                    (!sm.clientMsgId.isNullOrBlank() && sm.clientMsgId == pm.tempId) ||
+                        (sm.userId == pm.userId &&
+                            pm.encryptedMessage.isNotBlank() &&
+                            sm.message == pm.encryptedMessage)
                 }
                 val isCoveredByFetch = pm.sentAtMonotonicMs in 1..fetchStartedMonotonicMs
                 val isExpired = (nowMono - pm.sentAtMonotonicMs) >= SENT_AWAITING_SYNC_TTL_MS
@@ -975,12 +1015,23 @@ object PendingMessageManager {
             val peerId = resolvePrivatePeerIdLocal(prefs, item)
             if (peerId <= 0) return false
             val msgSid = DoubleRatchetHelper.extractSessionId(item.encryptedMessage) ?: return false
-            val activeSid = DoubleRatchetHelper.getSessionMeta(DoubleRatchetHelper.pairwiseSessionKey(peerId))?.sessionId
-            activeSid == null || activeSid != msgSid
+            val candidateKeys = buildList {
+                if (!item.expectedDevices.isNullOrBlank()) {
+                    for (pair in item.expectedDevices.split(",")) {
+                        val parts = pair.trim().split(":")
+                        val uid = parts.getOrNull(0)?.toIntOrNull() ?: continue
+                        val dev = parts.getOrNull(1)?.toIntOrNull() ?: 1
+                        if (uid == peerId) add(DoubleRatchetHelper.pairwiseSessionKey(uid, dev))
+                    }
+                }
+                add(DoubleRatchetHelper.pairwiseSessionKey(peerId, 1))
+            }.distinct()
+            candidateKeys.none { DoubleRatchetHelper.getSessionMeta(it)?.sessionId == msgSid }
         } else {
-            if (!item.encryptedMessage.startsWith(SenderKeyHelper.SK_PREFIX)) return false
+            if (!SenderKeyHelper.isSkPayload(item.encryptedMessage)) return false
             val hdr = SenderKeyHelper.parseEnvelopeHeader(item.encryptedMessage) ?: return false
-            val activeChainId = SenderKeyHelper.getMySenderKeyChainId(item.groupId, item.userId)
+            val myDev = IdentityKeyManager.getMyDeviceNum(appCtx, item.userId)
+            val activeChainId = SenderKeyHelper.getMySenderKeyChainId(item.groupId, item.userId, myDev)
             activeChainId == null || activeChainId != hdr.chainId
         }
     }
@@ -1055,19 +1106,20 @@ object PendingMessageManager {
                     return EncryptOutcome.BlockedByTofu
                 }
 
-                // Network negotiation OUTSIDE groupCryptoLock
-                if (!DoubleRatchetHelper.hasPairwiseSession(peerId) ||
-                    !IdentityKeyManager.isIdentityAllowedForSend(appCtx, peerId)
-                ) {
-                    E2eeSessionOrchestrator.syncDistributionsDetailed(appCtx, latestSnapshot.userId, 0)
-                    val pwRes = E2eeSessionOrchestrator.ensurePairwiseSessionSync(appCtx, latestSnapshot.userId, peerId)
-                    if (pwRes.keyChanged) {
-                        broadcastTofuKeyChanged(appCtx, peerId)
-                        return EncryptOutcome.BlockedByTofu
-                    }
-                    if (!pwRes.ready) {
-                        return EncryptOutcome.TransientFailure
-                    }
+                // Multi-device 1:1 fan-out OUTSIDE groupCryptoLock
+                E2eeSessionOrchestrator.syncDistributionsDetailed(appCtx, latestSnapshot.userId, 0)
+                val fanOut = E2eeSessionOrchestrator.encryptPrivateFanOutSync(
+                    context = appCtx,
+                    myUserId = latestSnapshot.userId,
+                    peerUserId = peerId,
+                    plaintext = payloadToEncrypt
+                )
+                if (fanOut.blockedPeers.isNotEmpty()) {
+                    broadcastTofuKeyChanged(appCtx, fanOut.blockedPeers.first())
+                    return EncryptOutcome.BlockedByTofu
+                }
+                if (!fanOut.ready) {
+                    return EncryptOutcome.TransientFailure
                 }
 
                 return withGroupCryptoLock(latestSnapshot.groupId) {
@@ -1076,21 +1128,22 @@ object PendingMessageManager {
                     if (latest.encryptedMessage.isNotBlank() && !staleNow) {
                         return@withGroupCryptoLock EncryptOutcome.Ready(latest)
                     }
-                    if (!IdentityKeyManager.isIdentityAllowedForSend(appCtx, peerId)) {
-                        broadcastTofuKeyChanged(appCtx, peerId)
-                        return@withGroupCryptoLock EncryptOutcome.BlockedByTofu
-                    }
-                    val encrypted = DoubleRatchetHelper.encryptMessage(
-                        DoubleRatchetHelper.pairwiseSessionKey(peerId),
-                        payloadToEncrypt
-                    ) ?: return@withGroupCryptoLock EncryptOutcome.TransientFailure
-
-                    markMessageEncrypted(latest.tempId, encrypted, fKeyHex, fIvHex, 2)
-                    val updated = getPendingMessageByTempId(latest.tempId) ?: latest.copy(
-                        encryptedMessage = encrypted,
+                    markMessageEncrypted(
+                        tempId = latest.tempId,
+                        encryptedMessage = fanOut.primaryEnvelope,
                         fileKeyHex = fKeyHex,
                         fileIvHex = fIvHex,
-                        e2eeVersion = 2
+                        e2eeVersion = 2,
+                        envelopesJson = fanOut.envelopesJson,
+                        expectedDevices = fanOut.expectedDevices
+                    )
+                    val updated = getPendingMessageByTempId(latest.tempId) ?: latest.copy(
+                        encryptedMessage = fanOut.primaryEnvelope,
+                        fileKeyHex = fKeyHex,
+                        fileIvHex = fIvHex,
+                        e2eeVersion = 2,
+                        envelopesJson = fanOut.envelopesJson,
+                        expectedDevices = fanOut.expectedDevices
                     )
                     EncryptOutcome.Ready(updated)
                 }
@@ -1144,10 +1197,12 @@ object PendingMessageManager {
                     if (latest.encryptedMessage.isNotBlank() && !staleNow) {
                         return@withGroupCryptoLock EncryptOutcome.Ready(latest)
                     }
+                    val myDev = IdentityKeyManager.getMyDeviceNum(appCtx, latest.userId)
                     val encrypted = SenderKeyHelper.encryptGroupMessage(
                         latest.groupId,
                         latest.userId,
-                        payloadToEncrypt
+                        payloadToEncrypt,
+                        myDev
                     ) ?: return@withGroupCryptoLock EncryptOutcome.TransientFailure
 
                     markMessageEncrypted(latest.tempId, encrypted, fKeyHex, fIvHex, 2)
@@ -1234,31 +1289,51 @@ object PendingMessageManager {
         }
     }
 
-    private fun executeSendTextWithFastSocketRecovery(msg: PendingMessage): Boolean {
+    private fun executeSendTextWithFastSocketRecovery(context: Context?, msg: PendingMessage): Pair<Boolean, Boolean> {
         val safeReplyId = msg.replyToMessageId?.takeIf { it > 0 }
-        for (attempt in 1..2) {
+        var currentMsg = msg
+        var conflictRetries = 0
+        for (attempt in 1..4) {
             try {
                 val response = ApiClient.instance.sendMessage(
-                    userId = msg.userId,
-                    groupId = msg.groupId,
-                    encryptedMessage = msg.encryptedMessage,
+                    userId = currentMsg.userId,
+                    groupId = currentMsg.groupId,
+                    encryptedMessage = currentMsg.encryptedMessage,
                     replyToMessageId = safeReplyId,
-                    isViewOnce = msg.isViewOnce,
-                    mentionedUsersJson = msg.mentionedUsersJson
+                    isViewOnce = currentMsg.isViewOnce,
+                    mentionedUsersJson = currentMsg.mentionedUsersJson,
+                    envelopesJson = currentMsg.envelopesJson,
+                    clientMsgId = currentMsg.tempId,
+                    expectedDevices = currentMsg.expectedDevices
                 ).execute()
-                return response.isSuccessful && response.body()?.status == "success"
+                if (response.isSuccessful && response.body()?.status == "success") {
+                    return true to false
+                }
+                if (response.code() == 409 && currentMsg.isPrivateChat && currentMsg.e2eeVersion >= 2 && conflictRetries < 2) {
+                    conflictRetries++
+                    clearMessageEncryption(currentMsg.tempId)
+                    val reEnc = ensureItemEncryptedSync(context, currentMsg.copy(encryptedMessage = "", envelopesJson = null, expectedDevices = null))
+                    when (reEnc) {
+                        is EncryptOutcome.Ready -> {
+                            currentMsg = reEnc.message
+                            continue
+                        }
+                        is EncryptOutcome.BlockedByTofu -> return false to true
+                        is EncryptOutcome.TransientFailure -> return false to false
+                    }
+                }
+                return false to false
             } catch (e: Exception) {
                 val isStaleSocketError = (e is SocketException || e is EOFException)
                 if (attempt == 1 && isStaleSocketError && isNetworkCurrentlyConnected()) {
-                    // Socket HTTP/1.1 keep-alive morto dopo cambio cella/NAT: riprova subito su nuovo socket
                     try { Thread.sleep(120L) } catch (_: InterruptedException) {}
                     continue
                 }
-                safeLogE("Eccezione durante invio messaggio ${msg.tempId}", e)
-                return false
+                safeLogE("Eccezione durante invio messaggio ${currentMsg.tempId}", e)
+                return false to false
             }
         }
-        return false
+        return false to false
     }
 
     /**
@@ -1393,7 +1468,9 @@ object PendingMessageManager {
                                         is EncryptOutcome.Ready -> {
                                             val readyMsg = encOutcome.message
                                             if (readyMsg.isTextOnly) {
-                                                sentOk = executeSendTextWithFastSocketRecovery(readyMsg)
+                                                val (ok, tofuBlocked) = executeSendTextWithFastSocketRecovery(context, readyMsg)
+                                                sentOk = ok
+                                                if (tofuBlocked) blockedByTofu = true
                                                 if (sentOk) {
                                                     markMessageSentAwaitingSync(readyMsg.tempId)
                                                     groupSentAny = true
@@ -1415,6 +1492,10 @@ object PendingMessageManager {
                                                         }
                                                         BackgroundUploadManager.UploadOutcome.CANCELLED_OR_MISSING -> {
                                                             cancelledByUser = true
+                                                        }
+                                                        BackgroundUploadManager.UploadOutcome.DEVICES_CHANGED -> {
+                                                            clearMessageEncryption(readyMsg.tempId)
+                                                            sentOk = false
                                                         }
                                                         BackgroundUploadManager.UploadOutcome.RETRY_LATER -> {
                                                             sentOk = false

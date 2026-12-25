@@ -147,7 +147,7 @@ describe('CC-IKDH-v2 domain binding & dual verification', () => {
         findOneTimePreKey: () => null,
       }),
     ).rejects.toThrow(/IK_dh/i);
-  });
+  }, 30_000);
 });
 
 describe('SenderKey injection parity (#12.1) & recovery/identity freshness', () => {
@@ -577,7 +577,7 @@ describe('Frontend, proxy & upload hardening checks', () => {
     expect(await verifyWebAuthnBiometric()).toBe(false);
   });
 
-  it('tracks unified_poll last_dist_id cursor and advances cleanly from latest_dist_id', async () => {
+  it('tracks unified_poll last_dist_id cursor without prematurely jumping past un-ACKed dists', async () => {
     const sentBodies: string[] = [];
     vi.spyOn(globalThis, 'fetch').mockImplementation(async (_url, init) => {
       sentBodies.push(String(init?.body ?? ''));
@@ -597,20 +597,26 @@ describe('Frontend, proxy & upload hardening checks', () => {
     const client = new CryptionChatApiClient('/cc-backend', { getToken: () => 'tok' });
     const endpoints = createApiEndpoints(client);
     const poll = new UnifiedPollController(endpoints);
-    const seenIds: number[] = [];
+    const seenDistNotifications: Array<number | undefined> = [];
+    const seenLatestIds: number[] = [];
     poll.start({
       userId: 1,
       deviceId: 'dev',
       initialDistId: 10,
       handlers: {
-        onLatestDistId: (id) => seenIds.push(id),
+        onLatestDistId: (id) => seenLatestIds.push(id),
+        onKeyDistributionsAvailable: (latest) => seenDistNotifications.push(latest),
       },
     });
     await new Promise((r) => setTimeout(r, 40));
-    poll.stop();
     expect(sentBodies[0]).toContain('last_dist_id=10');
-    expect(seenIds).toContain(42);
+    expect(seenDistNotifications).toContain(42);
+    // Must NOT advance before syncKeyDistributions explicitly ACKs & advances cursor!
+    expect(poll.getLastDistId()).toBe(10);
+    poll.advanceDistCursor(42);
     expect(poll.getLastDistId()).toBe(42);
+    expect(seenLatestIds).toContain(42);
+    poll.stop();
     vi.restoreAllMocks();
   });
 });

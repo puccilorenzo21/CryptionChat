@@ -15,6 +15,8 @@ interface ProfileModalProps {
   avatarUrl: string | null;
   myFingerprintHex?: string | null;
   uploadProgress?: number | null;
+  deviceNum?: number;
+  isPrimary?: boolean;
   onUploadAvatar: (file: File) => void;
   onRemoveAvatar: () => void;
   onOpenAiAvatar: () => void;
@@ -32,6 +34,8 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
   avatarUrl,
   myFingerprintHex,
   uploadProgress = null,
+  deviceNum,
+  isPrimary,
   onUploadAvatar,
   onRemoveAvatar,
   onOpenAiAvatar,
@@ -45,7 +49,7 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
   const [qrDataUrl, setQrDataUrl] = useState<string | null>(null);
   const [msg, setMsg] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
   const fileRef = useRef<HTMLInputElement | null>(null);
-  const { t } = useI18n();
+  const { t, l } = useI18n();
 
   useEffect(() => {
     setNewUsername(username);
@@ -85,15 +89,15 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
     e.preventDefault();
     setMsg(null);
     if (newUsername.trim().length < 3) {
-      setMsg({ kind: 'err', text: 'Username must be at least 3 characters.' });
+      setMsg({ kind: 'err', text: l('Username must be at least 3 characters.', 'L’username deve avere almeno 3 caratteri.') });
       return;
     }
     const res = await onChangeUsername(newUsername.trim(), password);
     if (res.ok) {
-      setMsg({ kind: 'ok', text: 'Username updated!' });
+      setMsg({ kind: 'ok', text: l('Username updated!', 'Username aggiornato!') });
       setPassword('');
     } else {
-      setMsg({ kind: 'err', text: res.error || 'Update failed' });
+      setMsg({ kind: 'err', text: res.error || l('Update failed', 'Aggiornamento fallito') });
     }
   };
 
@@ -104,6 +108,11 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
           <Avatar name={username} url={avatarUrl} size={96} uploadProgress={uploadProgress} />
           <div style={{ fontSize: 18, fontWeight: 700 }}>{username}</div>
           {email && <div style={{ fontSize: 12, color: 'var(--color-on-surface-variant)' }}>{email}</div>}
+          {deviceNum !== undefined && (
+            <span className="badge badge-verified">
+              {l('Device', 'Dispositivo')} #{deviceNum} {isPrimary ? `(${l('Primary', 'Principale')})` : `(${l('Linked', 'Collegato')})`}
+            </span>
+          )}
           <div className="flex gap-2" style={{ marginTop: 4 }}>
             <input
               ref={fileRef}
@@ -117,19 +126,19 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
               }}
             />
             <button type="button" className="btn btn-secondary btn-sm" onClick={() => fileRef.current?.click()}>
-              <Camera size={14} /> Upload
+              <Camera size={14} /> {l('Upload', 'Carica')}
             </button>
             <button type="button" className="btn btn-tonal btn-sm" onClick={() => { onClose(); onOpenAiAvatar(); }}>
-              <Sparkles size={14} /> AI Avatar
+              <Sparkles size={14} /> {l('AI Avatar', 'Avatar AI')}
             </button>
-            <button type="button" className="btn btn-danger btn-sm" onClick={onRemoveAvatar}>
+            <button type="button" className="btn btn-danger btn-sm" onClick={onRemoveAvatar} title={l('Remove avatar', 'Rimuovi foto')}>
               <Trash2 size={14} />
             </button>
           </div>
         </div>
 
         <div className="section-card flex-col gap-2" style={{ marginBottom: 0 }}>
-          <label className="field-label">Local Note / Bio (stored locally on this device)</label>
+          <label className="field-label">{l('Local Note / Bio (stored encrypted on this device)', 'Nota locale / Bio (salvata cifrata su questo dispositivo)')}</label>
           <input
             type="text"
             className="input"
@@ -139,18 +148,18 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
               setBioDraft(nextBio);
               void saveUserBio(nextBio).catch(() => undefined);
             }}
-            placeholder="Optional personal note..."
+            placeholder={l('Optional personal note...', 'Nota personale opzionale...')}
           />
         </div>
 
         <form onSubmit={submitUsername} className="section-card flex-col gap-2" style={{ marginBottom: 0 }}>
-          <div className="field-label">Change Username</div>
+          <div className="field-label">{l('Change Username', 'Cambia Username')}</div>
           <input
             type="text"
             className="input"
             value={newUsername}
             onChange={(e) => setNewUsername(e.target.value)}
-            placeholder="New username"
+            placeholder={l('New username', 'Nuovo username')}
             required
           />
           <input
@@ -158,7 +167,7 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
             className="input"
             value={password}
             onChange={(e) => setPassword(e.target.value)}
-            placeholder="Current password to confirm"
+            placeholder={l('Current password to confirm', 'Password attuale per confermare')}
             required
           />
           {msg && (
@@ -166,15 +175,15 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
               {msg.text}
             </div>
           )}
-          <button type="submit" className="btn btn-primary btn-sm">Update Username</button>
+          <button type="submit" className="btn btn-primary btn-sm">{l('Update Username', 'Aggiorna Username')}</button>
         </form>
 
         {myFingerprintHex && (
           <div className="section-card flex-col items-center gap-3" style={{ textAlign: 'center', marginBottom: 0 }}>
-            <div className="field-label">My Identity Verification QR (E2EE v2)</div>
+            <div className="field-label">{l('My Identity Verification QR (E2EE v2)', 'Il mio QR di verifica identità (E2EE v2)')}</div>
             {qrDataUrl && (
               <div style={{ padding: 10, borderRadius: 14, background: '#fff', display: 'inline-flex' }}>
-                <img src={qrDataUrl} alt="My Verification QR" style={{ width: 168, height: 168 }} />
+                <img src={qrDataUrl} alt={l('My Verification QR', 'Il mio QR di verifica')} style={{ width: 168, height: 168 }} />
               </div>
             )}
             <div className="mono" style={{ fontSize: 11.5, wordBreak: 'break-all', opacity: 0.85 }}>
@@ -188,7 +197,7 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
                 onCopy?.(myFingerprintHex);
               }}
             >
-              <Copy size={13} /> Copy Fingerprint
+              <Copy size={13} /> {l('Copy Fingerprint', 'Copia Impronta')}
             </button>
           </div>
         )}

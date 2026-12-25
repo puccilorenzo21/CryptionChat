@@ -429,6 +429,9 @@ class MainActivity : BaseActivity() {
         findViewById<View>(R.id.btn_set_biometric).setOnClickListener {
             showBiometricAuthDialog()
         }
+        findViewById<View>(R.id.btn_set_linked_devices)?.setOnClickListener {
+            showLinkedDevicesDialog()
+        }
         findViewById<View>(R.id.btn_set_notifications).setOnClickListener {
             showNotificationSettingsDialog()
         }
@@ -2437,7 +2440,7 @@ class MainActivity : BaseActivity() {
                     val isZk = prefs.getBoolean("is_zk_${group.id}", false)
                     val key = if (isZk) prefs.getString("zk_key_${group.id}", null) else prefs.getString("key_${group.id}", null)
                     val iv = if (isZk) prefs.getString("zk_iv_${group.id}", null) else prefs.getString("iv_${group.id}", null)
-                    val isE2eeV2Payload = group.lastMessage.startsWith(SenderKeyHelper.SK_PREFIX) ||
+                    val isE2eeV2Payload = SenderKeyHelper.isSkPayload(group.lastMessage) ||
                         group.lastMessage.startsWith(DoubleRatchetHelper.DR_PREFIX)
                     var decrypted = if ((key != null && iv != null) && !isE2eeV2Payload) {
                         EncryptionHelper.decrypt(group.lastMessage, key, iv)
@@ -2670,6 +2673,15 @@ class MainActivity : BaseActivity() {
     private fun handleScannedQrCode(scannedContent: String) {
         val trimmed = scannedContent.trim()
         val uri = Uri.parse(trimmed)
+        if (uri.scheme.equals("cryptionchat", ignoreCase = true) && uri.host.equals("link", ignoreCase = true)) {
+            val pairId = uri.getQueryParameter("pair")?.trim()
+            val fp = uri.getQueryParameter("fp")?.trim()
+            val label = uri.getQueryParameter("label")?.trim()
+            if (!pairId.isNullOrBlank()) {
+                handleScannedDeviceLinkQr(pairId, fp, label)
+                return
+            }
+        }
         val extractedCode = if (isAllowedDeepLinkUri(uri)) {
             uri.getQueryParameter("code")?.trim()
         } else if (INVITE_CODE_REGEX.matches(trimmed)) {
@@ -2682,6 +2694,248 @@ class MainActivity : BaseActivity() {
         } else {
             Toast.makeText(this, getString(R.string.qr_invalid_cryptionchat), Toast.LENGTH_LONG).show()
         }
+    }
+
+    private fun handleScannedDeviceLinkQr(pairId: String, expectedFp: String?, scannedLabel: String?) {
+        if (userId <= 0) return
+        if (!IdentityKeyManager.isMyDevicePrimary(this, userId)) {
+            Toast.makeText(this, getString(R.string.linked_devices_only_primary), Toast.LENGTH_LONG).show()
+            return
+        }
+        lifecycleScope.launch(Dispatchers.IO) {
+            val infoResp = try {
+                ApiClient.instance.linkDeviceInfo(pairId = pairId).execute()
+            } catch (_: Exception) {
+                null
+            }
+            val info = if (infoResp?.isSuccessful == true && infoResp.body()?.status == "success") {
+                infoResp.body()?.data
+            } else null
+
+            withContext(Dispatchers.Main) {
+                if (isFinishing || isDestroyed) return@withContext
+                if (info == null) {
+                    val errMsg = infoResp?.body()?.message ?: getString(R.string.error_network_short)
+                    Toast.makeText(this@MainActivity, getString(R.string.linked_devices_error_fmt, errMsg), Toast.LENGTH_LONG).show()
+                    return@withContext
+                }
+                val displayLabel = info.deviceLabel?.takeIf { it.isNotBlank() } ?: scannedLabel?.takeIf { it.isNotBlank() } ?: info.platform
+                val actualFp = E2eeSessionOrchestrator.computeShortKeyFingerprint(info.identitySignKey)
+                val expectedClean = expectedFp?.replace("[^0-9A-Fa-f]".toRegex(), "")?.uppercase().orEmpty()
+                val fullActualClean = DoubleRatchetHelper.sha256Hex(info.identitySignKey).uppercase()
+                if (expectedClean.isNotBlank() && !fullActualClean.startsWith(expectedClean)) {
+                    Toast.makeText(this@MainActivity, getString(R.string.linked_devices_error_fmt, "Fingerprint mismatch"), Toast.LENGTH_LONG).show()
+                    return@withContext
+                }
+                MaterialAlertDialogBuilder(this@MainActivity)
+                    .setTitle(getString(R.string.linked_devices_approve_confirm_title))
+                    .setMessage(getString(R.string.linked_devices_approve_confirm_msg, displayLabel, info.platform, actualFp))
+                    .setPositiveButton(getString(R.string.linked_devices_approve_btn)) { _, _ ->
+                        lifecycleScope.launch(Dispatchers.IO) {
+                            val (ok, devNum, err) = E2eeSessionOrchestrator.approveDeviceLinkSync(
+                                context = applicationContext,
+                                myUserId = userId,
+                                pairId = pairId,
+                                expectedFingerprint = expectedFp
+                            )
+                            withContext(Dispatchers.Main) {
+                                if (isFinishing || isDestroyed) return@withContext
+                                if (ok) {
+                                    Toast.makeText(this@MainActivity, getString(R.string.linked_devices_approved_ok, devNum), Toast.LENGTH_LONG).show()
+                                } else {
+                                    Toast.makeText(this@MainActivity, getString(R.string.linked_devices_error_fmt, err ?: ""), Toast.LENGTH_LONG).show()
+                                }
+                            }
+                        }
+                    }
+                    .setNegativeButton(getString(R.string.call_dialog_btn_cancel), null)
+                    .show()
+            }
+        }
+    }
+
+    private fun showLinkedDevicesDialog() {
+        if (isFinishing || isDestroyed || userId <= 0) return
+        val dialogView = LayoutInflater.from(this).inflate(R.layout.dialog_linked_devices, null)
+        val btnScanQr = dialogView.findViewById<MaterialButton>(R.id.btn_link_web_qr)
+        val progressBar = dialogView.findViewById<android.widget.ProgressBar>(R.id.progress_linked_devices)
+        val container = dialogView.findViewById<android.widget.LinearLayout>(R.id.container_linked_devices_list)
+        val tvEmpty = dialogView.findViewById<TextView>(R.id.tv_linked_devices_empty)
+
+        val dialog = MaterialAlertDialogBuilder(this)
+            .setTitle(getString(R.string.linked_devices_title))
+            .setView(dialogView)
+            .setNegativeButton(getString(R.string.action_close), null)
+            .create()
+
+        fun loadDevices() {
+            progressBar.visibility = View.VISIBLE
+            container.removeAllViews()
+            tvEmpty.visibility = View.GONE
+            lifecycleScope.launch(Dispatchers.IO) {
+                val resp = try {
+                    ApiClient.instance.listDevices().execute()
+                } catch (_: Exception) {
+                    null
+                }
+                val data = if (resp?.isSuccessful == true && resp.body()?.status == "success") resp.body()?.data else null
+                withContext(Dispatchers.Main) {
+                    if (isFinishing || isDestroyed || !dialog.isShowing) return@withContext
+                    progressBar.visibility = View.GONE
+                    val devices = data?.devices.orEmpty()
+                    if (devices.isEmpty()) {
+                        tvEmpty.visibility = View.VISIBLE
+                        return@withContext
+                    }
+                    val myDevNum = data?.myDeviceNum?.coerceAtLeast(1) ?: IdentityKeyManager.getMyDeviceNum(this@MainActivity, userId)
+                    IdentityKeyManager.setMyDeviceNum(this@MainActivity, userId, myDevNum)
+                    val me = devices.firstOrNull { it.isCurrent || it.deviceNum == myDevNum }
+                    val amPrimary = me?.isPrimary ?: IdentityKeyManager.isMyDevicePrimary(this@MainActivity, userId)
+                    IdentityKeyManager.setMyDevicePrimary(this@MainActivity, userId, amPrimary)
+                    if (me != null) {
+                        IdentityKeyManager.setMyDeviceCertified(this@MainActivity, userId, me.certified || me.isPrimary)
+                    }
+                    btnScanQr.isEnabled = amPrimary
+
+                    val density = resources.displayMetrics.density
+                    for (dev in devices) {
+                        val row = android.widget.LinearLayout(this@MainActivity).apply {
+                            orientation = android.widget.LinearLayout.HORIZONTAL
+                            gravity = android.view.Gravity.CENTER_VERTICAL
+                            val pad = (12 * density).toInt()
+                            setPadding(pad, pad, pad, pad)
+                        }
+                        val infoCol = android.widget.LinearLayout(this@MainActivity).apply {
+                            orientation = android.widget.LinearLayout.VERTICAL
+                            layoutParams = android.widget.LinearLayout.LayoutParams(0, android.widget.LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+                        }
+                        val title = "${dev.deviceLabel?.takeIf { it.isNotBlank() } ?: dev.platform.uppercase()} (#${dev.deviceNum})"
+                        val tvTitle = TextView(this@MainActivity).apply {
+                            text = title
+                            textSize = 14f
+                            setTypeface(typeface, android.graphics.Typeface.BOLD)
+                        }
+                        val badges = mutableListOf<String>()
+                        badges.add(dev.platform.uppercase())
+                        if (dev.isCurrent || dev.deviceNum == myDevNum) badges.add(getString(R.string.linked_devices_badge_current))
+                        if (dev.isPrimary) badges.add(getString(R.string.linked_devices_badge_primary))
+                        badges.add(
+                            if (dev.certified || dev.isPrimary) getString(R.string.linked_devices_badge_certified)
+                            else getString(R.string.linked_devices_badge_uncertified)
+                        )
+                        if (dev.isOnline) badges.add("● ${getString(R.string.linked_devices_online)}")
+                        else if (!dev.lastSeen.isNullOrBlank()) badges.add(dev.lastSeen)
+
+                        val tvSub = TextView(this@MainActivity).apply {
+                            text = badges.joinToString(" • ")
+                            textSize = 12f
+                        }
+                        infoCol.addView(tvTitle)
+                        infoCol.addView(tvSub)
+                        row.addView(infoCol)
+
+                        val actionsCol = android.widget.LinearLayout(this@MainActivity).apply {
+                            orientation = android.widget.LinearLayout.HORIZONTAL
+                            gravity = android.view.Gravity.END or android.view.Gravity.CENTER_VERTICAL
+                        }
+                        if (amPrimary && !dev.certified && !dev.isPrimary &&
+                            !dev.identitySignKey.isNullOrBlank() && !dev.identityDhKey.isNullOrBlank()
+                        ) {
+                            val btnApprove = MaterialButton(
+                                this@MainActivity,
+                                null,
+                                com.google.android.material.R.attr.materialButtonOutlinedStyle
+                            ).apply {
+                                text = getString(R.string.linked_devices_approve)
+                                textSize = 11f
+                                setOnClickListener {
+                                    isEnabled = false
+                                    lifecycleScope.launch(Dispatchers.IO) {
+                                        val ok = E2eeSessionOrchestrator.certifySiblingDeviceSync(
+                                            context = applicationContext,
+                                            myUserId = userId,
+                                            targetDeviceNum = dev.deviceNum,
+                                            devIkSignPubB64 = dev.identitySignKey,
+                                            devIkDhPubB64 = dev.identityDhKey
+                                        )
+                                        withContext(Dispatchers.Main) {
+                                            if (isFinishing || isDestroyed) return@withContext
+                                            Toast.makeText(
+                                                this@MainActivity,
+                                                getString(if (ok) R.string.linked_devices_cert_ok else R.string.error_word),
+                                                Toast.LENGTH_SHORT
+                                            ).show()
+                                            loadDevices()
+                                        }
+                                    }
+                                }
+                            }
+                            actionsCol.addView(btnApprove)
+                        }
+                        if (!dev.isCurrent && dev.deviceNum != myDevNum && (!dev.isPrimary || amPrimary)) {
+                            val btnRevoke = MaterialButton(
+                                this@MainActivity,
+                                null,
+                                com.google.android.material.R.attr.materialButtonOutlinedStyle
+                            ).apply {
+                                text = getString(R.string.linked_devices_revoke)
+                                textSize = 11f
+                                setOnClickListener {
+                                    MaterialAlertDialogBuilder(this@MainActivity)
+                                        .setTitle(getString(R.string.linked_devices_revoke_confirm_title))
+                                        .setMessage(getString(R.string.linked_devices_revoke_confirm_msg, title))
+                                        .setPositiveButton(getString(R.string.linked_devices_revoke)) { _, _ ->
+                                            lifecycleScope.launch(Dispatchers.IO) {
+                                                val ok = try {
+                                                    val r = ApiClient.instance.revokeDevice(targetDeviceNum = dev.deviceNum).execute()
+                                                    r.isSuccessful && r.body()?.status == "success"
+                                                } catch (_: Exception) {
+                                                    false
+                                                }
+                                                withContext(Dispatchers.Main) {
+                                                    if (isFinishing || isDestroyed) return@withContext
+                                                    Toast.makeText(
+                                                        this@MainActivity,
+                                                        getString(if (ok) R.string.linked_devices_revoked_ok else R.string.error_word),
+                                                        Toast.LENGTH_SHORT
+                                                    ).show()
+                                                    loadDevices()
+                                                }
+                                            }
+                                        }
+                                        .setNegativeButton(getString(R.string.call_dialog_btn_cancel), null)
+                                        .show()
+                                }
+                            }
+                            actionsCol.addView(btnRevoke)
+                        }
+                        row.addView(actionsCol)
+
+                        val card = MaterialCardView(this@MainActivity).apply {
+                            radius = 12f * density
+                            cardElevation = 0f
+                            strokeWidth = (1 * density).toInt()
+                            layoutParams = android.widget.LinearLayout.LayoutParams(
+                                android.widget.LinearLayout.LayoutParams.MATCH_PARENT,
+                                android.widget.LinearLayout.LayoutParams.WRAP_CONTENT
+                            ).apply {
+                                bottomMargin = (8 * density).toInt()
+                            }
+                            addView(row)
+                        }
+                        container.addView(card)
+                    }
+                }
+            }
+        }
+
+        btnScanQr.setOnClickListener {
+            dialog.dismiss()
+            startQrScanner()
+        }
+
+        dialog.show()
+        loadDevices()
     }
 
     private fun checkForBroadcastMessage() {
@@ -2877,10 +3131,25 @@ class MainActivity : BaseActivity() {
     }
 
     private fun logoutUser() {
-        SessionLifecycleHelper.clearAllLocalSessionAndDatabase(this)
-        val intent = Intent(this, AuthActivity::class.java).apply { flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK }
-        startActivity(intent)
-        finish()
+        val uid = userId
+        lifecycleScope.launch(Dispatchers.IO) {
+            if (uid > 0) {
+                try {
+                    kotlinx.coroutines.withTimeoutOrNull(2500L) {
+                        ApiClient.instance.logout(userId = uid, logoutAll = 0).execute()
+                    }
+                } catch (_: Exception) {
+                }
+            }
+            withContext(Dispatchers.Main) {
+                SessionLifecycleHelper.clearAllLocalSessionAndDatabase(this@MainActivity)
+                val intent = Intent(this@MainActivity, AuthActivity::class.java).apply {
+                    flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK
+                }
+                startActivity(intent)
+                finish()
+            }
+        }
     }
 
     private fun performAppReset() {
@@ -3199,7 +3468,7 @@ class MainActivity : BaseActivity() {
         val prefs = SecurePrefs.get(this)
 
         val missingKeyGroups = groups.filter {
-            val isV2Payload = it.lastMessage?.startsWith(SenderKeyHelper.SK_PREFIX) == true ||
+            val isV2Payload = SenderKeyHelper.isSkPayload(it.lastMessage) ||
                     it.lastMessage?.startsWith(DoubleRatchetHelper.DR_PREFIX) == true
             it.e2eeVersion < 2 &&
                     !isV2Payload &&

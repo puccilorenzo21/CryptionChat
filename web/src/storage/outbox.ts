@@ -149,8 +149,10 @@ export class OutboxManager {
     now?: number;
   }): Promise<StagedOutboxItem> {
     const now = params.now ?? Date.now();
+    const clientId = generateClientId();
     const item: StagedOutboxItem = {
-      clientId: generateClientId(),
+      clientId,
+      clientMsgId: clientId,
       ownerUserId: this.loadedOwnerUserId,
       groupId: params.groupId,
       text: params.text,
@@ -195,6 +197,7 @@ export class OutboxManager {
 
     const item: StagedOutboxItem = {
       clientId,
+      clientMsgId: clientId,
       ownerUserId: this.loadedOwnerUserId,
       groupId: params.groupId,
       text: params.caption ?? '',
@@ -269,10 +272,12 @@ export class OutboxManager {
     if (awaiting.length === 0) return 0;
 
     const myCiphertexts = new Set<string>();
+    const myClientMsgIds = new Set<string>();
     const myPlaintextCounts = new Map<string, number>();
     for (const msg of serverMessages) {
       if (msg.user_id !== currentUserId) continue;
       if (msg.message) myCiphertexts.add(msg.message);
+      if (msg.client_msg_id) myClientMsgIds.add(msg.client_msg_id);
       if (msg.decryptedText) {
         myPlaintextCounts.set(
           msg.decryptedText,
@@ -283,9 +288,13 @@ export class OutboxManager {
 
     let removedCount = 0;
     for (const item of awaiting) {
+      const matchedCmid = Boolean(
+        (item.clientMsgId && myClientMsgIds.has(item.clientMsgId)) ||
+          myClientMsgIds.has(item.clientId),
+      );
       const matchedCipher = Boolean(item.encryptedPayload && myCiphertexts.has(item.encryptedPayload));
       let matchedText = false;
-      if (!matchedCipher && !item.stagedFileKey && item.text) {
+      if (!matchedCmid && !matchedCipher && !item.stagedFileKey && item.text) {
         const remainingCount = myPlaintextCounts.get(item.text) ?? 0;
         if (remainingCount > 0) {
           matchedText = true;
@@ -293,7 +302,7 @@ export class OutboxManager {
         }
       }
       const expired = now >= item.nextRetryAt;
-      if (matchedCipher || matchedText || expired) {
+      if (matchedCmid || matchedCipher || matchedText || expired) {
         await this.cancelItem(item.clientId);
         removedCount += 1;
       }

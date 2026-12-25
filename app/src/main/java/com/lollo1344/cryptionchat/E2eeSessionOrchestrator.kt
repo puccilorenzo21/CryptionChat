@@ -39,6 +39,14 @@ object E2eeSessionOrchestrator {
     private const val DIST_TYPE_SENDER_KEY_REQUEST = "sender_key_request"
     private const val DIST_TYPE_PAIRWISE_REKEY_REQUEST = "pairwise_rekey_request"
     private const val DIST_TYPE_IDENTITY_CHANGED = "identity_changed"
+    private const val DIST_TYPE_HISTORY_SYNC = "history_sync"
+    private const val DIST_TYPE_DEVICE_CERT_READY = "device_cert_ready"
+    const val ACTION_DEVICES_CHANGED = "com.lollo1344.cryptionchat.DEVICES_CHANGED"
+    const val ACTION_HISTORY_SYNCED = "com.lollo1344.cryptionchat.HISTORY_SYNCED"
+    const val ACTION_SYNC_EVENT = "com.lollo1344.cryptionchat.SYNC_EVENT"
+    const val EXTRA_SYNC_EVENT_TYPE = "extra_sync_event_type"
+    const val EXTRA_SYNC_EVENT_GROUP_ID = "extra_sync_event_group_id"
+    const val EXTRA_SYNC_EVENT_PAYLOAD = "extra_sync_event_payload"
 
     private const val RECOVERY_COOLDOWN_MS = 15_000L
     private const val RECOVERY_MAX_ATTEMPTS = 5
@@ -184,41 +192,82 @@ object E2eeSessionOrchestrator {
         val networkError: Boolean = false
     )
 
+    data class FanOutEncryptResult(
+        val primaryEnvelope: String = "",
+        val envelopesJson: String? = null,
+        val expectedDevices: String? = null,
+        val blockedPeers: List<Int> = emptyList(),
+        val networkError: Boolean = false
+    ) {
+        val ready: Boolean get() = primaryEnvelope.isNotBlank() && blockedPeers.isEmpty() && !networkError
+    }
+
     private fun prefUploadedBundle(userId: Int) = "e2ee_bundle_uploaded_v3_$userId"
     private fun prefUploadedSpkId(userId: Int) = "e2ee_uploaded_spk_id_$userId"
     private fun prefUploadedIkSign(userId: Int) = "e2ee_uploaded_ik_sign_$userId"
     private fun prefServerMismatch(userId: Int) = "e2ee_server_mismatch_$userId"
     private fun prefLastDistId(userId: Int) = "e2ee_last_dist_id_$userId"
+    private fun prefLastSyncEventId(userId: Int) = "e2ee_last_sync_event_id_$userId"
     private fun prefPendingIdBroadcast(userId: Int) = "e2ee_pending_id_broadcast_$userId"
     private fun prefGroupMembers(groupId: Int) = "sk_members_$groupId"
+    private fun prefGroupMemberDevices(groupId: Int) = "sk_member_devs_$groupId"
     private fun prefGroupEpoch(groupId: Int) = "sk_epoch_$groupId"
-    private fun prefGroupPeerDist(groupId: Int, peerUserId: Int) = "sk_dist_${groupId}_$peerUserId"
+    private fun prefGroupPeerDist(groupId: Int, peerUserId: Int, peerDeviceNum: Int = 1) =
+        if (peerDeviceNum <= 1) "sk_dist_${groupId}_$peerUserId" else "sk_dist_${groupId}_${peerUserId}_d$peerDeviceNum"
     private fun prefLastHealedMsgId(groupId: Int, peerUserId: Int) = "e2ee_last_healed_${groupId}_$peerUserId"
     private fun prefLastHealedAtMs(groupId: Int, peerUserId: Int) = "e2ee_last_healed_at_${groupId}_$peerUserId"
-    private fun prefLastPeerRekeyTs(peerUserId: Int) = "e2ee_peer_rekey_ts_$peerUserId"
-    private fun prefLastPeerRekeyDistId(peerUserId: Int) = "e2ee_peer_rekey_dist_$peerUserId"
-    private fun prefLastPeerX3dhMsgId(peerUserId: Int) = "e2ee_peer_x3dh_mid_$peerUserId"
-    private fun prefLastIdNoticeDistId(peerUserId: Int) = "e2ee_peer_id_notice_dist_$peerUserId"
-    private fun prefLastRecoveryReqDistId(type: String, groupId: Int, peerUserId: Int) =
-        "e2ee_rec_dist_${type}_${groupId}_$peerUserId"
+    private fun prefLastPeerRekeyTs(peerUserId: Int, peerDeviceNum: Int = 1) =
+        if (peerDeviceNum <= 1) "e2ee_peer_rekey_ts_$peerUserId" else "e2ee_peer_rekey_ts_${peerUserId}_d$peerDeviceNum"
+    private fun prefLastPeerRekeyDistId(peerUserId: Int, peerDeviceNum: Int = 1) =
+        if (peerDeviceNum <= 1) "e2ee_peer_rekey_dist_$peerUserId" else "e2ee_peer_rekey_dist_${peerUserId}_d$peerDeviceNum"
+    private fun prefLastPeerX3dhMsgId(peerUserId: Int, peerDeviceNum: Int = 1) =
+        if (peerDeviceNum <= 1) "e2ee_peer_x3dh_mid_$peerUserId" else "e2ee_peer_x3dh_mid_${peerUserId}_d$peerDeviceNum"
+    private fun prefLastIdNoticeDistId(peerUserId: Int, peerDeviceNum: Int = 1) =
+        if (peerDeviceNum <= 1) "e2ee_peer_id_notice_dist_$peerUserId" else "e2ee_peer_id_notice_dist_${peerUserId}_d$peerDeviceNum"
+    private fun prefLastRecoveryReqDistId(type: String, groupId: Int, peerUserId: Int, peerDeviceNum: Int = 1) =
+        if (peerDeviceNum <= 1) "e2ee_rec_dist_${type}_${groupId}_$peerUserId" else "e2ee_rec_dist_${type}_${groupId}_${peerUserId}_d$peerDeviceNum"
     private fun prefRecoveryBackoff(cooldownKey: String) = "e2ee_rec_bo_${cooldownKey.replace(':', '_')}"
     private fun prefPeerLastGroupId(peerUserId: Int) = "e2ee_peer_last_gid_$peerUserId"
 
-    private fun inboundAltSessionKey(peerUserId: Int, slot: Int = 0) =
-        if (slot == 0) "pw_rx_$peerUserId" else "pw_rx_${peerUserId}_$slot"
+    private fun inboundAltSessionKey(peerUserId: Int, slot: Int = 0, peerDeviceNum: Int = 1): String {
+        val devTag = if (peerDeviceNum <= 1) "$peerUserId" else "${peerUserId}_d$peerDeviceNum"
+        return if (slot == 0) "pw_rx_$devTag" else "pw_rx_${devTag}_$slot"
+    }
 
-    private fun allAltSessionKeys(peerUserId: Int): List<String> =
-        (0 until ALT_SESSION_SLOTS).map { inboundAltSessionKey(peerUserId, it) }
+    private fun allAltSessionKeys(peerUserId: Int, peerDeviceNum: Int = 1): List<String> =
+        (0 until ALT_SESSION_SLOTS).map { inboundAltSessionKey(peerUserId, it, peerDeviceNum) }
 
-    private fun pushAltSessionLocked(peerUserId: Int, sessionJson: String?) {
+    private fun pushAltSessionLocked(peerUserId: Int, sessionJson: String?, peerDeviceNum: Int = 1) {
         if (sessionJson.isNullOrBlank()) return
         for (slot in (ALT_SESSION_SLOTS - 1) downTo 1) {
-            val prev = DoubleRatchetHelper.exportSessionJson(inboundAltSessionKey(peerUserId, slot - 1))
+            val prev = DoubleRatchetHelper.exportSessionJson(inboundAltSessionKey(peerUserId, slot - 1, peerDeviceNum))
             if (prev != null) {
-                DoubleRatchetHelper.importSessionJson(inboundAltSessionKey(peerUserId, slot), prev)
+                DoubleRatchetHelper.importSessionJson(inboundAltSessionKey(peerUserId, slot, peerDeviceNum), prev)
             }
         }
-        DoubleRatchetHelper.importSessionJson(inboundAltSessionKey(peerUserId, 0), sessionJson)
+        DoubleRatchetHelper.importSessionJson(inboundAltSessionKey(peerUserId, 0, peerDeviceNum), sessionJson)
+    }
+
+    fun getLastSyncEventId(context: Context, userId: Int): Long {
+        if (userId <= 0) return 0L
+        return try {
+            SecurePrefs.get(context.applicationContext).getLong(prefLastSyncEventId(userId), 0L).coerceAtLeast(0L)
+        } catch (_: Exception) {
+            0L
+        }
+    }
+
+    fun advanceLastSyncEventId(context: Context, userId: Int, eventId: Long) {
+        if (userId <= 0 || eventId <= 0L) return
+        try {
+            val prefs = SecurePrefs.get(context.applicationContext)
+            val key = prefLastSyncEventId(userId)
+            val prev = prefs.getLong(key, 0L)
+            if (eventId > prev) {
+                prefs.edit().putLong(key, eventId).apply()
+            }
+        } catch (_: Exception) {
+        }
     }
 
     private fun logWarnDebug(msg: String) {
@@ -475,12 +524,11 @@ object E2eeSessionOrchestrator {
             val ackedIds = ArrayList<Long>(items.size)
             var appliedCount = 0
             var deferredCount = 0
-            var maxSeenId = 0L
+            var firstDeferredId = Long.MAX_VALUE
             var allSucceeded = true
             val prefs = SecurePrefs.get(appCtx)
 
             for (item in items) {
-                if (item.id > maxSeenId) maxSeenId = item.id
                 if (item.groupId > 0 && item.senderId > 0) {
                     prefs.edit().putInt(prefPeerLastGroupId(item.senderId), item.groupId).apply()
                 }
@@ -489,15 +537,52 @@ object E2eeSessionOrchestrator {
                 val bo = distItemBackoff[item.id]
                 if (bo != null && now < bo.nextAllowedAtMs) {
                     deferredCount++
+                    firstDeferredId = minOf(firstDeferredId, item.id)
                     continue
                 }
 
+                val myDeviceNum = IdentityKeyManager.getMyDeviceNum(appCtx, userId)
+                val senderDevNum = item.senderDeviceNum.coerceAtLeast(1)
+
                 when (item.distType) {
                     DIST_TYPE_IDENTITY_CHANGED -> {
-                        val handled = handleIdentityChangedNotice(appCtx, item.senderId, item.payload, item.id)
+                        val handled = handleIdentityChangedNotice(appCtx, item.senderId, item.payload, item.id, senderDevNum)
                         ackedIds.add(item.id)
                         distItemBackoff.remove(item.id)
                         if (handled) appliedCount++
+                    }
+                    DIST_TYPE_DEVICE_CERT_READY -> {
+                        ackedIds.add(item.id)
+                        distItemBackoff.remove(item.id)
+                        refreshMyDeviceCertStatusAsync(appCtx, userId)
+                        appliedCount++
+                    }
+                    DIST_TYPE_HISTORY_SYNC -> {
+                        if (item.senderId == userId && senderDevNum != myDeviceNum) {
+                            val decrypted = decryptPairwiseMessage(
+                                context = appCtx,
+                                myUserId = userId,
+                                peerUserId = item.senderId,
+                                drPayload = item.payload,
+                                distributionId = item.id,
+                                peerDeviceNum = senderDevNum
+                            )
+                            if (decrypted != null) {
+                                ackedIds.add(item.id)
+                                distItemBackoff.remove(item.id)
+                                if (importHistorySyncPayload(appCtx, decrypted)) {
+                                    appliedCount++
+                                }
+                            } else {
+                                scheduleDistItemBackoff(item.id, now)
+                                deferredCount++
+                                firstDeferredId = minOf(firstDeferredId, item.id)
+                                allSucceeded = false
+                            }
+                        } else {
+                            ackedIds.add(item.id)
+                            distItemBackoff.remove(item.id)
+                        }
                     }
                     DIST_TYPE_SENDER_KEY_REQUEST -> {
                         val outcome = verifyRecoveryRequestDetailed(
@@ -507,7 +592,8 @@ object E2eeSessionOrchestrator {
                             expectedGroupId = item.groupId,
                             myUserId = userId,
                             expectedType = DIST_TYPE_SENDER_KEY_REQUEST,
-                            distributionId = item.id
+                            distributionId = item.id,
+                            expectedSenderDeviceNum = senderDevNum
                         )
                         when (outcome.status) {
                             RecoveryVerifyStatus.VALID -> {
@@ -516,7 +602,7 @@ object E2eeSessionOrchestrator {
                                 val req = outcome.request
                                 if (req != null && req.groupId > 0) {
                                     clearFailedX3dhForPeer(item.senderId)
-                                    if (fulfillSenderKeyRequestSync(appCtx, userId, req, item.epoch)) {
+                                    if (fulfillSenderKeyRequestSync(appCtx, userId, req, item.epoch, senderDevNum)) {
                                         appliedCount++
                                     }
                                 }
@@ -529,6 +615,7 @@ object E2eeSessionOrchestrator {
                             RecoveryVerifyStatus.NETWORK_ERROR -> {
                                 allSucceeded = false
                                 deferredCount++
+                                firstDeferredId = minOf(firstDeferredId, item.id)
                                 scheduleDistItemBackoff(item.id, now)
                                 logWarnDebug("sender_key_request id=${item.id} mantenuta in coda (${outcome.status})")
                             }
@@ -542,7 +629,8 @@ object E2eeSessionOrchestrator {
                             expectedGroupId = item.groupId,
                             myUserId = userId,
                             expectedType = DIST_TYPE_PAIRWISE_REKEY_REQUEST,
-                            distributionId = item.id
+                            distributionId = item.id,
+                            expectedSenderDeviceNum = senderDevNum
                         )
                         when (outcome.status) {
                             RecoveryVerifyStatus.VALID -> {
@@ -558,7 +646,8 @@ object E2eeSessionOrchestrator {
                                         peerUserId = item.senderId,
                                         groupId = resolvedGid,
                                         verifyBundle = false,
-                                        respectAdaptiveCooldown = true
+                                        respectAdaptiveCooldown = true,
+                                        peerDeviceNum = senderDevNum
                                     )
                                     if (res.ready) appliedCount++
                                 }
@@ -571,6 +660,7 @@ object E2eeSessionOrchestrator {
                             RecoveryVerifyStatus.NETWORK_ERROR -> {
                                 allSucceeded = false
                                 deferredCount++
+                                firstDeferredId = minOf(firstDeferredId, item.id)
                                 scheduleDistItemBackoff(item.id, now)
                                 logWarnDebug("pairwise_rekey_request id=${item.id} mantenuta in coda (${outcome.status})")
                             }
@@ -584,7 +674,8 @@ object E2eeSessionOrchestrator {
                             peerUserId = item.senderId,
                             drPayload = item.payload,
                             forcePreferIncomingHandshake = isExplicitPairwiseRekey,
-                            distributionId = item.id
+                            distributionId = item.id,
+                            peerDeviceNum = senderDevNum
                         )
                         if (decrypted != null) {
                             clearFailedX3dhForPeer(item.senderId)
@@ -596,13 +687,15 @@ object E2eeSessionOrchestrator {
                                     clearRecoveryBackoffForPeer(appCtx, item.senderId)
                                 }
                             } else {
-                                val peerTrust = IdentityKeyManager.getTrustedIdentity(appCtx, item.senderId)
+                                val peerTrust = IdentityKeyManager.getTrustedIdentity(appCtx, item.senderId, senderDevNum)
                                 val imported = SenderKeyHelper.importDistributionJson(
                                     json = decrypted,
                                     expectedGroupId = item.groupId,
                                     expectedSenderId = item.senderId,
                                     myUserId = userId,
-                                    pinnedIkSignPubB64 = peerTrust?.ikSignPubB64
+                                    pinnedIkSignPubB64 = peerTrust?.ikSignPubB64,
+                                    expectedSenderDeviceNum = senderDevNum,
+                                    myDeviceNum = myDeviceNum
                                 )
                                 if (imported) {
                                     appliedCount++
@@ -612,17 +705,19 @@ object E2eeSessionOrchestrator {
                                 }
                             }
                         } else {
-                            val senderBlockedByTofu = !IdentityKeyManager.isIdentityAllowedForSend(appCtx, item.senderId)
+                            val senderBlockedByTofu = item.senderId != userId &&
+                                !IdentityKeyManager.isIdentityAllowedForSend(appCtx, item.senderId, senderDevNum)
                             if (senderBlockedByTofu) {
                                 allSucceeded = false
                                 deferredCount++
+                                firstDeferredId = minOf(firstDeferredId, item.id)
                                 scheduleDistItemBackoff(item.id, now)
                                 logWarnDebug("Distribuzione key id=${item.id} in attesa di conferma TOFU")
                             } else {
                                 ackedIds.add(item.id)
                                 distItemBackoff.remove(item.id)
                                 val targetGroupId = if (item.groupId > 0) item.groupId else prefs.getInt(prefPeerLastGroupId(item.senderId), 0)
-                                if (targetGroupId > 0) {
+                                if (targetGroupId > 0 && !(item.senderId == userId && senderDevNum == myDeviceNum)) {
                                     maybeRotateLocalPreKeysQuietly(appCtx, userId)
                                     val reqType = if (isExplicitPairwiseRekey) DIST_TYPE_PAIRWISE_REKEY_REQUEST else DIST_TYPE_SENDER_KEY_REQUEST
                                     sendRecoveryRequestSync(
@@ -631,7 +726,8 @@ object E2eeSessionOrchestrator {
                                         peerUserId = item.senderId,
                                         groupId = targetGroupId,
                                         type = reqType,
-                                        resetPairwise = true
+                                        resetPairwise = true,
+                                        peerDeviceNum = senderDevNum
                                     )
                                 }
                                 logWarnDebug("Distribuzione ${item.distType} id=${item.id} non decifrata; richiesta recovery")
@@ -639,7 +735,6 @@ object E2eeSessionOrchestrator {
                         }
                     }
                     else -> {
-                        // Drop unrecognized distType strictly (do not blindly treat arbitrary DR1 payloads as control messages)
                         ackedIds.add(item.id)
                         distItemBackoff.remove(item.id)
                         logWarnDebug("Distribuzione id=${item.id} tipo non riconosciuto scartata")
@@ -647,16 +742,23 @@ object E2eeSessionOrchestrator {
                 }
             }
 
-            if (maxSeenId > 0L) {
-                advanceLastDistId(appCtx, userId, maxSeenId)
-            }
-
+            var safeCursor = 0L
             if (ackedIds.isNotEmpty()) {
                 val ackResp = ApiClient.instance.ackKeyDistribution(
                     userId = userId,
                     distributionIdsJson = gson.toJson(ackedIds)
                 ).execute()
-                if (!ackResp.isSuccessful || ackResp.body()?.status != "success") {
+                if (ackResp.isSuccessful && ackResp.body()?.status == "success") {
+                    val maxAckedId = ackedIds.maxOrNull() ?: 0L
+                    safeCursor = if (firstDeferredId == Long.MAX_VALUE) {
+                        maxAckedId
+                    } else {
+                        minOf(maxAckedId, (firstDeferredId - 1L).coerceAtLeast(0L))
+                    }
+                    if (safeCursor > 0L) {
+                        advanceLastDistId(appCtx, userId, safeCursor)
+                    }
+                } else {
                     allSucceeded = false
                 }
             }
@@ -666,7 +768,7 @@ object E2eeSessionOrchestrator {
                 ackedCount = ackedIds.size,
                 appliedCount = appliedCount,
                 deferredCount = deferredCount,
-                maxSeenDistId = maxSeenId
+                maxSeenDistId = safeCursor
             )
         } catch (e: Exception) {
             logWarnDebug("Errore syncDistributions: ${e.message}")
@@ -726,8 +828,77 @@ object E2eeSessionOrchestrator {
         }
     }
 
-    private fun fetchRemoteBundleSync(myUserId: Int, peerUserId: Int): Pair<IdentityKeyManager.RemotePreKeyBundle?, PairwiseResult?> {
+    private fun toRemoteBundle(data: PreKeyBundleData): IdentityKeyManager.RemotePreKeyBundle {
+        return IdentityKeyManager.RemotePreKeyBundle(
+            userId = data.userId,
+            ikSignPubB64 = data.identitySignKey,
+            ikDhPubB64 = data.identityDhKey,
+            ikDhSigB64 = data.identityDhSig,
+            ikDhSigV2B64 = data.identityDhSigV2,
+            spkId = data.spkId,
+            spkPubB64 = data.spkPub,
+            spkSigB64 = data.spkSig,
+            spkCreatedAt = data.spkCreatedAt,
+            opkId = data.opkId,
+            opkPubB64 = data.opkPub,
+            deviceNum = data.deviceNum.coerceAtLeast(1),
+            authByDeviceNum = data.authByDeviceNum,
+            authCertSig = data.authCertSig,
+            authCertTs = data.authCertTs,
+            platform = data.platform,
+            isPrimary = data.isPrimary ?: (data.deviceNum <= 1)
+        )
+    }
+
+    /**
+     * Fetches active device PreKey bundles for [userIds] (may include [myUserId]; server excludes caller device).
+     * Returns null on network/server failure; empty list if no devices exist.
+     */
+    fun fetchDeviceBundlesSync(
+        context: Context,
+        myUserId: Int,
+        userIds: List<Int>,
+        excludePairs: Set<String> = emptySet(),
+        popOpk: Boolean = true
+    ): List<IdentityKeyManager.RemotePreKeyBundle>? {
+        val cleanIds = userIds.filter { it > 0 }.distinct()
+        if (myUserId <= 0 || cleanIds.isEmpty()) return emptyList()
         return try {
+            val resp = ApiClient.instance.getDeviceBundles(
+                userId = myUserId,
+                userIds = cleanIds.joinToString(","),
+                excludePairs = excludePairs.takeIf { it.isNotEmpty() }?.joinToString(","),
+                popOpk = if (popOpk) 1 else 0
+            ).execute()
+            if (!resp.isSuccessful || resp.body()?.status != "success") {
+                return null
+            }
+            val list = resp.body()?.data?.devices.orEmpty().map { toRemoteBundle(it) }
+            // Sort primary devices first so CC-DEV-CERT-v1 verification sees the pinned primary first
+            list.sortedWith(compareBy<IdentityKeyManager.RemotePreKeyBundle> { it.userId }.thenBy { it.deviceNum })
+        } catch (e: Exception) {
+            logWarnDebug("Errore fetchDeviceBundlesSync: ${e.message}")
+            null
+        }
+    }
+
+    private fun fetchRemoteBundleSync(myUserId: Int, peerUserId: Int, peerDeviceNum: Int = 1): Pair<IdentityKeyManager.RemotePreKeyBundle?, PairwiseResult?> {
+        return try {
+            if (peerDeviceNum > 1 || peerUserId == myUserId) {
+                val devResp = ApiClient.instance.getDeviceBundles(
+                    userId = myUserId,
+                    userIds = "$peerUserId",
+                    popOpk = 1
+                ).execute()
+                if (!devResp.isSuccessful || devResp.body()?.status != "success") {
+                    return null to PairwiseResult(ready = false, fallbackNoBundle = true)
+                }
+                val match = devResp.body()?.data?.devices.orEmpty()
+                    .firstOrNull { it.userId == peerUserId && it.deviceNum.coerceAtLeast(1) == peerDeviceNum }
+                    ?: return null to PairwiseResult(ready = false, fallbackNoBundle = true)
+                return toRemoteBundle(match) to null
+            }
+
             val bundleResp = ApiClient.instance.getPrekeyBundle(
                 userId = myUserId,
                 targetUserId = peerUserId
@@ -737,23 +908,9 @@ object E2eeSessionOrchestrator {
                 return null to PairwiseResult(ready = false, fallbackNoBundle = true)
             }
 
-            val data = bundleResp.body()!!.data!!
-            val remoteBundle = IdentityKeyManager.RemotePreKeyBundle(
-                userId = data.userId,
-                ikSignPubB64 = data.identitySignKey,
-                ikDhPubB64 = data.identityDhKey,
-                ikDhSigB64 = data.identityDhSig,
-                ikDhSigV2B64 = data.identityDhSigV2,
-                spkId = data.spkId,
-                spkPubB64 = data.spkPub,
-                spkSigB64 = data.spkSig,
-                spkCreatedAt = data.spkCreatedAt,
-                opkId = data.opkId,
-                opkPubB64 = data.opkPub
-            )
-            remoteBundle to null
+            toRemoteBundle(bundleResp.body()!!.data!!) to null
         } catch (e: Exception) {
-            logWarnDebug("Errore fetchRemoteBundleSync per peer=$peerUserId: ${e.message}")
+            logWarnDebug("Errore fetchRemoteBundleSync per peer=$peerUserId dev=$peerDeviceNum: ${e.message}")
             null to PairwiseResult(ready = false, networkError = true)
         }
     }
@@ -762,32 +919,45 @@ object E2eeSessionOrchestrator {
         context: Context,
         myUserId: Int,
         peerUserId: Int
+    ): PairwiseResult = ensurePairwiseSessionForDeviceSync(context, myUserId, peerUserId, 1, null)
+
+    fun ensurePairwiseSessionForDeviceSync(
+        context: Context,
+        myUserId: Int,
+        peerUserId: Int,
+        peerDeviceNum: Int,
+        remoteBundleOpt: IdentityKeyManager.RemotePreKeyBundle? = null
     ): PairwiseResult {
-        if (myUserId <= 0 || peerUserId <= 0 || myUserId == peerUserId) {
+        val effDev = peerDeviceNum.coerceAtLeast(1)
+        val appCtx = context.applicationContext
+        val myDeviceNum = IdentityKeyManager.getMyDeviceNum(appCtx, myUserId)
+        if (myUserId <= 0 || peerUserId <= 0 || (myUserId == peerUserId && effDev == myDeviceNum)) {
             return PairwiseResult(ready = false)
         }
-        val appCtx = context.applicationContext
+        val sessionKey = DoubleRatchetHelper.pairwiseSessionKey(peerUserId, effDev)
 
         synchronized(pairwiseLock) {
-            val existingTrust = IdentityKeyManager.getTrustedIdentity(appCtx, peerUserId)
+            val existingTrust = IdentityKeyManager.getTrustedIdentity(appCtx, peerUserId, effDev)
             if (existingTrust?.trustState == TrustedIdentityEntity.STATE_KEY_CHANGED) {
                 return PairwiseResult(ready = false, keyChanged = true)
             }
-            if (DoubleRatchetHelper.hasPairwiseSession(peerUserId) &&
-                IdentityKeyManager.isIdentityAllowedForSend(appCtx, peerUserId)
+            if (DoubleRatchetHelper.hasHealthySendSession(sessionKey) &&
+                IdentityKeyManager.isIdentityAllowedForSend(appCtx, peerUserId, effDev)
             ) {
                 return PairwiseResult(ready = true)
             }
         }
 
-        // HTTP call OUTSIDE pairwiseLock to prevent ANRs & lock convoys
-        val (remoteBundle, err) = fetchRemoteBundleSync(myUserId, peerUserId)
-        if (remoteBundle == null) {
-            return err ?: PairwiseResult(ready = false, networkError = true)
+        val remoteBundle = remoteBundleOpt ?: run {
+            val (fetched, err) = fetchRemoteBundleSync(myUserId, peerUserId, effDev)
+            if (fetched == null) {
+                return err ?: PairwiseResult(ready = false, networkError = true)
+            }
+            fetched
         }
 
         if (!IdentityKeyManager.verifyRemoteBundle(remoteBundle)) {
-            logErrDebug("Verifica crittografica PreKeyBundle fallita per peer=$peerUserId")
+            logErrDebug("Verifica crittografica PreKeyBundle fallita per peer=$peerUserId dev=$effDev")
             return PairwiseResult(ready = false)
         }
 
@@ -796,28 +966,157 @@ object E2eeSessionOrchestrator {
                 context = appCtx,
                 peerUserId = peerUserId,
                 ikSignPubB64 = remoteBundle.ikSignPubB64,
-                ikDhPubB64 = remoteBundle.ikDhPubB64
+                ikDhPubB64 = remoteBundle.ikDhPubB64,
+                deviceNum = effDev,
+                authByDeviceNum = remoteBundle.authByDeviceNum,
+                authCertSig = remoteBundle.authCertSig,
+                authCertTs = remoteBundle.authCertTs,
+                platform = remoteBundle.platform,
+                isPrimary = remoteBundle.isPrimary ?: (effDev == 1)
             )
             if (!tofu.allowed || tofu.keyChanged) {
                 if (tofu.keyChanged) {
-                    DoubleRatchetHelper.resetSessionKeepVault(DoubleRatchetHelper.pairwiseSessionKey(peerUserId))
+                    DoubleRatchetHelper.resetSessionKeepVault(sessionKey)
                     notifyIdentityKeyChanged(appCtx, peerUserId)
                 }
                 return PairwiseResult(ready = false, keyChanged = true)
             }
 
-            if (DoubleRatchetHelper.hasPairwiseSession(peerUserId)) {
+            if (DoubleRatchetHelper.hasHealthySendSession(sessionKey)) {
                 return PairwiseResult(ready = true)
             }
 
             val initiated = X3dhHelper.initiateSession(
                 myUserId = myUserId,
                 remoteBundle = remoteBundle,
-                sessionAliasKey = DoubleRatchetHelper.pairwiseSessionKey(peerUserId),
-                context = appCtx
+                sessionAliasKey = sessionKey,
+                context = appCtx,
+                myDeviceNum = myDeviceNum
             )
             PairwiseResult(ready = (initiated != null))
         }
+    }
+
+    /**
+     * Multi-device 1-to-1 fan-out: encrypts [plaintext] for EVERY active device of [peerUserId]
+     * AND every active sibling device of [myUserId] (excluding caller's own device).
+     */
+    fun encryptPrivateFanOutSync(
+        context: Context,
+        myUserId: Int,
+        peerUserId: Int,
+        plaintext: String
+    ): FanOutEncryptResult {
+        if (myUserId <= 0 || peerUserId <= 0) {
+            return FanOutEncryptResult(networkError = true)
+        }
+        val appCtx = context.applicationContext
+        val myDeviceNum = IdentityKeyManager.getMyDeviceNum(appCtx, myUserId)
+
+        // Probe active devices without popping OPKs first so existing sessions never waste OPKs
+        val probeDevices = fetchDeviceBundlesSync(
+            context = appCtx,
+            myUserId = myUserId,
+            userIds = listOf(myUserId, peerUserId),
+            excludePairs = emptySet(),
+            popOpk = false
+        )
+
+        if (probeDevices == null) {
+            // Fallback to legacy single-device path if server doesn't support get_device_bundles yet
+            val pwRes = ensurePairwiseSessionForDeviceSync(appCtx, myUserId, peerUserId, 1, null)
+            if (pwRes.keyChanged) return FanOutEncryptResult(blockedPeers = listOf(peerUserId))
+            if (!pwRes.ready) return FanOutEncryptResult(networkError = true)
+            val dr = synchronized(pairwiseLock) {
+                DoubleRatchetHelper.encryptMessage(DoubleRatchetHelper.pairwiseSessionKey(peerUserId, 1), plaintext)
+            } ?: return FanOutEncryptResult(networkError = true)
+            val map = linkedMapOf("$peerUserId:1" to dr)
+            return FanOutEncryptResult(
+                primaryEnvelope = dr,
+                envelopesJson = gson.toJson(map),
+                expectedDevices = "$peerUserId:1"
+            )
+        }
+
+        // Determine which devices need a fresh X3DH bundle with OPK popped
+        val targetTargets = probeDevices.filter { !(it.userId == myUserId && it.deviceNum == myDeviceNum) }
+        val excludePairs = targetTargets
+            .filter { DoubleRatchetHelper.hasPairwiseSession(it.userId, it.deviceNum) }
+            .map { "${it.userId}:${it.deviceNum}" }
+            .toSet()
+
+        val devicesNeedingOpk = targetTargets.any { !excludePairs.contains("${it.userId}:${it.deviceNum}") }
+        val bundles = if (devicesNeedingOpk) {
+            fetchDeviceBundlesSync(
+                context = appCtx,
+                myUserId = myUserId,
+                userIds = listOf(myUserId, peerUserId),
+                excludePairs = excludePairs,
+                popOpk = true
+            ) ?: probeDevices
+        } else {
+            probeDevices
+        }
+
+        val bundleMap = bundles.associateBy { "${it.userId}:${it.deviceNum}" }
+        val allTargets = (targetTargets.map { "${it.userId}:${it.deviceNum}" } + bundleMap.keys)
+            .distinct()
+            .filter { it != "$myUserId:$myDeviceNum" }
+
+        if (allTargets.isEmpty()) {
+            // Peer has no registered device keys yet; fail gracefully so outbox retries
+            return FanOutEncryptResult(networkError = true)
+        }
+
+        val blocked = mutableListOf<Int>()
+        val envelopes = LinkedHashMap<String, String>()
+        var hadNetErr = false
+
+        for (targetKey in allTargets) {
+            val parts = targetKey.split(":")
+            val targetUid = parts.getOrNull(0)?.toIntOrNull() ?: continue
+            val targetDev = parts.getOrNull(1)?.toIntOrNull() ?: 1
+            val bundle = bundleMap[targetKey] ?: probeDevices.firstOrNull { it.userId == targetUid && it.deviceNum == targetDev }
+
+            val pwRes = ensurePairwiseSessionForDeviceSync(appCtx, myUserId, targetUid, targetDev, bundle)
+            if (pwRes.keyChanged) {
+                blocked.add(targetUid)
+                continue
+            }
+            if (!pwRes.ready) {
+                hadNetErr = true
+                continue
+            }
+            val encrypted = synchronized(pairwiseLock) {
+                DoubleRatchetHelper.encryptMessage(
+                    DoubleRatchetHelper.pairwiseSessionKey(targetUid, targetDev),
+                    plaintext
+                )
+            }
+            if (encrypted != null) {
+                envelopes[targetKey] = encrypted
+            } else {
+                hadNetErr = true
+            }
+        }
+
+        if (blocked.isNotEmpty()) {
+            return FanOutEncryptResult(blockedPeers = blocked.distinct())
+        }
+        val primaryEnvelope = envelopes["$peerUserId:1"]
+            ?: envelopes.entries.firstOrNull { it.key.startsWith("$peerUserId:") }?.value
+            ?: envelopes.values.firstOrNull()
+            ?: ""
+        if (primaryEnvelope.isBlank() || envelopes.isEmpty()) {
+            return FanOutEncryptResult(networkError = true)
+        }
+        val expectedDevices = allTargets.sorted().joinToString(",")
+        return FanOutEncryptResult(
+            primaryEnvelope = primaryEnvelope,
+            envelopesJson = gson.toJson(envelopes),
+            expectedDevices = expectedDevices,
+            networkError = hadNetErr && envelopes.size < allTargets.size
+        )
     }
 
     /**
@@ -832,9 +1131,10 @@ object E2eeSessionOrchestrator {
         membershipEpoch: Int
     ): Boolean {
         if (myUserId <= 0 || groupId <= 0) return false
-        if (!SenderKeyHelper.hasOwnSenderKey(groupId, myUserId)) return false
-
         val appCtx = context.applicationContext
+        val myDeviceNum = IdentityKeyManager.getMyDeviceNum(appCtx, myUserId)
+        if (!SenderKeyHelper.hasOwnSenderKey(groupId, myUserId, myDeviceNum)) return false
+
         val prefs = SecurePrefs.get(appCtx)
         val currentMemberIds = members.map { it.userId }.filter { it > 0 }.toSortedSet()
         val prevMembersStr = prefs.getString(prefGroupMembers(groupId), null)
@@ -858,13 +1158,31 @@ object E2eeSessionOrchestrator {
             return false
         }
 
-        val myState = SenderKeyHelper.getOrCreateMySenderKey(groupId, myUserId)
+        val myState = SenderKeyHelper.getOrCreateMySenderKey(groupId, myUserId, myDeviceNum)
         val expectedToken = "${myState.chainId}:$membershipEpoch"
+        val cachedDevKeys = prefs.getString(prefGroupMemberDevices(groupId), null)
+            ?.split(",")
+            ?.map { it.trim() }
+            ?.filter { it.contains(":") }
+            .orEmpty()
+        if (cachedDevKeys.isNotEmpty()) {
+            for (pair in cachedDevKeys) {
+                val parts = pair.split(":")
+                val uid = parts.getOrNull(0)?.toIntOrNull() ?: continue
+                val dev = parts.getOrNull(1)?.toIntOrNull() ?: 1
+                if (uid == myUserId && dev == myDeviceNum) continue
+                val existingTrust = IdentityKeyManager.getTrustedIdentity(appCtx, uid, dev)
+                if (existingTrust?.trustState == TrustedIdentityEntity.STATE_KEY_CHANGED) return false
+                val sentToken = prefs.getString(prefGroupPeerDist(groupId, uid, dev), null)
+                if (sentToken != expectedToken) return false
+            }
+            return true
+        }
         for (memberId in effectiveMemberIds) {
             if (memberId <= 0 || memberId == myUserId) continue
-            val existingTrust = IdentityKeyManager.getTrustedIdentity(appCtx, memberId)
+            val existingTrust = IdentityKeyManager.getTrustedIdentity(appCtx, memberId, 1)
             if (existingTrust?.trustState == TrustedIdentityEntity.STATE_KEY_CHANGED) return false
-            val sentToken = prefs.getString(prefGroupPeerDist(groupId, memberId), null)
+            val sentToken = prefs.getString(prefGroupPeerDist(groupId, memberId, 1), null)
             if (sentToken != expectedToken) return false
         }
         return true
@@ -919,14 +1237,14 @@ object E2eeSessionOrchestrator {
         }
         val appCtx = context.applicationContext
         val prefs = SecurePrefs.get(appCtx)
+        val myDeviceNum = IdentityKeyManager.getMyDeviceNum(appCtx, myUserId)
 
-        val recipientsToSend = mutableListOf<Int>()
-        val blockedPeers = mutableListOf<Int>()
+        val currentMemberIds: java.util.SortedSet<Int>
         val expectedToken: String
         val myIdentity = IdentityKeyManager.ensureLocalIdentity(appCtx, myUserId)
 
         synchronized(groupDistLock) {
-            val currentMemberIds = members.map { it.userId }.filter { it > 0 }.toSortedSet()
+            currentMemberIds = members.map { it.userId }.filter { it > 0 }.toSortedSet()
             if (currentMemberIds.isEmpty()) {
                 return GroupKeyResult(ready = false)
             }
@@ -946,16 +1264,21 @@ object E2eeSessionOrchestrator {
 
             if (removedMemberIds.isNotEmpty()) {
                 removedMemberIds.forEach { removedId ->
-                    SenderKeyHelper.removeSenderState(groupId, removedId)
-                    prefs.edit().remove(prefGroupPeerDist(groupId, removedId)).apply()
+                    SenderKeyHelper.removeSenderState(groupId, removedId, 0)
+                    val ed = prefs.edit()
+                    prefs.all.keys.filter {
+                        it == prefGroupPeerDist(groupId, removedId, 1) ||
+                            it.startsWith("sk_dist_${groupId}_${removedId}_d")
+                    }.forEach { ed.remove(it) }
+                    ed.apply()
                 }
             }
 
             val myState = if (membersRemoved || epochIncreasedWithLoss) {
                 clearGroupDistributionCache(appCtx, groupId)
-                SenderKeyHelper.rotateMySenderKey(groupId, myUserId)
+                SenderKeyHelper.rotateMySenderKey(groupId, myUserId, myDeviceNum)
             } else {
-                SenderKeyHelper.getOrCreateMySenderKey(groupId, myUserId)
+                SenderKeyHelper.getOrCreateMySenderKey(groupId, myUserId, myDeviceNum)
             }
 
             prefs.edit()
@@ -964,17 +1287,73 @@ object E2eeSessionOrchestrator {
                 .commit()
 
             expectedToken = "${myState.chainId}:$membershipEpoch"
-            for (member in members) {
-                if (member.userId <= 0 || member.userId == myUserId) continue
-                val existingTrust = IdentityKeyManager.getTrustedIdentity(appCtx, member.userId)
-                if (existingTrust?.trustState == TrustedIdentityEntity.STATE_KEY_CHANGED) {
-                    blockedPeers.add(member.userId)
-                    continue
+        }
+
+        // Probe active devices for ALL members INCLUDING myUserId so sibling devices receive our SenderKey
+        val queryUserIds = (currentMemberIds + myUserId).distinct()
+        val probeBundles = fetchDeviceBundlesSync(
+            context = appCtx,
+            myUserId = myUserId,
+            userIds = queryUserIds,
+            excludePairs = emptySet(),
+            popOpk = false
+        )
+
+        val recipientsToSend = mutableListOf<Triple<Int, Int, IdentityKeyManager.RemotePreKeyBundle?>>()
+        val blockedPeers = mutableListOf<Int>()
+
+        if (probeBundles != null) {
+            val activeTargets = probeBundles.filter { !(it.userId == myUserId && it.deviceNum == myDeviceNum) }
+            val activePairKeys = activeTargets.map { "${it.userId}:${it.deviceNum}" }.sorted()
+            prefs.edit().putString(prefGroupMemberDevices(groupId), activePairKeys.joinToString(",")).apply()
+
+            // Determine which target devices lack a pairwise session and need a bundle with OPK popped
+            val excludePairs = activeTargets
+                .filter { DoubleRatchetHelper.hasPairwiseSession(it.userId, it.deviceNum) && !forceResetPairwise && !resetPairwiseForPeers.contains(it.userId) }
+                .map { "${it.userId}:${it.deviceNum}" }
+                .toSet()
+            val needsOpk = activeTargets.any { !excludePairs.contains("${it.userId}:${it.deviceNum}") }
+            val opkBundleMap = if (needsOpk) {
+                fetchDeviceBundlesSync(
+                    context = appCtx,
+                    myUserId = myUserId,
+                    userIds = queryUserIds,
+                    excludePairs = excludePairs,
+                    popOpk = true
+                )?.associateBy { "${it.userId}:${it.deviceNum}" }.orEmpty()
+            } else {
+                emptyMap()
+            }
+
+            synchronized(groupDistLock) {
+                for (target in activeTargets) {
+                    val existingTrust = IdentityKeyManager.getTrustedIdentity(appCtx, target.userId, target.deviceNum)
+                    if (existingTrust?.trustState == TrustedIdentityEntity.STATE_KEY_CHANGED) {
+                        blockedPeers.add(target.userId)
+                        continue
+                    }
+                    val mustResetPeer = forceResetPairwise || resetPairwiseForPeers.contains(target.userId)
+                    val sentToken = prefs.getString(prefGroupPeerDist(groupId, target.userId, target.deviceNum), null)
+                    if (!mustResetPeer && sentToken == expectedToken) continue
+                    val chosenBundle = opkBundleMap["${target.userId}:${target.deviceNum}"] ?: target
+                    recipientsToSend.add(Triple(target.userId, target.deviceNum, chosenBundle))
                 }
-                val mustResetPeer = forceResetPairwise || resetPairwiseForPeers.contains(member.userId)
-                val sentToken = prefs.getString(prefGroupPeerDist(groupId, member.userId), null)
-                if (!mustResetPeer && sentToken == expectedToken) continue
-                recipientsToSend.add(member.userId)
+            }
+        } else {
+            // Fallback to legacy single-device distribution if get_device_bundles is unavailable
+            synchronized(groupDistLock) {
+                for (member in members) {
+                    if (member.userId <= 0 || member.userId == myUserId) continue
+                    val existingTrust = IdentityKeyManager.getTrustedIdentity(appCtx, member.userId, 1)
+                    if (existingTrust?.trustState == TrustedIdentityEntity.STATE_KEY_CHANGED) {
+                        blockedPeers.add(member.userId)
+                        continue
+                    }
+                    val mustResetPeer = forceResetPairwise || resetPairwiseForPeers.contains(member.userId)
+                    val sentToken = prefs.getString(prefGroupPeerDist(groupId, member.userId, 1), null)
+                    if (!mustResetPeer && sentToken == expectedToken) continue
+                    recipientsToSend.add(Triple(member.userId, 1, null))
+                }
             }
         }
 
@@ -986,20 +1365,20 @@ object E2eeSessionOrchestrator {
             )
         }
 
-        // Parallelize per-member network calls outside groupDistLock (capped concurrency)
+        // Parallelize per-device network calls outside groupDistLock (capped concurrency)
         val semaphore = Semaphore(MAX_GROUP_DIST_PARALLELISM)
         var hadNetworkError = false
         val newBlocked = ConcurrentHashMap.newKeySet<Int>()
 
         runBlocking {
-            recipientsToSend.map { memberId ->
+            recipientsToSend.map { (memberId, memberDev, remoteBundle) ->
                 async(Dispatchers.IO) {
                     semaphore.withPermit {
                         val mustResetPeer = forceResetPairwise || resetPairwiseForPeers.contains(memberId)
                         val pwRes = if (mustResetPeer) {
-                            resetAndEnsurePairwiseSessionSync(appCtx, myUserId, memberId)
+                            resetAndEnsurePairwiseSessionSync(appCtx, myUserId, memberId, memberDev, remoteBundle)
                         } else {
-                            ensurePairwiseSessionSync(appCtx, myUserId, memberId)
+                            ensurePairwiseSessionForDeviceSync(appCtx, myUserId, memberId, memberDev, remoteBundle)
                         }
                         if (pwRes.keyChanged) {
                             newBlocked.add(memberId)
@@ -1014,10 +1393,12 @@ object E2eeSessionOrchestrator {
                             val distJson = SenderKeyHelper.exportDistributionJson(
                                 groupId = groupId,
                                 myUserId = myUserId,
-                                myIkSignPrivB64 = myIdentity.ikSignPrivB64
+                                myIkSignPrivB64 = myIdentity.ikSignPrivB64,
+                                myDeviceNum = myDeviceNum,
+                                epoch = membershipEpoch
                             )
                             DoubleRatchetHelper.encryptMessage(
-                                DoubleRatchetHelper.pairwiseSessionKey(memberId),
+                                DoubleRatchetHelper.pairwiseSessionKey(memberId, memberDev),
                                 distJson
                             )
                         } ?: return@withPermit
@@ -1027,6 +1408,7 @@ object E2eeSessionOrchestrator {
                                 userId = myUserId,
                                 groupId = groupId,
                                 recipientId = memberId,
+                                recipientDeviceNum = memberDev,
                                 epoch = membershipEpoch,
                                 distType = DIST_TYPE_SENDER_KEY,
                                 payload = encryptedDist
@@ -1034,7 +1416,7 @@ object E2eeSessionOrchestrator {
                             if (sendResp.isSuccessful && sendResp.body()?.status == "success") {
                                 synchronized(groupDistLock) {
                                     prefs.edit()
-                                        .putString(prefGroupPeerDist(groupId, memberId), expectedToken)
+                                        .putString(prefGroupPeerDist(groupId, memberId, memberDev), expectedToken)
                                         .commit()
                                 }
                             } else {
@@ -1042,7 +1424,7 @@ object E2eeSessionOrchestrator {
                             }
                         } catch (e: Exception) {
                             hadNetworkError = true
-                            logWarnDebug("Errore invio SenderKey dist a peer=$memberId: ${e.message}")
+                            logWarnDebug("Errore invio SenderKey dist a peer=$memberId dev=$memberDev: ${e.message}")
                         }
                     }
                 }
@@ -1060,18 +1442,21 @@ object E2eeSessionOrchestrator {
     fun deriveZeroKnowledgeCallKeysSync(
         context: Context,
         myUserId: Int,
-        peerUserId: Int
+        peerUserId: Int,
+        peerDeviceNum: Int = 1
     ): Pair<String, String>? {
-        if (myUserId <= 0 || peerUserId <= 0 || myUserId == peerUserId) return null
+        val effDev = peerDeviceNum.coerceAtLeast(1)
         val appCtx = context.applicationContext
+        val myDeviceNum = IdentityKeyManager.getMyDeviceNum(appCtx, myUserId)
+        if (myUserId <= 0 || peerUserId <= 0 || (myUserId == peerUserId && effDev == myDeviceNum)) return null
 
         val myIdentity = IdentityKeyManager.ensureLocalIdentity(appCtx, myUserId)
-        val peerIdentity = IdentityKeyManager.getTrustedIdentity(appCtx, peerUserId)
-            ?: fetchAndPinPeerIdentitySync(appCtx, myUserId, peerUserId)
+        val peerIdentity = IdentityKeyManager.getTrustedIdentity(appCtx, peerUserId, effDev)
+            ?: fetchAndPinPeerIdentitySync(appCtx, myUserId, peerUserId, effDev)
             ?: return null
 
         if (peerIdentity.trustState == TrustedIdentityEntity.STATE_KEY_CHANGED) {
-            logWarnDebug("Chiave chiamata bloccata (TOFU STATE_KEY_CHANGED) per peer=$peerUserId")
+            logWarnDebug("Chiave chiamata bloccata (TOFU STATE_KEY_CHANGED) per peer=$peerUserId dev=$effDev")
             return null
         }
 
@@ -1089,16 +1474,19 @@ object E2eeSessionOrchestrator {
         drPayload: String,
         forcePreferIncomingHandshake: Boolean = false,
         distributionId: Long = 0L,
-        messageId: Int = 0
+        messageId: Int = 0,
+        peerDeviceNum: Int = 1
     ): String? {
         if (!drPayload.startsWith(DoubleRatchetHelper.DR_PREFIX)) return null
-        if (myUserId <= 0 || peerUserId <= 0 || myUserId == peerUserId) return null
+        val appCtx = context?.applicationContext
+        val effDev = peerDeviceNum.coerceAtLeast(1)
+        val myDeviceNum = if (appCtx != null) IdentityKeyManager.getMyDeviceNum(appCtx, myUserId) else 1
+        if (myUserId <= 0 || peerUserId <= 0 || (myUserId == peerUserId && effDev == myDeviceNum)) return null
 
         // Fast-path: se già decifrato nel Vault locale, non toccare sessioni né OPK
         DoubleRatchetHelper.getVaultPlaintextForPayload(drPayload)?.let { return it }
 
-        val appCtx = context?.applicationContext
-        val primaryKey = DoubleRatchetHelper.pairwiseSessionKey(peerUserId)
+        val primaryKey = DoubleRatchetHelper.pairwiseSessionKey(peerUserId, effDev)
         val payloadHash = DoubleRatchetHelper.sha256Hex(drPayload)
 
         synchronized(pairwiseLock) {
@@ -1106,7 +1494,7 @@ object E2eeSessionOrchestrator {
 
             DoubleRatchetHelper.decryptMessage(primaryKey, drPayload)?.let { return it }
 
-            for (altKey in allAltSessionKeys(peerUserId)) {
+            for (altKey in allAltSessionKeys(peerUserId, effDev)) {
                 if (DoubleRatchetHelper.hasActiveSession(altKey)) {
                     DoubleRatchetHelper.decryptMessage(altKey, drPayload)?.let { return it }
                 }
@@ -1119,9 +1507,10 @@ object E2eeSessionOrchestrator {
             val x3dhHeader = DoubleRatchetHelper.extractX3dhInitHeader(drPayload)
             if (x3dhHeader != null) {
                 val parsedHeader = X3dhHelper.parseHeader(x3dhHeader)
+                val headerPeerDev = parsedHeader?.sdn?.takeIf { it > 0 } ?: effDev
                 val currentInitTs = DoubleRatchetHelper.getSessionInitTimestamp(primaryKey)
                 val incomingInitTs = parsedHeader?.ts ?: 0L
-                val existingTrust = IdentityKeyManager.getTrustedIdentity(appCtx, peerUserId)
+                val existingTrust = IdentityKeyManager.getTrustedIdentity(appCtx, peerUserId, headerPeerDev)
                 if (existingTrust?.trustState == TrustedIdentityEntity.STATE_KEY_CHANGED) {
                     return null
                 }
@@ -1129,14 +1518,14 @@ object E2eeSessionOrchestrator {
                     existingTrust.ikSignPubB64 == parsedHeader.ikSignA &&
                     existingTrust.ikDhPubB64 == parsedHeader.ikDhA
                 val isRejectedOldKey = existingTrust != null && parsedHeader != null && !keysMatch &&
-                    IdentityKeyManager.isRejectedPeerIdentity(appCtx, peerUserId, parsedHeader.ikSignA, parsedHeader.ikDhA)
+                    IdentityKeyManager.isRejectedPeerIdentity(appCtx, peerUserId, parsedHeader.ikSignA, parsedHeader.ikDhA, headerPeerDev)
                 val isOlderThanResolution = existingTrust != null && parsedHeader != null &&
-                    IdentityKeyManager.isOlderThanPeerResolution(appCtx, peerUserId, incomingInitTs)
+                    IdentityKeyManager.isOlderThanPeerResolution(appCtx, peerUserId, incomingInitTs, headerPeerDev)
 
                 val prefs = appCtx?.let { try { SecurePrefs.get(it) } catch (_: Exception) { null } }
-                val lastPeerRekeyDistId = prefs?.getLong(prefLastPeerRekeyDistId(peerUserId), 0L) ?: 0L
-                val lastPeerRekeyTs = prefs?.getLong(prefLastPeerRekeyTs(peerUserId), 0L) ?: 0L
-                val lastPeerX3dhMsgId = prefs?.getInt(prefLastPeerX3dhMsgId(peerUserId), 0) ?: 0
+                val lastPeerRekeyDistId = prefs?.getLong(prefLastPeerRekeyDistId(peerUserId, headerPeerDev), 0L) ?: 0L
+                val lastPeerRekeyTs = prefs?.getLong(prefLastPeerRekeyTs(peerUserId, headerPeerDev), 0L) ?: 0L
+                val lastPeerX3dhMsgId = prefs?.getInt(prefLastPeerX3dhMsgId(peerUserId, headerPeerDev), 0) ?: 0
 
                 // Prefer server-monotonic IDs (distributionId / messageId) to eliminate clock-skew failures
                 val isOlderHistoricalHandshake = when {
@@ -1166,7 +1555,7 @@ object E2eeSessionOrchestrator {
                 }
 
                 if (isOlderHistoricalHandshake) {
-                    val histKey = "pw_hist_${peerUserId}_${payloadHash.take(12)}"
+                    val histKey = "pw_hist_${peerUserId}_d${headerPeerDev}_${payloadHash.take(12)}"
                     val acceptedHist = X3dhHelper.acceptSession(
                         myUserId = myUserId,
                         peerUserId = peerUserId,
@@ -1174,27 +1563,29 @@ object E2eeSessionOrchestrator {
                         sessionAliasKey = histKey,
                         context = appCtx,
                         allowIdentityUpdate = false,
-                        consumeOpkImmediately = false
+                        consumeOpkImmediately = false,
+                        myDeviceNum = myDeviceNum,
+                        peerDeviceNum = headerPeerDev
                     )
                     if (acceptedHist != null) {
                         val decrypted = DoubleRatchetHelper.decryptMessage(histKey, drPayload)
                         DoubleRatchetHelper.resetSessionKeepVault(histKey)
                         if (decrypted != null) {
                             if (parsedHeader != null) {
-                                X3dhHelper.finalizeAcceptedOpk(myUserId, peerUserId, parsedHeader, appCtx)
+                                X3dhHelper.finalizeAcceptedOpk(myUserId, peerUserId, parsedHeader, appCtx, headerPeerDev)
                             }
                             return decrypted
                         }
                     }
-                    if (IdentityKeyManager.isIdentityAllowedForSend(appCtx, peerUserId)) {
+                    if (IdentityKeyManager.isIdentityAllowedForSend(appCtx, peerUserId, headerPeerDev)) {
                         recordFailedX3dh(peerUserId, payloadHash)
                     }
                     return null
                 }
 
                 val prevPrimaryJson = DoubleRatchetHelper.exportSessionJson(primaryKey)
-                val prevAlts = allAltSessionKeys(peerUserId).map { it to DoubleRatchetHelper.exportSessionJson(it) }
-                pushAltSessionLocked(peerUserId, prevPrimaryJson)
+                val prevAlts = allAltSessionKeys(peerUserId, headerPeerDev).map { it to DoubleRatchetHelper.exportSessionJson(it) }
+                pushAltSessionLocked(peerUserId, prevPrimaryJson, headerPeerDev)
                 DoubleRatchetHelper.resetSessionKeepVault(primaryKey)
 
                 val acceptedAlias = X3dhHelper.acceptSession(
@@ -1203,24 +1594,26 @@ object E2eeSessionOrchestrator {
                     x3dhInitHeaderJson = x3dhHeader,
                     sessionAliasKey = primaryKey,
                     context = appCtx,
-                    consumeOpkImmediately = false
+                    consumeOpkImmediately = false,
+                    myDeviceNum = myDeviceNum,
+                    peerDeviceNum = headerPeerDev
                 )
                 if (acceptedAlias != null) {
                     val decrypted = DoubleRatchetHelper.decryptMessage(primaryKey, drPayload)
                     if (decrypted != null) {
                         if (parsedHeader != null) {
-                            X3dhHelper.finalizeAcceptedOpk(myUserId, peerUserId, parsedHeader, appCtx)
+                            X3dhHelper.finalizeAcceptedOpk(myUserId, peerUserId, parsedHeader, appCtx, headerPeerDev)
                             if (prefs != null) {
                                 val ed = prefs.edit()
                                 if (forcePreferIncomingHandshake) {
                                     if (distributionId > 0L) {
-                                        ed.putLong(prefLastPeerRekeyDistId(peerUserId), maxOf(lastPeerRekeyDistId, distributionId))
+                                        ed.putLong(prefLastPeerRekeyDistId(peerUserId, headerPeerDev), maxOf(lastPeerRekeyDistId, distributionId))
                                     } else if (incomingInitTs > 0L) {
-                                        ed.putLong(prefLastPeerRekeyTs(peerUserId), maxOf(lastPeerRekeyTs, incomingInitTs))
+                                        ed.putLong(prefLastPeerRekeyTs(peerUserId, headerPeerDev), maxOf(lastPeerRekeyTs, incomingInitTs))
                                     }
                                 }
                                 if (messageId > 0) {
-                                    ed.putInt(prefLastPeerX3dhMsgId(peerUserId), maxOf(lastPeerX3dhMsgId, messageId))
+                                    ed.putInt(prefLastPeerX3dhMsgId(peerUserId, headerPeerDev), maxOf(lastPeerX3dhMsgId, messageId))
                                 }
                                 ed.apply()
                             }
@@ -1237,7 +1630,7 @@ object E2eeSessionOrchestrator {
                 for ((altKey, json) in prevAlts) {
                     DoubleRatchetHelper.importSessionJson(altKey, json)
                 }
-                val postTrust = IdentityKeyManager.getTrustedIdentity(appCtx, peerUserId)
+                val postTrust = IdentityKeyManager.getTrustedIdentity(appCtx, peerUserId, headerPeerDev)
                 if (postTrust?.trustState == TrustedIdentityEntity.STATE_KEY_CHANGED) {
                     if (appCtx != null) notifyIdentityKeyChanged(appCtx, peerUserId)
                 } else if (!forcePreferIncomingHandshake) {
@@ -1249,12 +1642,32 @@ object E2eeSessionOrchestrator {
         }
     }
 
+    private fun extractDeviceItemsFromPayload(payload: IdentityKeysPayload?, userId: Int? = null): List<PeerIdentityKeyData> {
+        if (payload == null) return emptyList()
+        val fromMap = if (userId != null) {
+            payload.devicesByUser[userId.toString()].orEmpty()
+        } else {
+            payload.devicesByUser.values.flatten()
+        }
+        val base = if (fromMap.isNotEmpty()) {
+            fromMap
+        } else if (userId != null) {
+            payload.keys.filter { it.userId == userId }
+        } else {
+            payload.keys
+        }
+        // Sort primary devices first so CC-DEV-CERT-v1 verification sees the pinned primary before secondary devices
+        return base.sortedWith(compareBy<PeerIdentityKeyData> { it.userId }.thenBy { it.deviceNum.coerceAtLeast(1) })
+    }
+
     fun fetchAndPinPeerIdentitySync(
         context: Context,
         myUserId: Int,
-        peerUserId: Int
+        peerUserId: Int,
+        peerDeviceNum: Int = 1
     ): TrustedIdentityEntity? {
         if (myUserId <= 0 || peerUserId <= 0) return null
+        val effDev = peerDeviceNum.coerceAtLeast(1)
         val appCtx = context.applicationContext
         return try {
             if (isIdentityKeysEndpointAvailable()) {
@@ -1265,12 +1678,11 @@ object E2eeSessionOrchestrator {
                     ).execute()
                     val idBody = idResp.body()
                     if (idResp.isSuccessful && idBody?.status == "success") {
-                        val item = idBody.data?.firstOrNull { it.userId == peerUserId }
-                        if (item != null &&
-                            item.identitySignKey.isNotBlank() &&
-                            item.identityDhKey.isNotBlank() &&
-                            item.identityDhSig.isNotBlank()
-                        ) {
+                        val allForPeer = extractDeviceItemsFromPayload(idBody.data, peerUserId)
+                        var targetEntity: TrustedIdentityEntity? = null
+                        for (item in allForPeer) {
+                            val dNum = item.deviceNum.coerceAtLeast(1)
+                            if (item.identitySignKey.isBlank() || item.identityDhKey.isBlank() || item.identityDhSig.isBlank()) continue
                             val sigOk = IdentityKeyManager.verifyIkDhSignature(
                                 userId = peerUserId,
                                 ikSignPubB64 = item.identitySignKey,
@@ -1278,21 +1690,46 @@ object E2eeSessionOrchestrator {
                                 ikDhSigV1B64 = item.identityDhSig,
                                 ikDhSigV2B64 = item.identityDhSigV2
                             )
-                            if (sigOk) {
-                                val tofu = IdentityKeyManager.evaluateOrPinIdentity(
-                                    context = appCtx,
-                                    peerUserId = peerUserId,
-                                    ikSignPubB64 = item.identitySignKey,
-                                    ikDhPubB64 = item.identityDhKey
-                                )
-                                return tofu.entity
-                            }
+                            if (!sigOk) continue
+                            val tofu = IdentityKeyManager.evaluateOrPinIdentity(
+                                context = appCtx,
+                                peerUserId = peerUserId,
+                                ikSignPubB64 = item.identitySignKey,
+                                ikDhPubB64 = item.identityDhKey,
+                                deviceNum = dNum,
+                                authByDeviceNum = item.authByDeviceNum,
+                                authCertSig = item.authCertSig,
+                                authCertTs = item.authCertTs,
+                                platform = item.platform,
+                                isPrimary = item.isPrimary ?: (dNum == 1)
+                            )
+                            if (dNum == effDev) targetEntity = tofu.entity
                         }
+                        if (targetEntity != null) return targetEntity
                     } else if (idBody?.message?.contains("non valida", ignoreCase = true) == true) {
                         markIdentityKeysEndpointUnsupported()
                     }
                 } catch (_: Exception) {
                 }
+            }
+
+            if (effDev > 1 || peerUserId == myUserId) {
+                val (bundle, _) = fetchRemoteBundleSync(myUserId, peerUserId, effDev)
+                if (bundle != null && IdentityKeyManager.verifyRemoteBundle(bundle)) {
+                    return IdentityKeyManager.evaluateOrPinIdentity(
+                        context = appCtx,
+                        peerUserId = peerUserId,
+                        ikSignPubB64 = bundle.ikSignPubB64,
+                        ikDhPubB64 = bundle.ikDhPubB64,
+                        deviceNum = effDev,
+                        authByDeviceNum = bundle.authByDeviceNum,
+                        authCertSig = bundle.authCertSig,
+                        authCertTs = bundle.authCertTs,
+                        platform = bundle.platform,
+                        isPrimary = bundle.isPrimary ?: (effDev == 1)
+                    ).entity
+                }
+                return null
             }
 
             val resp = ApiClient.instance.getPrekeyBundle(
@@ -1302,30 +1739,24 @@ object E2eeSessionOrchestrator {
             val data = if (resp.isSuccessful && resp.body()?.status == "success") resp.body()?.data else null
             if (data == null) return null
 
-            val remoteBundle = IdentityKeyManager.RemotePreKeyBundle(
-                userId = data.userId,
-                ikSignPubB64 = data.identitySignKey,
-                ikDhPubB64 = data.identityDhKey,
-                ikDhSigB64 = data.identityDhSig,
-                ikDhSigV2B64 = data.identityDhSigV2,
-                spkId = data.spkId,
-                spkPubB64 = data.spkPub,
-                spkSigB64 = data.spkSig,
-                spkCreatedAt = data.spkCreatedAt,
-                opkId = data.opkId,
-                opkPubB64 = data.opkPub
-            )
+            val remoteBundle = toRemoteBundle(data)
             if (!IdentityKeyManager.verifyRemoteBundle(remoteBundle)) return null
 
             val tofu = IdentityKeyManager.evaluateOrPinIdentity(
                 context = appCtx,
                 peerUserId = peerUserId,
                 ikSignPubB64 = remoteBundle.ikSignPubB64,
-                ikDhPubB64 = remoteBundle.ikDhPubB64
+                ikDhPubB64 = remoteBundle.ikDhPubB64,
+                deviceNum = remoteBundle.deviceNum,
+                authByDeviceNum = remoteBundle.authByDeviceNum,
+                authCertSig = remoteBundle.authCertSig,
+                authCertTs = remoteBundle.authCertTs,
+                platform = remoteBundle.platform,
+                isPrimary = remoteBundle.isPrimary ?: (remoteBundle.deviceNum == 1)
             )
             tofu.entity
         } catch (e: Exception) {
-            logWarnDebug("Errore fetchAndPinPeerIdentitySync per peer=$peerUserId: ${e.message}")
+            logWarnDebug("Errore fetchAndPinPeerIdentitySync per peer=$peerUserId dev=$effDev: ${e.message}")
             null
         }
     }
@@ -1408,7 +1839,8 @@ object E2eeSessionOrchestrator {
             val uploadedSpkId = prefs.getInt(prefUploadedSpkId(userId), -1)
             val uploadedIkSign = prefs.getString(prefUploadedIkSign(userId), null)
 
-            // Always check server identity before overwriting unless caller explicitly forced overwrite
+            // Always check server identity for MY deviceNum before overwriting unless caller explicitly forced overwrite
+            val myDeviceNum = IdentityKeyManager.getMyDeviceNum(appCtx, userId)
             if (!allowOverwriteDifferentServerIdentity && isIdentityKeysEndpointAvailable()) {
                 try {
                     val idResp = ApiClient.instance.getIdentityKeys(
@@ -1417,7 +1849,8 @@ object E2eeSessionOrchestrator {
                     ).execute()
                     val body = idResp.body()
                     if (idResp.isSuccessful && body?.status == "success") {
-                        val mine = body.data?.firstOrNull { it.userId == userId }
+                        val myDevices = extractDeviceItemsFromPayload(body.data, userId)
+                        val mine = myDevices.firstOrNull { it.deviceNum.coerceAtLeast(1) == myDeviceNum }
                         val serverMissingOrCorrupt = mine == null ||
                             mine.identitySignKey.isBlank() ||
                             mine.identityDhKey.isBlank() ||
@@ -1430,7 +1863,7 @@ object E2eeSessionOrchestrator {
                                 ikDhSigV2B64 = mine.identityDhSigV2
                             )
                         if (serverMissingOrCorrupt) {
-                            logWarnDebug("Bundle server mancante o corrotto per userId=$userId: ricarico bundle locale.")
+                            logWarnDebug("Bundle server mancante o corrotto per userId=$userId dev=$myDeviceNum: ricarico bundle locale.")
                             return if (uploadBundleSync(appCtx, userId, bundle)) {
                                 BundleSyncStatus.UPLOADED
                             } else {
@@ -1439,7 +1872,7 @@ object E2eeSessionOrchestrator {
                         }
                         if (mine!!.identitySignKey != bundle.ikSignPubB64 || mine.identityDhKey != bundle.ikDhPubB64) {
                             setServerIdentityMismatch(appCtx, userId, true)
-                            logWarnDebug("Disallineamento identità tra dispositivo locale e server per userId=$userId.")
+                            logWarnDebug("Disallineamento identità tra dispositivo locale dev=$myDeviceNum e server per userId=$userId.")
                             return BundleSyncStatus.SERVER_MISMATCH
                         }
                         setServerIdentityMismatch(appCtx, userId, false)
@@ -1584,7 +2017,7 @@ object E2eeSessionOrchestrator {
 
         if (resetIdentity) {
             DoubleRatchetHelper.clearAllSessionsKeepVault()
-            SenderKeyHelper.clearAll()
+            SenderKeyHelper.clearAllStatesKeepVault()
             IdentityKeyManager.clearUserKeys(appCtx, userId, purgeArchives = true)
             val prefs = SecurePrefs.get(appCtx)
             val editor = prefs.edit()
@@ -1620,8 +2053,10 @@ object E2eeSessionOrchestrator {
         appCtx: Context,
         senderId: Int,
         payloadJson: String,
-        distributionId: Long = 0L
+        distributionId: Long = 0L,
+        senderDeviceNum: Int = 1
     ): Boolean {
+        val effDev = senderDeviceNum.coerceAtLeast(1)
         if (senderId <= 0 || payloadJson.isBlank()) return false
         val notice = try {
             gson.fromJson(payloadJson, IdentityChangedNotice::class.java)
@@ -1642,14 +2077,14 @@ object E2eeSessionOrchestrator {
         if (!sigOk) return false
 
         val prefs = SecurePrefs.get(appCtx)
-        val lastDistId = prefs.getLong(prefLastIdNoticeDistId(senderId), 0L)
+        val lastDistId = prefs.getLong(prefLastIdNoticeDistId(senderId, effDev), 0L)
         if (distributionId > 0L && distributionId <= lastDistId) {
             return false
         }
-        if (IdentityKeyManager.isRejectedPeerIdentity(appCtx, senderId, notice.ikSignPubB64, notice.ikDhPubB64)) {
+        if (IdentityKeyManager.isRejectedPeerIdentity(appCtx, senderId, notice.ikSignPubB64, notice.ikDhPubB64, effDev)) {
             return false
         }
-        if (notice.timestamp > 0L && IdentityKeyManager.isOlderThanPeerResolution(appCtx, senderId, notice.timestamp)) {
+        if (notice.timestamp > 0L && IdentityKeyManager.isOlderThanPeerResolution(appCtx, senderId, notice.timestamp, effDev)) {
             return false
         }
 
@@ -1657,18 +2092,19 @@ object E2eeSessionOrchestrator {
             context = appCtx,
             peerUserId = senderId,
             ikSignPubB64 = notice.ikSignPubB64,
-            ikDhPubB64 = notice.ikDhPubB64
+            ikDhPubB64 = notice.ikDhPubB64,
+            deviceNum = effDev
         )
         if (distributionId > 0L) {
-            prefs.edit().putLong(prefLastIdNoticeDistId(senderId), distributionId).apply()
+            prefs.edit().putLong(prefLastIdNoticeDistId(senderId, effDev), distributionId).apply()
         }
         lastPeerIdentityPollMs[senderId] = System.currentTimeMillis()
         if (tofu.keyChanged) {
             synchronized(pairwiseLock) {
-                DoubleRatchetHelper.resetSessionKeepVault(DoubleRatchetHelper.pairwiseSessionKey(senderId))
+                DoubleRatchetHelper.resetSessionKeepVault(DoubleRatchetHelper.pairwiseSessionKey(senderId, effDev))
             }
             notifyIdentityKeyChanged(appCtx, senderId)
-            logWarnDebug("Ricevuto avviso cambio identità TOFU fail-closed per peer=$senderId")
+            logWarnDebug("Ricevuto avviso cambio identità TOFU fail-closed per peer=$senderId dev=$effDev")
             return true
         }
         return false
@@ -1713,10 +2149,11 @@ object E2eeSessionOrchestrator {
         scope.launch {
             var allSent = true
             try {
+                val myDevNum = IdentityKeyManager.getMyDeviceNum(appCtx, myUserId)
                 val groupsResp = ApiClient.instance.getUserGroups(userId = myUserId).execute()
                 if (!groupsResp.isSuccessful || groupsResp.body()?.status != "success") return@launch
                 val groups = groupsResp.body()?.data.orEmpty()
-                val sentPairs = HashSet<String>()
+                val peerFirstGroup = LinkedHashMap<Int, Pair<Int, Int>>() // uid -> (groupId, epoch)
                 for (grp in groups) {
                     val memResp = ApiClient.instance.getGroupMembers(groupId = grp.id).execute()
                     if (!memResp.isSuccessful) {
@@ -1725,20 +2162,55 @@ object E2eeSessionOrchestrator {
                     }
                     val members = memResp.body()?.data.orEmpty()
                     for (m in members) {
-                        if (m.userId > 0 && m.userId != myUserId && sentPairs.add("${grp.id}:${m.userId}")) {
-                            try {
-                                val r = ApiClient.instance.sendKeyDistribution(
-                                    userId = myUserId,
-                                    groupId = grp.id,
-                                    recipientId = m.userId,
-                                    epoch = grp.membershipEpoch,
-                                    distType = DIST_TYPE_IDENTITY_CHANGED,
-                                    payload = noticeJson
-                                ).execute()
-                                if (!r.isSuccessful || r.body()?.status != "success") allSent = false
-                            } catch (_: Exception) {
-                                allSent = false
+                        if (m.userId > 0 && !peerFirstGroup.containsKey(m.userId)) {
+                            peerFirstGroup[m.userId] = grp.id to grp.membershipEpoch
+                        }
+                    }
+                }
+                if (!peerFirstGroup.containsKey(myUserId)) {
+                    val fallbackGrp = groups.firstOrNull()
+                    peerFirstGroup[myUserId] = (fallbackGrp?.id ?: 0) to (fallbackGrp?.membershipEpoch ?: 1)
+                }
+
+                // Resolve all active devices for every peer + self so secondary and sibling devices receive identity_changed
+                val targetDevicesByUser = HashMap<Int, List<Int>>()
+                if (isIdentityKeysEndpointAvailable() && peerFirstGroup.isNotEmpty()) {
+                    try {
+                        val idResp = ApiClient.instance.getIdentityKeys(
+                            userId = myUserId,
+                            targetUserIdsJson = gson.toJson(peerFirstGroup.keys.toList())
+                        ).execute()
+                        if (idResp.isSuccessful && idResp.body()?.status == "success") {
+                            for (item in extractDeviceItemsFromPayload(idResp.body()?.data, null)) {
+                                if (item.userId <= 0) continue
+                                val dNum = item.deviceNum.coerceAtLeast(1)
+                                if (item.userId == myUserId && dNum == myDevNum) continue
+                                targetDevicesByUser[item.userId] =
+                                    (targetDevicesByUser[item.userId].orEmpty() + dNum).distinct()
                             }
+                        }
+                    } catch (_: Exception) {
+                    }
+                }
+
+                for ((targetUid, grpMeta) in peerFirstGroup) {
+                    val devNums = targetDevicesByUser[targetUid]?.takeIf { it.isNotEmpty() }
+                        ?: if (targetUid == myUserId) emptyList() else listOf(1)
+                    for (dNum in devNums) {
+                        if (targetUid == myUserId && dNum == myDevNum) continue
+                        try {
+                            val r = ApiClient.instance.sendKeyDistribution(
+                                userId = myUserId,
+                                groupId = if (targetUid == myUserId) 0 else grpMeta.first,
+                                recipientId = targetUid,
+                                recipientDeviceNum = dNum,
+                                epoch = grpMeta.second,
+                                distType = DIST_TYPE_IDENTITY_CHANGED,
+                                payload = noticeJson
+                            ).execute()
+                            if (!r.isSuccessful || r.body()?.status != "success") allSent = false
+                        } catch (_: Exception) {
+                            allSent = false
                         }
                     }
                 }
@@ -1800,10 +2272,11 @@ object E2eeSessionOrchestrator {
                 ).execute()
                 val body = resp.body()
                 if (resp.isSuccessful && body?.status == "success") {
-                    val list = body.data.orEmpty()
+                    val list = extractDeviceItemsFromPayload(body.data, null)
                     val ts = System.currentTimeMillis()
                     duePeers.forEach { lastPeerIdentityPollMs[it] = ts }
                     for (item in list) {
+                        val dNum = item.deviceNum.coerceAtLeast(1)
                         if (item.userId <= 0 || item.identitySignKey.isBlank() || item.identityDhKey.isBlank() || item.identityDhSig.isBlank()) continue
                         val sigOk = IdentityKeyManager.verifyIkDhSignature(
                             userId = item.userId,
@@ -1817,12 +2290,18 @@ object E2eeSessionOrchestrator {
                             context = appCtx,
                             peerUserId = item.userId,
                             ikSignPubB64 = item.identitySignKey,
-                            ikDhPubB64 = item.identityDhKey
+                            ikDhPubB64 = item.identityDhKey,
+                            deviceNum = dNum,
+                            authByDeviceNum = item.authByDeviceNum,
+                            authCertSig = item.authCertSig,
+                            authCertTs = item.authCertTs,
+                            platform = item.platform,
+                            isPrimary = item.isPrimary ?: (dNum == 1)
                         )
                         if (tofu.keyChanged) {
                             anyKeyChanged = true
                             synchronized(pairwiseLock) {
-                                DoubleRatchetHelper.resetSessionKeepVault(DoubleRatchetHelper.pairwiseSessionKey(item.userId))
+                                DoubleRatchetHelper.resetSessionKeepVault(DoubleRatchetHelper.pairwiseSessionKey(item.userId, dNum))
                             }
                             notifyIdentityKeyChanged(appCtx, item.userId)
                         }
@@ -1850,38 +2329,41 @@ object E2eeSessionOrchestrator {
         return anyKeyChanged
     }
 
-    fun clearRecoveryStateForPeer(context: Context, peerUserId: Int, groupId: Int = 0) {
+    fun clearRecoveryStateForPeer(context: Context, peerUserId: Int, groupId: Int = 0, peerDeviceNum: Int = 1) {
         if (peerUserId <= 0) return
+        val effDev = peerDeviceNum.coerceAtLeast(1)
         val appCtx = context.applicationContext
         val prefs = SecurePrefs.get(appCtx)
         val editor = prefs.edit()
         val allKeys = prefs.all.keys.toList()
+        val exactHealedRegex = Regex("_${peerUserId}$")
+        val devScopedRegex = Regex("_${peerUserId}(?:_d\\d+)?$")
         for (key in allKeys) {
-            if (key.startsWith("e2ee_last_healed_") && key.endsWith("_$peerUserId")) {
+            if (key.startsWith("e2ee_last_healed_") && exactHealedRegex.containsMatchIn(key)) {
                 editor.remove(key)
             }
-            if (key.startsWith("sk_dist_") && key.endsWith("_$peerUserId")) {
+            if (key.startsWith("sk_dist_") && devScopedRegex.containsMatchIn(key)) {
                 editor.remove(key)
             }
-            if (key.startsWith("e2ee_rec_bo_") && key.endsWith("_$peerUserId")) {
+            if (key.startsWith("e2ee_rec_bo_") && devScopedRegex.containsMatchIn(key)) {
                 editor.remove(key)
             }
-            if (key.startsWith("e2ee_rec_dist_") && key.endsWith("_$peerUserId")) {
+            if (key.startsWith("e2ee_rec_dist_") && devScopedRegex.containsMatchIn(key)) {
                 editor.remove(key)
             }
         }
         if (groupId > 0) {
-            editor.remove(prefGroupPeerDist(groupId, peerUserId))
+            editor.remove(prefGroupPeerDist(groupId, peerUserId, effDev))
             editor.remove(prefLastHealedMsgId(groupId, peerUserId))
             editor.remove(prefLastHealedAtMs(groupId, peerUserId))
             lastChatRealignMs.remove(groupId)
         }
-        editor.remove(prefLastPeerRekeyTs(peerUserId))
-        editor.remove(prefLastPeerRekeyDistId(peerUserId))
-        editor.remove(prefLastPeerX3dhMsgId(peerUserId))
+        editor.remove(prefLastPeerRekeyTs(peerUserId, effDev))
+        editor.remove(prefLastPeerRekeyDistId(peerUserId, effDev))
+        editor.remove(prefLastPeerX3dhMsgId(peerUserId, effDev))
         editor.commit()
 
-        recoveryCooldowns.keys.removeIf { it.endsWith(":$peerUserId") }
+        recoveryCooldowns.keys.removeIf { it.endsWith(":$peerUserId") || it.contains(":$peerUserId:") }
         lastRekeySentMs.remove(peerUserId)
         lastPeerIdentityPollMs.remove(peerUserId)
         clearFailedX3dhForPeer(peerUserId)
@@ -1895,15 +2377,17 @@ object E2eeSessionOrchestrator {
         context: Context,
         myUserId: Int,
         peerUserId: Int,
-        groupId: Int = 0
+        groupId: Int = 0,
+        peerDeviceNum: Int = 1
     ) {
         if (myUserId <= 0 || peerUserId <= 0) return
+        val effDev = peerDeviceNum.coerceAtLeast(1)
         val appCtx = context.applicationContext
-        val primaryKey = DoubleRatchetHelper.pairwiseSessionKey(peerUserId)
-        clearRecoveryStateForPeer(appCtx, peerUserId, groupId)
+        val primaryKey = DoubleRatchetHelper.pairwiseSessionKey(peerUserId, effDev)
+        clearRecoveryStateForPeer(appCtx, peerUserId, groupId, effDev)
         synchronized(pairwiseLock) {
             DoubleRatchetHelper.resetSessionKeepVault(primaryKey)
-            allAltSessionKeys(peerUserId).forEach { DoubleRatchetHelper.resetSessionKeepVault(it) }
+            allAltSessionKeys(peerUserId, effDev).forEach { DoubleRatchetHelper.resetSessionKeepVault(it) }
         }
     }
 
@@ -2064,7 +2548,8 @@ object E2eeSessionOrchestrator {
                             myUserId = myUserId,
                             peerUserId = resolvedPeer,
                             drPayload = cand.message,
-                            messageId = cand.id
+                            messageId = cand.id,
+                            peerDeviceNum = cand.senderDeviceNum
                         )
                         if (decrypted != null) {
                             repairedSteps.add("accepted_peer_x3dh")
@@ -2157,28 +2642,30 @@ object E2eeSessionOrchestrator {
                     repairedSteps = repairedSteps
                 )
             } else {
-                // Chat di gruppo (Sender Keys SK1): reset pairwise SOLO per i sender falliti!
-                val hadOwnSk = SenderKeyHelper.hasOwnSenderKey(groupId, myUserId)
+                // Chat di gruppo (Sender Keys SK1/SK2): reset pairwise SOLO per i sender falliti!
+                val myDeviceNum = IdentityKeyManager.getMyDeviceNum(appCtx, myUserId)
+                val hadOwnSk = SenderKeyHelper.hasOwnSenderKey(groupId, myUserId, myDeviceNum)
                 if (!hadOwnSk || forceRenegotiate) {
                     clearGroupDistributionCache(appCtx, groupId)
-                    SenderKeyHelper.rotateMySenderKey(groupId, myUserId)
+                    SenderKeyHelper.rotateMySenderKey(groupId, myUserId, myDeviceNum)
                     repairedSteps.add("sender_key_rotated")
                 }
 
-                val failedSkBySender = HashMap<Int, Message>()
+                val failedSkBySender = HashMap<Pair<Int, Int>, Message>()
                 if (failedMessageIds.isNotEmpty()) {
                     for (msg in messages) {
-                        if (msg.userId <= 0 || msg.userId == myUserId || msg.isViewOnce) continue
+                        if (msg.userId <= 0 || (msg.userId == myUserId && msg.senderDeviceNum == myDeviceNum) || msg.isViewOnce) continue
                         if (!failedMessageIds.contains(msg.id)) continue
-                        if (msg.message.startsWith(SenderKeyHelper.SK_PREFIX)) {
-                            val prev = failedSkBySender[msg.userId]
+                        if (SenderKeyHelper.isSkPayload(msg.message)) {
+                            val key = msg.userId to msg.senderDeviceNum.coerceAtLeast(1)
+                            val prev = failedSkBySender[key]
                             if (prev == null || msg.id > prev.id) {
-                                failedSkBySender[msg.userId] = msg
+                                failedSkBySender[key] = msg
                             }
                         }
                     }
                 }
-                val failingSenderIds = failedSkBySender.keys.toSet()
+                val failingSenderIds = failedSkBySender.keys.map { it.first }.toSet()
 
                 onStep?.invoke(RealignStep.DISTRIBUTING_SENDER_KEY)
                 val grpRes = ensureGroupSenderKeyDistributedSync(
@@ -2198,9 +2685,10 @@ object E2eeSessionOrchestrator {
                 var requestedCount = 0
                 if (failedSkBySender.isNotEmpty()) {
                     onStep?.invoke(RealignStep.REQUESTING_PEER_KEYS)
-                    for ((senderId, failedMsg) in failedSkBySender) {
+                    for ((senderPair, failedMsg) in failedSkBySender) {
+                        val (senderId, senderDev) = senderPair
                         if (allBlocked.contains(senderId)) continue
-                        if (!IdentityKeyManager.isIdentityAllowedForSend(appCtx, senderId)) continue
+                        if (!IdentityKeyManager.isIdentityAllowedForSend(appCtx, senderId, senderDev)) continue
                         val hdr = SenderKeyHelper.parseEnvelopeHeader(failedMsg.message) ?: continue
                         val sent = sendRecoveryRequestSync(
                             appCtx = appCtx,
@@ -2209,7 +2697,8 @@ object E2eeSessionOrchestrator {
                             groupId = groupId,
                             type = DIST_TYPE_SENDER_KEY_REQUEST,
                             failedChainId = hdr.chainId,
-                            resetPairwise = !forceRenegotiate // avoid double-reset if we already reset above
+                            resetPairwise = !forceRenegotiate, // avoid double-reset if we already reset above
+                            peerDeviceNum = senderDev
                         )
                         if (sent) {
                             markMessagesHealedUpTo(appCtx, groupId, senderId, failedMsg.id)
@@ -2265,16 +2754,20 @@ object E2eeSessionOrchestrator {
     private fun resetAndEnsurePairwiseSessionSync(
         appCtx: Context,
         myUserId: Int,
-        peerUserId: Int
+        peerUserId: Int,
+        peerDeviceNum: Int = 1,
+        remoteBundleOpt: IdentityKeyManager.RemotePreKeyBundle? = null
     ): PairwiseResult {
-        if (myUserId <= 0 || peerUserId <= 0 || myUserId == peerUserId) {
+        val effDev = peerDeviceNum.coerceAtLeast(1)
+        val myDeviceNum = IdentityKeyManager.getMyDeviceNum(appCtx, myUserId)
+        if (myUserId <= 0 || peerUserId <= 0 || (myUserId == peerUserId && effDev == myDeviceNum)) {
             return PairwiseResult(ready = false)
         }
-        val primaryKey = DoubleRatchetHelper.pairwiseSessionKey(peerUserId)
+        val primaryKey = DoubleRatchetHelper.pairwiseSessionKey(peerUserId, effDev)
         val prevPrimaryJson: String?
 
         synchronized(pairwiseLock) {
-            val existingTrust = IdentityKeyManager.getTrustedIdentity(appCtx, peerUserId)
+            val existingTrust = IdentityKeyManager.getTrustedIdentity(appCtx, peerUserId, effDev)
             if (existingTrust?.trustState == TrustedIdentityEntity.STATE_KEY_CHANGED) {
                 return PairwiseResult(ready = false, keyChanged = true)
             }
@@ -2282,9 +2775,12 @@ object E2eeSessionOrchestrator {
         }
 
         // Fetch bundle OUTSIDE pairwiseLock
-        val (remoteBundle, err) = fetchRemoteBundleSync(myUserId, peerUserId)
-        if (remoteBundle == null) {
-            return err ?: PairwiseResult(ready = false, networkError = true)
+        val remoteBundle = remoteBundleOpt ?: run {
+            val (fetched, err) = fetchRemoteBundleSync(myUserId, peerUserId, effDev)
+            if (fetched == null) {
+                return err ?: PairwiseResult(ready = false, networkError = true)
+            }
+            fetched
         }
         if (!IdentityKeyManager.verifyRemoteBundle(remoteBundle)) {
             return PairwiseResult(ready = false)
@@ -2295,7 +2791,13 @@ object E2eeSessionOrchestrator {
                 context = appCtx,
                 peerUserId = peerUserId,
                 ikSignPubB64 = remoteBundle.ikSignPubB64,
-                ikDhPubB64 = remoteBundle.ikDhPubB64
+                ikDhPubB64 = remoteBundle.ikDhPubB64,
+                deviceNum = effDev,
+                authByDeviceNum = remoteBundle.authByDeviceNum,
+                authCertSig = remoteBundle.authCertSig,
+                authCertTs = remoteBundle.authCertTs,
+                platform = remoteBundle.platform,
+                isPrimary = remoteBundle.isPrimary ?: (effDev == 1)
             )
             if (!tofu.allowed || tofu.keyChanged) {
                 if (tofu.keyChanged) {
@@ -2305,13 +2807,14 @@ object E2eeSessionOrchestrator {
                 return PairwiseResult(ready = false, keyChanged = true)
             }
 
-            pushAltSessionLocked(peerUserId, prevPrimaryJson)
+            pushAltSessionLocked(peerUserId, prevPrimaryJson, effDev)
             DoubleRatchetHelper.resetSessionKeepVault(primaryKey)
             val initiated = X3dhHelper.initiateSession(
                 myUserId = myUserId,
                 remoteBundle = remoteBundle,
                 sessionAliasKey = primaryKey,
-                context = appCtx
+                context = appCtx,
+                myDeviceNum = myDeviceNum
             )
             if (initiated == null) {
                 DoubleRatchetHelper.importSessionJson(primaryKey, prevPrimaryJson)
@@ -2354,8 +2857,10 @@ object E2eeSessionOrchestrator {
         expectedGroupId: Int = 0,
         myUserId: Int = 0,
         expectedType: String = "",
-        distributionId: Long = 0L
+        distributionId: Long = 0L,
+        expectedSenderDeviceNum: Int = 1
     ): RecoveryVerifyOutcome {
+        val effDev = expectedSenderDeviceNum.coerceAtLeast(1)
         if (expectedSenderId <= 0 || payloadJson.isBlank()) {
             return RecoveryVerifyOutcome(RecoveryVerifyStatus.INVALID)
         }
@@ -2386,19 +2891,19 @@ object E2eeSessionOrchestrator {
 
         val prefs = context?.let { try { SecurePrefs.get(it) } catch (_: Exception) { null } }
         if (distributionId > 0L && prefs != null) {
-            val wmKey = prefLastRecoveryReqDistId(req.type, req.groupId, expectedSenderId)
+            val wmKey = prefLastRecoveryReqDistId(req.type, req.groupId, expectedSenderId, effDev)
             val prevWm = prefs.getLong(wmKey, 0L)
             if (distributionId <= prevWm) {
                 return RecoveryVerifyOutcome(RecoveryVerifyStatus.INVALID)
             }
         }
 
-        val peerTrust = IdentityKeyManager.getTrustedIdentity(context, expectedSenderId)
-            ?: (if (context != null && myUserId > 0) fetchAndPinPeerIdentitySync(context, myUserId, expectedSenderId) else null)
+        val peerTrust = IdentityKeyManager.getTrustedIdentity(context, expectedSenderId, effDev)
+            ?: (if (context != null && myUserId > 0) fetchAndPinPeerIdentitySync(context, myUserId, expectedSenderId, effDev) else null)
             ?: return RecoveryVerifyOutcome(if (myUserId <= 0) RecoveryVerifyStatus.INVALID else RecoveryVerifyStatus.NETWORK_ERROR)
 
         if (peerTrust.trustState == TrustedIdentityEntity.STATE_KEY_CHANGED) {
-            logWarnDebug("Richiesta recovery in attesa (TOFU STATE_KEY_CHANGED) per peer=$expectedSenderId")
+            logWarnDebug("Richiesta recovery in attesa (TOFU STATE_KEY_CHANGED) per peer=$expectedSenderId dev=$effDev")
             return RecoveryVerifyOutcome(RecoveryVerifyStatus.BLOCKED_TOFU)
         }
         val sigOk = EcdhHelper.verifySignature(
@@ -2408,7 +2913,7 @@ object E2eeSessionOrchestrator {
         )
         return if (sigOk) {
             if (distributionId > 0L && prefs != null) {
-                val wmKey = prefLastRecoveryReqDistId(req.type, req.groupId, expectedSenderId)
+                val wmKey = prefLastRecoveryReqDistId(req.type, req.groupId, expectedSenderId, effDev)
                 prefs.edit().putLong(wmKey, distributionId).apply()
             }
             RecoveryVerifyOutcome(RecoveryVerifyStatus.VALID, req)
@@ -2424,7 +2929,8 @@ object E2eeSessionOrchestrator {
         expectedGroupId: Int = 0,
         myUserId: Int = 0,
         expectedType: String = "",
-        distributionId: Long = 0L
+        distributionId: Long = 0L,
+        expectedSenderDeviceNum: Int = 1
     ): KeyRecoveryRequestPayload? {
         val outcome = verifyRecoveryRequestDetailed(
             context = context,
@@ -2433,7 +2939,8 @@ object E2eeSessionOrchestrator {
             expectedGroupId = expectedGroupId,
             myUserId = myUserId,
             expectedType = expectedType,
-            distributionId = distributionId
+            distributionId = distributionId,
+            expectedSenderDeviceNum = expectedSenderDeviceNum
         )
         return if (outcome.status == RecoveryVerifyStatus.VALID) outcome.request else null
     }
@@ -2445,15 +2952,18 @@ object E2eeSessionOrchestrator {
         groupId: Int,
         type: String,
         failedChainId: Int = 0,
-        resetPairwise: Boolean = true
+        resetPairwise: Boolean = true,
+        peerDeviceNum: Int = 1
     ): Boolean {
-        if (myUserId <= 0 || peerUserId <= 0 || myUserId == peerUserId || groupId <= 0) return false
-        val cooldownKey = "$type:$groupId:$peerUserId"
+        val effDev = peerDeviceNum.coerceAtLeast(1)
+        val myDeviceNum = IdentityKeyManager.getMyDeviceNum(appCtx, myUserId)
+        if (myUserId <= 0 || peerUserId <= 0 || (myUserId == peerUserId && effDev == myDeviceNum) || groupId <= 0) return false
+        val cooldownKey = if (effDev <= 1) "$type:$groupId:$peerUserId" else "$type:$groupId:$peerUserId:$effDev"
         val now = System.currentTimeMillis()
         val bo = loadRecoveryBackoff(appCtx, cooldownKey)
         if (bo.attempts >= RECOVERY_MAX_ATTEMPTS || now < bo.nextAllowedAtMs) return false
 
-        val trust = IdentityKeyManager.getTrustedIdentity(appCtx, peerUserId)
+        val trust = IdentityKeyManager.getTrustedIdentity(appCtx, peerUserId, effDev)
         if (trust?.trustState == TrustedIdentityEntity.STATE_KEY_CHANGED) return false
 
         val signedReq = buildSignedRecoveryRequest(
@@ -2471,6 +2981,7 @@ object E2eeSessionOrchestrator {
                 userId = myUserId,
                 groupId = groupId,
                 recipientId = peerUserId,
+                recipientDeviceNum = effDev,
                 epoch = epoch,
                 distType = type,
                 payload = gson.toJson(signedReq)
@@ -2485,7 +2996,7 @@ object E2eeSessionOrchestrator {
             }
             ok
         } catch (e: Exception) {
-            logWarnDebug("Errore invio $type a peer=$peerUserId: ${e.message}")
+            logWarnDebug("Errore invio $type a peer=$peerUserId dev=$effDev: ${e.message}")
             saveRecoveryBackoff(appCtx, cooldownKey, BackoffState(bo.attempts, System.currentTimeMillis() + RECOVERY_COOLDOWN_MS))
             false
         }
@@ -2495,32 +3006,37 @@ object E2eeSessionOrchestrator {
         appCtx: Context,
         myUserId: Int,
         req: KeyRecoveryRequestPayload,
-        fallbackEpoch: Int
+        fallbackEpoch: Int,
+        requesterDeviceNum: Int = 1
     ): Boolean {
-        if (myUserId <= 0 || req.requesterId <= 0 || req.groupId <= 0) return false
+        val effDev = requesterDeviceNum.coerceAtLeast(1)
+        val myDeviceNum = IdentityKeyManager.getMyDeviceNum(appCtx, myUserId)
+        if (myUserId <= 0 || req.requesterId <= 0 || req.groupId <= 0 || (req.requesterId == myUserId && effDev == myDeviceNum)) return false
         val prefs = SecurePrefs.get(appCtx)
-        prefs.edit().remove(prefGroupPeerDist(req.groupId, req.requesterId)).commit()
+        prefs.edit().remove(prefGroupPeerDist(req.groupId, req.requesterId, effDev)).commit()
 
         val pwRes = if (req.resetPairwise) {
-            resetAndEnsurePairwiseSessionSync(appCtx, myUserId, req.requesterId)
+            resetAndEnsurePairwiseSessionSync(appCtx, myUserId, req.requesterId, effDev)
         } else {
-            ensurePairwiseSessionSync(appCtx, myUserId, req.requesterId)
+            ensurePairwiseSessionForDeviceSync(appCtx, myUserId, req.requesterId, effDev)
         }
         if (!pwRes.ready || pwRes.keyChanged) return false
 
         val myIdentity = IdentityKeyManager.ensureLocalIdentity(appCtx, myUserId)
         val (stateChainId, epoch, encryptedDist) = synchronized(groupDistLock) {
-            val state = SenderKeyHelper.getOrCreateMySenderKey(req.groupId, myUserId)
+            val state = SenderKeyHelper.getOrCreateMySenderKey(req.groupId, myUserId, myDeviceNum)
+            val ep = prefs.getInt("membership_epoch_${req.groupId}", fallbackEpoch.coerceAtLeast(1))
             val distJson = SenderKeyHelper.exportDistributionJson(
                 groupId = req.groupId,
                 myUserId = myUserId,
-                myIkSignPrivB64 = myIdentity.ikSignPrivB64
+                myIkSignPrivB64 = myIdentity.ikSignPrivB64,
+                myDeviceNum = myDeviceNum,
+                epoch = ep
             )
             val enc = DoubleRatchetHelper.encryptMessage(
-                DoubleRatchetHelper.pairwiseSessionKey(req.requesterId),
+                DoubleRatchetHelper.pairwiseSessionKey(req.requesterId, effDev),
                 distJson
             )
-            val ep = prefs.getInt("membership_epoch_${req.groupId}", fallbackEpoch.coerceAtLeast(1))
             Triple(state.chainId, ep, enc)
         }
         if (encryptedDist == null) return false
@@ -2530,6 +3046,7 @@ object E2eeSessionOrchestrator {
                 userId = myUserId,
                 groupId = req.groupId,
                 recipientId = req.requesterId,
+                recipientDeviceNum = effDev,
                 epoch = epoch,
                 distType = DIST_TYPE_SENDER_KEY,
                 payload = encryptedDist
@@ -2538,13 +3055,13 @@ object E2eeSessionOrchestrator {
             if (ok) {
                 synchronized(groupDistLock) {
                     prefs.edit()
-                        .putString(prefGroupPeerDist(req.groupId, req.requesterId), "$stateChainId:$epoch")
+                        .putString(prefGroupPeerDist(req.groupId, req.requesterId, effDev), "$stateChainId:$epoch")
                         .commit()
                 }
             }
             ok
         } catch (e: Exception) {
-            logWarnDebug("Errore reinvio SenderKey su richiesta a peer=${req.requesterId}: ${e.message}")
+            logWarnDebug("Errore reinvio SenderKey su richiesta a peer=${req.requesterId} dev=$effDev: ${e.message}")
             false
         }
     }
@@ -2563,28 +3080,31 @@ object E2eeSessionOrchestrator {
         val failedIds = failedMessageIds.toSet()
 
         scope.launch {
-            // Inspect ALL failed messages per sender (pick highest failed message ID of the matching protocol)
-            val latestFailedBySender = HashMap<Int, Message>()
+            val myDeviceNum = IdentityKeyManager.getMyDeviceNum(appCtx, myUserId)
+            // Inspect ALL failed messages per (sender, deviceNum)
+            val latestFailedBySender = HashMap<Pair<Int, Int>, Message>()
             for (msg in snapshot) {
-                if (msg.userId <= 0 || msg.userId == myUserId || msg.isViewOnce) continue
+                if (msg.userId <= 0 || (msg.userId == myUserId && msg.senderDeviceNum == myDeviceNum) || msg.isViewOnce) continue
                 if (!failedIds.contains(msg.id)) continue
                 val isExpectedProtocol = if (isPrivateChat) {
                     msg.message.startsWith(DoubleRatchetHelper.DR_PREFIX)
                 } else {
-                    msg.message.startsWith(SenderKeyHelper.SK_PREFIX)
+                    SenderKeyHelper.isSkPayload(msg.message)
                 }
                 if (!isExpectedProtocol) continue
-                val prev = latestFailedBySender[msg.userId]
+                val key = msg.userId to msg.senderDeviceNum.coerceAtLeast(1)
+                val prev = latestFailedBySender[key]
                 if (prev == null || msg.id > prev.id) {
-                    latestFailedBySender[msg.userId] = msg
+                    latestFailedBySender[key] = msg
                 }
             }
             if (latestFailedBySender.isEmpty()) return@launch
 
             val prefs = SecurePrefs.get(appCtx)
             val now = System.currentTimeMillis()
-            for ((peerId, latestFailedMsg) in latestFailedBySender) {
-                if (!IdentityKeyManager.isIdentityAllowedForSend(appCtx, peerId)) continue
+            for ((senderPair, latestFailedMsg) in latestFailedBySender) {
+                val (peerId, peerDev) = senderPair
+                if (!IdentityKeyManager.isIdentityAllowedForSend(appCtx, peerId, peerDev)) continue
 
                 val healedPrefKey = prefLastHealedMsgId(groupId, peerId)
                 val healedAtKey = prefLastHealedAtMs(groupId, peerId)
@@ -2604,7 +3124,8 @@ object E2eeSessionOrchestrator {
                         groupId = groupId,
                         type = DIST_TYPE_SENDER_KEY_REQUEST,
                         failedChainId = hdr.chainId,
-                        resetPairwise = true
+                        resetPairwise = true,
+                        peerDeviceNum = peerDev
                     )
                     if (sent) {
                         markMessagesHealedUpTo(appCtx, groupId, peerId, latestFailedMsg.id)
@@ -2617,7 +3138,8 @@ object E2eeSessionOrchestrator {
                         peerUserId = peerId,
                         groupId = groupId,
                         type = DIST_TYPE_PAIRWISE_REKEY_REQUEST,
-                        resetPairwise = true
+                        resetPairwise = true,
+                        peerDeviceNum = peerDev
                     )
                     if (sent) {
                         markMessagesHealedUpTo(appCtx, groupId, peerId, latestFailedMsg.id)
@@ -2636,12 +3158,15 @@ object E2eeSessionOrchestrator {
         peerUserId: Int,
         groupId: Int = 0,
         verifyBundle: Boolean = true,
-        respectAdaptiveCooldown: Boolean = false
+        respectAdaptiveCooldown: Boolean = false,
+        peerDeviceNum: Int = 1
     ): PairwiseResult {
-        if (myUserId <= 0 || peerUserId <= 0 || myUserId == peerUserId) {
+        val effDev = peerDeviceNum.coerceAtLeast(1)
+        val appCtx = context.applicationContext
+        val myDeviceNum = IdentityKeyManager.getMyDeviceNum(appCtx, myUserId)
+        if (myUserId <= 0 || peerUserId <= 0 || (myUserId == peerUserId && effDev == myDeviceNum)) {
             return PairwiseResult(ready = false)
         }
-        val appCtx = context.applicationContext
         IdentityKeyManager.init(appCtx)
         X3dhHelper.init(appCtx)
         clearFailedX3dhForPeer(peerUserId)
@@ -2650,7 +3175,7 @@ object E2eeSessionOrchestrator {
             ensureLocalBundleUploadedSync(appCtx, myUserId, forceRotate = false)
         }
 
-        val primaryKey = DoubleRatchetHelper.pairwiseSessionKey(peerUserId)
+        val primaryKey = DoubleRatchetHelper.pairwiseSessionKey(peerUserId, effDev)
         val now = System.currentTimeMillis()
         val prevRekeySent = lastRekeySentMs[peerUserId] ?: 0L
         val existingHealthy = DoubleRatchetHelper.hasHealthySendSession(primaryKey)
@@ -2659,7 +3184,7 @@ object E2eeSessionOrchestrator {
             return PairwiseResult(ready = true)
         }
 
-        val result = resetAndEnsurePairwiseSessionSync(appCtx, myUserId, peerUserId)
+        val result = resetAndEnsurePairwiseSessionSync(appCtx, myUserId, peerUserId, effDev)
         val resolvedGroupId = if (groupId > 0) groupId else SecurePrefs.get(appCtx).getInt(prefPeerLastGroupId(peerUserId), 0)
 
         if (result.ready && resolvedGroupId > 0) {
@@ -2671,6 +3196,7 @@ object E2eeSessionOrchestrator {
                     ApiClient.instance.sendKeyDistribution(
                         userId = myUserId,
                         recipientId = peerUserId,
+                        recipientDeviceNum = effDev,
                         groupId = resolvedGroupId,
                         distType = DIST_TYPE_PAIRWISE_REKEY,
                         payload = drControl
@@ -2681,6 +3207,407 @@ object E2eeSessionOrchestrator {
             }
         }
         return result
+    }
+
+    // --- MULTI-DEVICE v80: DEVICE LINKING, CERTIFICATION & HISTORY SYNC ---
+
+    fun refreshMyDeviceCertStatusAsync(context: Context, userId: Int) {
+        if (userId <= 0) return
+        val appCtx = context.applicationContext
+        scope.launch {
+            try {
+                val resp = ApiClient.instance.listDevices().execute()
+                val data = if (resp.isSuccessful && resp.body()?.status == "success") resp.body()?.data else null
+                if (data != null) {
+                    val myDevNum = data.myDeviceNum.coerceAtLeast(1)
+                    IdentityKeyManager.setMyDeviceNum(appCtx, userId, myDevNum)
+                    val me = data.devices.firstOrNull { it.isCurrent || it.deviceNum == myDevNum }
+                    if (me != null) {
+                        IdentityKeyManager.setMyDevicePrimary(appCtx, userId, me.isPrimary)
+                        IdentityKeyManager.setMyDeviceCertified(appCtx, userId, me.certified || me.isPrimary)
+                    }
+                    LocalBroadcastManager.getInstance(appCtx).sendBroadcast(Intent(ACTION_DEVICES_CHANGED))
+                }
+            } catch (e: Exception) {
+                logWarnDebug("refreshMyDeviceCertStatusAsync errore: ${e.message}")
+            }
+        }
+    }
+
+    /**
+     * Imports a decrypted `history_sync` JSON payload from an own sibling device into the local encrypted
+     * SQLCipher Vault (`dr_vault`) by matching message IDs against cached/fetched server ciphertexts.
+     * Accepts both contract #14 (`message_id`/`sender_user_id`/`plaintext`) and #11 (`id`/`user_id`/`text`).
+     */
+    private fun importHistorySyncPayload(appCtx: Context, decryptedJson: String): Boolean {
+        return try {
+            val root = gson.fromJson(decryptedJson, JsonObject::class.java) ?: return false
+            val arr = root.getAsJsonArray("messages") ?: return false
+            if (arr.size() == 0) return false
+            val fallbackGroupId = root.get("group_id")?.asInt ?: 0
+            val vaultDao = AppDatabase.getInstance(appCtx).vaultDao()
+            val myUserId = SecurePrefs.get(appCtx).getInt("USER_ID", -1)
+
+            // Group imported plaintexts by groupId -> messageId
+            val byGroup = HashMap<Int, MutableMap<Int, String>>()
+            val rawItems = mutableListOf<HistorySyncItem>()
+            for (elem in arr) {
+                val obj = elem?.asJsonObject ?: continue
+                val gId = obj.get("group_id")?.takeIf { !it.isJsonNull }?.asInt ?: fallbackGroupId
+                val msgId = obj.get("message_id")?.takeIf { !it.isJsonNull }?.asInt
+                    ?: obj.get("id")?.takeIf { !it.isJsonNull }?.asInt
+                    ?: continue
+                val text = obj.get("plaintext")?.takeIf { !it.isJsonNull }?.asString
+                    ?: obj.get("text")?.takeIf { !it.isJsonNull }?.asString
+                    ?: continue
+                val isViewOnce = obj.get("is_view_once")?.takeIf { !it.isJsonNull }?.asBoolean ?: false
+                if (gId <= 0 || msgId <= 0 || isViewOnce) continue
+
+                val fileKey = obj.get("file_key")?.takeIf { !it.isJsonNull }?.asString
+                val fileIv = obj.get("file_iv")?.takeIf { !it.isJsonNull }?.asString
+                val msgType = obj.get("message_type")?.takeIf { !it.isJsonNull }?.asString ?: "text"
+                val vaultText = if (!fileKey.isNullOrBlank() && !fileIv.isNullOrBlank() && !text.trimStart().startsWith("{")) {
+                    gson.toJson(
+                        FileMetadata(
+                            name = obj.get("file_name")?.takeIf { !it.isJsonNull }?.asString ?: "file",
+                            mime = obj.get("file_mime_type")?.takeIf { !it.isJsonNull }?.asString ?: "application/octet-stream",
+                            size = obj.get("file_size")?.takeIf { !it.isJsonNull }?.asLong ?: 0L,
+                            duration = obj.get("audio_duration")?.takeIf { !it.isJsonNull }?.asInt,
+                            caption = text.ifBlank { null },
+                            fileKeyHex = fileKey,
+                            fileIvHex = fileIv,
+                            msgType = msgType
+                        )
+                    )
+                } else {
+                    text
+                }
+                byGroup.computeIfAbsent(gId) { HashMap() }[msgId] = vaultText
+                rawItems.add(
+                    HistorySyncItem(
+                        groupId = gId,
+                        messageId = msgId,
+                        senderUserId = obj.get("sender_user_id")?.takeIf { !it.isJsonNull }?.asInt
+                            ?: obj.get("user_id")?.takeIf { !it.isJsonNull }?.asInt ?: 0,
+                        senderDeviceNum = obj.get("sender_device_num")?.takeIf { !it.isJsonNull }?.asInt ?: 1,
+                        clientMsgId = obj.get("client_msg_id")?.takeIf { !it.isJsonNull }?.asString,
+                        username = obj.get("username")?.takeIf { !it.isJsonNull }?.asString,
+                        timestamp = obj.get("timestamp")?.takeIf { !it.isJsonNull }?.asString ?: "",
+                        plaintext = vaultText,
+                        messageType = msgType,
+                        isEdited = obj.get("is_edited")?.takeIf { !it.isJsonNull }?.asBoolean ?: false,
+                        isViewOnce = false,
+                        replyToMessageId = obj.get("reply_to_message_id")?.takeIf { !it.isJsonNull }?.asInt,
+                        fileId = obj.get("file_id")?.takeIf { !it.isJsonNull }?.asInt,
+                        fileName = obj.get("file_name")?.takeIf { !it.isJsonNull }?.asString,
+                        fileMimeType = obj.get("file_mime_type")?.takeIf { !it.isJsonNull }?.asString,
+                        fileSize = obj.get("file_size")?.takeIf { !it.isJsonNull }?.asLong,
+                        audioDuration = obj.get("audio_duration")?.takeIf { !it.isJsonNull }?.asInt,
+                        fileKey = fileKey,
+                        fileIv = fileIv
+                    )
+                )
+            }
+            if (byGroup.isEmpty()) return false
+
+            var storedCount = 0
+            val nowMs = System.currentTimeMillis()
+            for ((gId, plainById) in byGroup) {
+                val localMsgs = runCatching {
+                    runBlocking { LocalMessageManager.getMessagesForGroup(appCtx, gId) }
+                }.getOrDefault(emptyList())
+                val localIds = localMsgs.map { it.id }.toHashSet()
+                val hasMissing = plainById.keys.any { it !in localIds }
+                val serverMsgs = if (hasMissing && myUserId > 0) {
+                    val fetched = runCatching {
+                        val resp = ApiClient.instance.getMessages(groupId = gId, userId = myUserId, cacheBuster = nowMs).execute()
+                        if (resp.isSuccessful && resp.body()?.status == "success") {
+                            resp.body()?.data?.messages.orEmpty()
+                        } else emptyList()
+                    }.getOrDefault(emptyList())
+                    if (fetched.isNotEmpty()) {
+                        (localMsgs + fetched).distinctBy { it.id }
+                    } else localMsgs
+                } else {
+                    localMsgs
+                }
+
+                for (sm in serverMsgs) {
+                    val pt = plainById[sm.id] ?: continue
+                    if (sm.message.startsWith(DoubleRatchetHelper.DR_PREFIX) || SenderKeyHelper.isSkPayload(sm.message)) {
+                        val hash = DoubleRatchetHelper.sha256Hex(sm.message)
+                        vaultDao.insertEntrySync(
+                            VaultEntryEntity(
+                                ciphertextHash = hash,
+                                sessionId = "history_sync_g$gId",
+                                plaintext = pt,
+                                createdAt = nowMs
+                            )
+                        )
+                        storedCount++
+                    }
+                }
+            }
+
+            if (storedCount > 0) {
+                LocalBroadcastManager.getInstance(appCtx).sendBroadcast(Intent(ACTION_HISTORY_SYNCED))
+            }
+            storedCount > 0
+        } catch (e: Exception) {
+            logWarnDebug("Errore importHistorySyncPayload: ${e.message}")
+            false
+        }
+    }
+
+    /**
+     * Encrypts and sends up to [maxMessages] recent decrypted plaintexts (excluding view-once)
+     * to a newly linked/certified sibling device of [myUserId] via pairwise DR.
+     */
+    fun pushHistorySyncToDeviceSync(
+        context: Context,
+        myUserId: Int,
+        targetDeviceNum: Int,
+        maxMessages: Int = 300
+    ): Int {
+        val appCtx = context.applicationContext
+        val myDeviceNum = IdentityKeyManager.getMyDeviceNum(appCtx, myUserId)
+        val effTarget = targetDeviceNum.coerceAtLeast(1)
+        if (myUserId <= 0 || effTarget == myDeviceNum) return 0
+
+        val pwRes = ensurePairwiseSessionForDeviceSync(appCtx, myUserId, myUserId, effTarget)
+        if (!pwRes.ready || pwRes.keyChanged) return 0
+
+        val collected = mutableListOf<HistorySyncItem>()
+        try {
+            val gResp = ApiClient.instance.getUserGroups(userId = myUserId).execute()
+            val groups = if (gResp.isSuccessful && gResp.body()?.status == "success") gResp.body()?.data.orEmpty() else emptyList()
+            val prefs = SecurePrefs.get(appCtx)
+
+            for (grp in groups) {
+                if (collected.size >= maxMessages) break
+                val msgs = runBlocking { LocalMessageManager.getMessagesForGroup(appCtx, grp.id) }
+                if (msgs.isEmpty()) continue
+                val recent = msgs.takeLast(60)
+                val groupKey = prefs.getString("key_${grp.id}", "") ?: ""
+                val groupIv = prefs.getString("iv_${grp.id}", "") ?: ""
+
+                for (m in recent) {
+                    if (collected.size >= maxMessages) break
+                    if (m.isViewOnce || m.id <= 0) continue
+                    val pt = when {
+                        m.message.startsWith(DoubleRatchetHelper.DR_PREFIX) ->
+                            DoubleRatchetHelper.getVaultPlaintextForPayload(m.message)
+                        SenderKeyHelper.isSkPayload(m.message) ->
+                            DoubleRatchetHelper.getVaultPlaintextForPayload(m.message)
+                                ?: SenderKeyHelper.decryptGroupMessage(m.message)
+                        groupKey.isNotBlank() && groupIv.isNotBlank() ->
+                            EncryptionHelper.decrypt(m.message, groupKey, groupIv)
+                        else -> null
+                    } ?: continue
+
+                    var outText = pt
+                    var fKey: String? = null
+                    var fIv: String? = null
+                    var fName: String? = m.fileName
+                    var fMime: String? = m.fileMimeType
+                    var fSize: Long? = m.fileSize
+                    var aDur: Int? = m.audioDuration
+                    if (m.messageType != "text" && pt.trimStart().startsWith("{")) {
+                        runCatching {
+                            val meta = gson.fromJson(pt, FileMetadata::class.java)
+                            if (meta != null) {
+                                outText = meta.caption ?: ""
+                                fKey = meta.fileKeyHex
+                                fIv = meta.fileIvHex
+                                fName = meta.name.ifBlank { fName }
+                                fMime = meta.mime.ifBlank { fMime }
+                                fSize = if (meta.size > 0) meta.size else fSize
+                                aDur = meta.duration ?: aDur
+                            }
+                        }
+                    }
+
+                    collected.add(
+                        HistorySyncItem(
+                            groupId = grp.id,
+                            messageId = m.id,
+                            senderUserId = m.userId,
+                            senderDeviceNum = m.senderDeviceNum.coerceAtLeast(1),
+                            clientMsgId = m.clientMsgId,
+                            username = m.username,
+                            timestamp = m.timestamp,
+                            plaintext = outText,
+                            messageType = m.messageType,
+                            isEdited = m.isEdited,
+                            isViewOnce = false,
+                            replyToMessageId = m.replyToMessageId,
+                            fileId = m.fileId,
+                            fileName = fName,
+                            fileMimeType = fMime,
+                            fileSize = fSize,
+                            audioDuration = aDur,
+                            fileKey = fKey,
+                            fileIv = fIv
+                        )
+                    )
+                }
+            }
+        } catch (e: Exception) {
+            logWarnDebug("Errore raccolta messaggi history_sync: ${e.message}")
+            return 0
+        }
+
+        if (collected.isEmpty()) return 0
+        val chunks = collected.chunked(30)
+        val sessionKey = DoubleRatchetHelper.pairwiseSessionKey(myUserId, effTarget)
+        var sentItems = 0
+
+        for ((idx, chunk) in chunks.withIndex()) {
+            val payloadJson = gson.toJson(
+                HistorySyncPayload(
+                    type = DIST_TYPE_HISTORY_SYNC,
+                    ver = 1,
+                    chunkIndex = idx,
+                    totalChunks = chunks.size,
+                    messages = chunk
+                )
+            )
+            val encrypted = synchronized(pairwiseLock) {
+                DoubleRatchetHelper.encryptMessage(sessionKey, payloadJson)
+            } ?: continue
+            val chunkGroupId = chunk.firstOrNull()?.groupId ?: 0
+            try {
+                val r = ApiClient.instance.sendKeyDistribution(
+                    userId = myUserId,
+                    groupId = chunkGroupId,
+                    recipientId = myUserId,
+                    recipientDeviceNum = effTarget,
+                    epoch = 1,
+                    distType = DIST_TYPE_HISTORY_SYNC,
+                    payload = encrypted
+                ).execute()
+                if (r.isSuccessful && r.body()?.status == "success") {
+                    sentItems += chunk.size
+                }
+            } catch (e: Exception) {
+                logWarnDebug("Errore invio chunk history_sync #$idx: ${e.message}")
+            }
+        }
+        return sentItems
+    }
+
+    /**
+     * Primary-device approval for a Web/secondary device QR link (`cryptionchat://link?...`).
+     * Signs CC-DEV-CERT-v1 with our primary IK_sign, calls `link_device_approve`, and triggers background history sync.
+     */
+    fun approveDeviceLinkSync(
+        context: Context,
+        myUserId: Int,
+        pairId: String,
+        expectedFingerprint: String? = null
+    ): Triple<Boolean, Int, String?> {
+        val appCtx = context.applicationContext
+        return try {
+            val infoResp = ApiClient.instance.linkDeviceInfo(pairId = pairId).execute()
+            val info = if (infoResp.isSuccessful && infoResp.body()?.status == "success") infoResp.body()?.data else null
+            if (info == null) {
+                return Triple(false, 0, infoResp.body()?.message ?: "Link expired or invalid")
+            }
+            if (!expectedFingerprint.isNullOrBlank()) {
+                val cleanExpected = expectedFingerprint.replace("[^0-9A-Fa-f]".toRegex(), "").uppercase()
+                val fullActual = DoubleRatchetHelper.sha256Hex(info.identitySignKey).uppercase()
+                if (cleanExpected.isNotBlank() && !fullActual.startsWith(cleanExpected)) {
+                    return Triple(false, 0, "Fingerprint mismatch")
+                }
+            }
+            val certTs = System.currentTimeMillis()
+            val targetDevNum = info.nextDeviceNum.coerceAtLeast(2)
+            val (sig, signedTs) = IdentityKeyManager.signDeviceCert(
+                context = appCtx,
+                myUserId = myUserId,
+                targetDeviceNum = targetDevNum,
+                devIkSignPubB64 = info.identitySignKey,
+                devIkDhPubB64 = info.identityDhKey,
+                certTs = certTs
+            ) ?: return Triple(false, 0, "Failed to sign device certificate")
+
+            val approveResp = ApiClient.instance.linkDeviceApprove(
+                pairId = pairId,
+                targetDeviceNum = null,
+                authCertSig = sig,
+                authCertTs = signedTs
+            ).execute()
+            if (!approveResp.isSuccessful || approveResp.body()?.status != "success") {
+                return Triple(false, 0, approveResp.body()?.message ?: "Approval failed")
+            }
+            val assignedDevNum = approveResp.body()?.data?.deviceNum?.takeIf { it > 0 } ?: targetDevNum
+            // Kick off history sync with retry backoff (3s / 6s / 12s) until the new device uploads its key bundle
+            scope.launch {
+                val delays = longArrayOf(3_000L, 6_000L, 12_000L)
+                for (d in delays) {
+                    try {
+                        kotlinx.coroutines.delay(d)
+                        val sent = pushHistorySyncToDeviceSync(appCtx, myUserId, assignedDevNum)
+                        if (sent > 0) break
+                    } catch (_: Exception) {
+                    }
+                }
+            }
+            LocalBroadcastManager.getInstance(appCtx).sendBroadcast(Intent(ACTION_DEVICES_CHANGED))
+            Triple(true, assignedDevNum, null)
+        } catch (e: Exception) {
+            Triple(false, 0, e.message ?: "Network error")
+        }
+    }
+
+    fun certifySiblingDeviceSync(
+        context: Context,
+        myUserId: Int,
+        targetDeviceNum: Int,
+        devIkSignPubB64: String,
+        devIkDhPubB64: String
+    ): Boolean {
+        val appCtx = context.applicationContext
+        val certTs = System.currentTimeMillis()
+        val (sig, signedTs) = IdentityKeyManager.signDeviceCert(
+            context = appCtx,
+            myUserId = myUserId,
+            targetDeviceNum = targetDeviceNum,
+            devIkSignPubB64 = devIkSignPubB64,
+            devIkDhPubB64 = devIkDhPubB64,
+            certTs = certTs
+        ) ?: return false
+        return try {
+            val resp = ApiClient.instance.linkDeviceApprove(
+                pairId = null,
+                targetDeviceNum = targetDeviceNum,
+                authCertSig = sig,
+                authCertTs = signedTs
+            ).execute()
+            val ok = resp.isSuccessful && resp.body()?.status == "success"
+            if (ok) {
+                scope.launch {
+                    try { pushHistorySyncToDeviceSync(appCtx, myUserId, targetDeviceNum) } catch (_: Exception) {}
+                }
+                LocalBroadcastManager.getInstance(appCtx).sendBroadcast(Intent(ACTION_DEVICES_CHANGED))
+            }
+            ok
+        } catch (e: Exception) {
+            logWarnDebug("certifySiblingDeviceSync errore: ${e.message}")
+            false
+        }
+    }
+
+    fun computeShortKeyFingerprint(pubKeyB64: String): String {
+        return try {
+            val md = java.security.MessageDigest.getInstance("SHA-256")
+            val digest = md.digest(pubKeyB64.toByteArray(Charsets.UTF_8))
+            digest.take(8).joinToString("") { "%02X".format(it) }
+                .chunked(4)
+                .joinToString(" ")
+        } catch (_: Exception) {
+            ""
+        }
     }
 
     fun clearGroupDistributionCache(context: Context, groupId: Int) {

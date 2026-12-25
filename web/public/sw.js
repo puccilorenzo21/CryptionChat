@@ -1,7 +1,7 @@
 /// <reference lib="webworker" />
 /* CryptionChat Web Service Worker — offline shell only; NEVER caches backend API or encrypted payloads */
 
-const CACHE_NAME = 'cryptionchat-web-shell-v3';
+const CACHE_NAME = 'cryptionchat-web-shell-v7';
 const SHELL_ASSETS = [
   './',
   './index.html',

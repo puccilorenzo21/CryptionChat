@@ -134,7 +134,7 @@ export function getMessagePreview(raw: string | null | undefined, fileMeta?: { m
     return `📎 ${fileMeta.name || 'File'}`;
   }
   if (!raw) return 'No messages';
-  if (raw.startsWith('DR1:') || raw.startsWith('SK1:') || raw.startsWith('GCM1:')) return '🔒 Encrypted message';
+  if (raw.startsWith('DR1:') || raw.startsWith('SK1:') || raw.startsWith('SK2:') || raw.startsWith('GCM1:')) return '🔒 Encrypted message';
   if (raw === '[REQ_LOC]') return '📍 Location request';
   if (raw.includes('maps.google.com/?q=')) return '📍 Shared location';
   if (raw.startsWith('{') && raw.includes('"msg_type"')) {
@@ -176,10 +176,39 @@ export function applyGlassmorphismVars(glass: GlassmorphismSettings, bgOpacity: 
   root.setProperty('--cc-border-width', `${glass.chatCardStrokeWidth}px`);
 }
 
-export function extractLocationCoords(text: string): { lat: number; lng: number; url: string } | null {
+export function extractLocationCoords(text: string): { lat: number; lng: number; url: string; accuracyM?: number } | null {
   const match = text.match(/https?:\/\/(?:www\.)?maps\.google\.com\/\?q=([-\d.]+),([-\d.]+)/i);
   if (!match) return null;
-  return { lat: Number(match[1]), lng: Number(match[2]), url: match[0] };
+  const accMatch = text.match(/(?:acc|accuracy|±)\s*[:=]?\s*(\d+(?:\.\d+)?)\s*m/i);
+  return {
+    lat: Number(match[1]),
+    lng: Number(match[2]),
+    url: match[0],
+    accuracyM: accMatch ? Math.round(Number(accMatch[1])) : undefined,
+  };
+}
+
+export function haversineDistanceKm(
+  lat1: number,
+  lon1: number,
+  lat2: number,
+  lon2: number,
+): number {
+  const R = 6371;
+  const toRad = (deg: number) => (deg * Math.PI) / 180;
+  const dLat = toRad(lat2 - lat1);
+  const dLon = toRad(lon2 - lon1);
+  const a =
+    Math.sin(dLat / 2) * Math.sin(dLat / 2) +
+    Math.cos(toRad(lat1)) * Math.cos(toRad(lat2)) * Math.sin(dLon / 2) * Math.sin(dLon / 2);
+  return R * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+}
+
+export function formatDistance(km: number): string {
+  if (!Number.isFinite(km) || km < 0) return '';
+  if (km < 1) return `${Math.round(km * 1000)} m`;
+  if (km < 10) return `${km.toFixed(1)} km`;
+  return `${Math.round(km)} km`;
 }
 
 export function isStickerMessage(msg: Message): boolean {

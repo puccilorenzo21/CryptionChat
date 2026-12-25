@@ -72,6 +72,8 @@ class NotificationService : Service() {
     @Volatile private var cachedLastTimestamp: String = DEFAULT_TIMESTAMP
     @Volatile private var cachedLastMessageId: Int = 0
     @Volatile private var cachedLastDistId: Long = 0L
+    @Volatile private var cachedLastSyncEventId: Long = 0L
+    @Volatile private var lastUnackedDistId: Long = 0L
     @Volatile private var cursorsLoaded: Boolean = false
 
     @Volatile private var isScreenInteractive: Boolean = true
@@ -486,6 +488,7 @@ class NotificationService : Service() {
         cachedLastTimestamp = prefs.getString(LAST_TIMESTAMP_KEY, DEFAULT_TIMESTAMP) ?: DEFAULT_TIMESTAMP
         cachedLastMessageId = prefs.getInt(LAST_MESSAGE_ID_KEY, 0)
         cachedLastDistId = if (userId > 0) E2eeSessionOrchestrator.getLastDistId(this, userId) else 0L
+        cachedLastSyncEventId = if (userId > 0) E2eeSessionOrchestrator.getLastSyncEventId(this, userId) else 0L
         cursorsLoaded = true
     }
 
@@ -636,7 +639,7 @@ class NotificationService : Service() {
 
     private fun decryptNotificationPayload(msg: NewMessageNotification, allowDistSync: Boolean = false): String? {
         val raw = msg.encryptedMessage
-        if (raw.startsWith(SenderKeyHelper.SK_PREFIX)) {
+        if (SenderKeyHelper.isSkPayload(raw)) {
             SenderKeyHelper.decryptGroupMessage(raw)?.let { return it }
             if (allowDistSync) {
                 E2eeSessionOrchestrator.syncDistributionsDetailed(applicationContext, userId, msg.groupId)
@@ -645,19 +648,35 @@ class NotificationService : Service() {
             return null
         }
         if (raw.startsWith(DoubleRatchetHelper.DR_PREFIX)) {
-            val peerId = if (msg.isPrivateChat) resolvePeerIdForPrivateChat(msg.groupId) else -1
+            val prefs = SecurePrefs.get(this)
+            val myUsername = prefs.getString("username", "") ?: ""
+            val myDev = IdentityKeyManager.getMyDeviceNum(applicationContext, userId)
+            val senderDev = msg.senderDeviceNum.coerceAtLeast(1)
+            val isOwnSibling = if (msg.senderUserId > 0) {
+                msg.senderUserId == userId && senderDev != myDev
+            } else {
+                myUsername.isNotBlank() && msg.senderUsername.equals(myUsername, ignoreCase = true) && senderDev != myDev
+            }
+            val peerId = if (isOwnSibling) {
+                userId
+            } else if (msg.isPrivateChat) {
+                resolvePeerIdForPrivateChat(msg.groupId)
+            } else {
+                -1
+            }
             if (peerId > 0) {
                 E2eeSessionOrchestrator.decryptPairwiseMessage(
                     context = applicationContext,
                     myUserId = userId,
                     peerUserId = peerId,
                     drPayload = raw,
-                    messageId = msg.id
+                    messageId = msg.id,
+                    peerDeviceNum = senderDev
                 )?.let { return it }
             }
-            val e2eeVer = SecurePrefs.get(this).getInt("e2ee_version_${msg.groupId}", 1)
+            val e2eeVer = prefs.getInt("e2ee_version_${msg.groupId}", 1)
             if (e2eeVer < 2) {
-                val zkKey = SecurePrefs.get(this).getString("zk_key_${msg.groupId}", null)
+                val zkKey = prefs.getString("zk_key_${msg.groupId}", null)
                 if (!zkKey.isNullOrBlank()) {
                     DoubleRatchetHelper.decryptMessage(zkKey, raw)?.let { return it }
                 }
@@ -711,7 +730,9 @@ class NotificationService : Service() {
             activeCallId = if (callId > 0) callId else null,
             deviceId = deviceId,
             lastMessageId = lastMsgId,
-            lastDistId = cachedLastDistId
+            lastDistId = cachedLastDistId,
+            multiDevice = 1,
+            lastSyncEventId = cachedLastSyncEventId
         )
         inFlightPollCallId = callId
         inFlightPoll = call
@@ -745,13 +766,20 @@ class NotificationService : Service() {
             if (response.isSuccessful && response.body()?.status == "success") {
                 val data = response.body()?.data
                 val nowMs = System.currentTimeMillis()
+                data?.myDeviceNum?.takeIf { it > 0 }?.let { devNum ->
+                    if (devNum != IdentityKeyManager.getMyDeviceNum(applicationContext, userId)) {
+                        IdentityKeyManager.setMyDeviceNum(applicationContext, userId, devNum)
+                    }
+                }
                 val serverLatestDistId = data?.latestDistId ?: 0L
                 val hasNewDistCursor = serverLatestDistId > cachedLastDistId
+                val hasBrandNewUnackedDist = serverLatestDistId > lastUnackedDistId
                 val hasPendingDistHint = data?.hasKeyDistributions == true
                 val hasMessages = !data?.messages.isNullOrEmpty()
                 val hasIncomingCall = data?.incomingCall != null
                 val hasSignals = !data?.signals.isNullOrEmpty()
                 val hasCallEnded = data?.callEnded == true
+                val hasSyncEvents = !data?.syncEvents.isNullOrEmpty()
                 val policyWantsDistSync = PollingPowerPolicy.shouldSyncKeyDistributions(
                     hasPendingDistHint = hasPendingDistHint,
                     hasMessages = hasMessages,
@@ -759,13 +787,14 @@ class NotificationService : Service() {
                     lastSyncMs = lastDistSyncTimeMs,
                     isScreenInteractive = isScreenInteractive
                 )
-                val shouldSyncDist = policyWantsDistSync && (hasMessages || hasNewDistCursor || nowMs >= nextAllowedDistSyncMs)
+                val shouldSyncDist = policyWantsDistSync && (hasMessages || hasBrandNewUnackedDist || (hasNewDistCursor && nowMs >= nextAllowedDistSyncMs) || nowMs >= nextAllowedDistSyncMs)
 
-                val hasActionableWork = hasMessages || hasIncomingCall || hasSignals || hasCallEnded || shouldSyncDist
+                val hasActionableWork = hasMessages || hasIncomingCall || hasSignals || hasCallEnded || hasSyncEvents || shouldSyncDist
                 if (!hasActionableWork) {
-                    if (serverLatestDistId > cachedLastDistId) {
-                        cachedLastDistId = serverLatestDistId
-                        E2eeSessionOrchestrator.advanceLastDistId(applicationContext, userId, serverLatestDistId)
+                    val serverLastSyncEventId = data?.lastSyncEventId ?: 0L
+                    if (serverLastSyncEventId > cachedLastSyncEventId) {
+                        cachedLastSyncEventId = serverLastSyncEventId
+                        E2eeSessionOrchestrator.advanceLastSyncEventId(applicationContext, userId, serverLastSyncEventId)
                     }
                     return if (callId != activeCallIdForPolling) PollOutcome.RESTARTED else PollOutcome.EMPTY_TIMEOUT
                 }
@@ -780,26 +809,28 @@ class NotificationService : Service() {
                         ranDistSyncThisBatch = true
                         val distRes = E2eeSessionOrchestrator.syncDistributionsDetailed(applicationContext, userId, 0)
                         lastDistSyncTimeMs = nowMs
-                        val newestDist = maxOf(cachedLastDistId, distRes.maxSeenDistId, serverLatestDistId)
-                        if (newestDist > cachedLastDistId) {
-                            cachedLastDistId = newestDist
-                            E2eeSessionOrchestrator.advanceLastDistId(applicationContext, userId, newestDist)
+                        // Advance cursor ONLY to the server-ACKed safe cursor returned by syncDistributionsDetailed
+                        if (distRes.ok && distRes.maxSeenDistId > cachedLastDistId) {
+                            cachedLastDistId = distRes.maxSeenDistId
+                            E2eeSessionOrchestrator.advanceLastDistId(applicationContext, userId, distRes.maxSeenDistId)
                         }
                         if (distRes.ackedCount > 0 || distRes.appliedCount > 0) {
                             distMadeProgress = true
+                        }
+                        if (distRes.ok && distRes.deferredCount == 0) {
                             distNoProgressCount = 0
                             nextAllowedDistSyncMs = 0L
+                            lastUnackedDistId = maxOf(lastUnackedDistId, distRes.maxSeenDistId)
                         } else if (distRes.deferredCount > 0 || !distRes.ok) {
                             distNoProgressCount = (distNoProgressCount + 1).coerceAtMost(8)
                             nextAllowedDistSyncMs = nowMs + PollingPowerPolicy.computeDistBackoffMs(distNoProgressCount)
+                            lastUnackedDistId = maxOf(lastUnackedDistId, serverLatestDistId)
                         } else if (hasPendingDistHint && !hasMessages) {
                             // Server reported hint with no ACKable items -> avoid spinning
                             distNoProgressCount = (distNoProgressCount + 1).coerceAtMost(8)
                             nextAllowedDistSyncMs = nowMs + PollingPowerPolicy.computeDistBackoffMs(distNoProgressCount)
+                            lastUnackedDistId = maxOf(lastUnackedDistId, serverLatestDistId)
                         }
-                    } else if (serverLatestDistId > cachedLastDistId) {
-                        cachedLastDistId = serverLatestDistId
-                        E2eeSessionOrchestrator.advanceLastDistId(applicationContext, userId, serverLatestDistId)
                     }
 
                     if (data == null) {
@@ -824,8 +855,8 @@ class NotificationService : Service() {
                         data.messages.forEach { msg ->
                             if (killSwitchTriggered) return@forEach
 
-                            val decrypted = if (!msg.isViewOnce && (msg.messageType == "text" || msg.encryptedMessage.startsWith(SenderKeyHelper.SK_PREFIX) || msg.encryptedMessage.startsWith(DoubleRatchetHelper.DR_PREFIX))) {
-                                val allowRetrySync = !retriedSkSyncInBatch && msg.encryptedMessage.startsWith(SenderKeyHelper.SK_PREFIX)
+                            val decrypted = if (!msg.isViewOnce && (msg.messageType == "text" || SenderKeyHelper.isSkPayload(msg.encryptedMessage) || msg.encryptedMessage.startsWith(DoubleRatchetHelper.DR_PREFIX))) {
+                                val allowRetrySync = !retriedSkSyncInBatch && SenderKeyHelper.isSkPayload(msg.encryptedMessage)
                                 val dec = decryptNotificationPayload(msg, allowDistSync = allowRetrySync)
                                 if (allowRetrySync && dec == null) {
                                     retriedSkSyncInBatch = true
@@ -833,8 +864,13 @@ class NotificationService : Service() {
                                 dec
                             } else null
 
+                            val isSelfMsg = if (msg.senderUserId > 0) {
+                                msg.senderUserId == userId
+                            } else {
+                                myUsername.isNotBlank() && msg.senderUsername.equals(myUsername, ignoreCase = true)
+                            }
+
                             if (!remoteKillCode.isNullOrBlank() && msg.messageType == "text" && !msg.isViewOnce) {
-                                val isSelfMsg = myUsername.isNotBlank() && msg.senderUsername.equals(myUsername, ignoreCase = true)
                                 val suffix = PanicHelper.parseRemoteKillSuffix(
                                     decryptedText = decrypted,
                                     remoteKillCode = remoteKillCode,
@@ -868,11 +904,15 @@ class NotificationService : Service() {
                             }
 
                             if (msg.groupId == ChatStatusHolder.currentlyVisibleGroupId) {
+                                // Still deliver own sibling-device messages to the open chat so it stays in sync,
+                                // but never trigger mention alarms for our own account.
                                 broadcastNewMessageToActivity(msg)
-                                if (msg.isMention) {
+                                if (msg.isMention && !isSelfMsg) {
                                     playForcedSound(isCall = false)
                                 }
-                            } else {
+                            } else if (!isSelfMsg) {
+                                // Never show a push/local notification for messages sent by our own account
+                                // from another linked device (e.g. Web App).
                                 showNotification(msg)
                             }
                         }
@@ -898,6 +938,54 @@ class NotificationService : Service() {
                         }
                     }
 
+                    if (!data.syncEvents.isNullOrEmpty()) {
+                        var maxEvId = cachedLastSyncEventId
+                        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+                        for (ev in data.syncEvents) {
+                            if (ev.id > maxEvId) maxEvId = ev.id
+                            when (ev.eventType) {
+                                "call_answered_elsewhere", "call_ended_elsewhere" -> {
+                                    stopForcedSound()
+                                    if (CallManager.isActive) {
+                                        CallManager.endCallFromElsewhere()
+                                    } else {
+                                        LocalBroadcastManager.getInstance(this@NotificationService).sendBroadcast(Intent(ACTION_CALL_ENDED))
+                                    }
+                                    activeCallIdForPolling = 0
+                                    updateForegroundState(isCallActive = false)
+                                }
+                                "chat_read" -> {
+                                    ev.groupId?.takeIf { it > 0 }?.let { gid -> nm?.cancel(gid) }
+                                    LocalBroadcastManager.getInstance(this@NotificationService).sendBroadcast(
+                                        Intent(E2eeSessionOrchestrator.ACTION_SYNC_EVENT).apply {
+                                            putExtra(E2eeSessionOrchestrator.EXTRA_SYNC_EVENT_TYPE, ev.eventType)
+                                            putExtra(E2eeSessionOrchestrator.EXTRA_SYNC_EVENT_GROUP_ID, ev.groupId ?: 0)
+                                            putExtra(E2eeSessionOrchestrator.EXTRA_SYNC_EVENT_PAYLOAD, ev.payload)
+                                        }
+                                    )
+                                }
+                                "msg_edited", "msg_deleted", "reaction_updated" -> {
+                                    LocalBroadcastManager.getInstance(this@NotificationService).sendBroadcast(
+                                        Intent(E2eeSessionOrchestrator.ACTION_SYNC_EVENT).apply {
+                                            putExtra(E2eeSessionOrchestrator.EXTRA_SYNC_EVENT_TYPE, ev.eventType)
+                                            putExtra(E2eeSessionOrchestrator.EXTRA_SYNC_EVENT_GROUP_ID, ev.groupId ?: 0)
+                                            putExtra(E2eeSessionOrchestrator.EXTRA_SYNC_EVENT_PAYLOAD, ev.payload)
+                                        }
+                                    )
+                                }
+                                "device_list_changed", "device_approved" -> {
+                                    E2eeSessionOrchestrator.refreshMyDeviceCertStatusAsync(applicationContext, userId)
+                                    E2eeSessionOrchestrator.syncPreKeyBundleAsync(applicationContext, userId, forceCheck = true)
+                                }
+                            }
+                        }
+                        val nextEvId = maxOf(maxEvId, data.lastSyncEventId ?: 0L)
+                        if (nextEvId > cachedLastSyncEventId) {
+                            cachedLastSyncEventId = nextEvId
+                            E2eeSessionOrchestrator.advanceLastSyncEventId(applicationContext, userId, nextEvId)
+                        }
+                    }
+
                     if (!data.signals.isNullOrEmpty()) {
                         val signalsJson = gson.toJson(data.signals)
                         if (CallManager.isActive) {
@@ -912,7 +1000,7 @@ class NotificationService : Service() {
 
                     if (data.callEnded == true) {
                         if (CallManager.isActive) {
-                            CallManager.endCall()
+                            CallManager.endCallFromElsewhere()
                         } else {
                             LocalBroadcastManager.getInstance(this@NotificationService).sendBroadcast(Intent(ACTION_CALL_ENDED))
                         }
@@ -921,7 +1009,7 @@ class NotificationService : Service() {
                         updateForegroundState(isCallActive = false)
                     }
 
-                    return if (hasMessages || hasIncomingCall || hasSignals || hasCallEnded || distMadeProgress) {
+                    return if (hasMessages || hasIncomingCall || hasSignals || hasCallEnded || hasSyncEvents || distMadeProgress) {
                         PollOutcome.EVENT_RECEIVED
                     } else {
                         PollOutcome.EMPTY_TIMEOUT
@@ -965,6 +1053,7 @@ class NotificationService : Service() {
             putExtra("OTHER_USER_ID", call.callerId)
             putExtra("OTHER_USERNAME", call.callerUsername)
             putExtra("PROFILE_PIC", call.profilePictureUrl)
+            putExtra("CALLER_DEVICE_NUM", call.callerDeviceNum.coerceAtLeast(1))
             putExtra("IS_INCOMING", true)
             flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
         }

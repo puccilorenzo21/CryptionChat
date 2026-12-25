@@ -60,6 +60,21 @@ export async function sessionAliasHash(sessionAliasKey: string): Promise<string>
   return sha256Hex(sessionAliasKey);
 }
 
+/** Canonical Double Ratchet pairwise session alias (`pw_<uid>` for dev 1, `pw_<uid>_d<dev>` for dev > 1). */
+export function pairwiseSessionAlias(peerUserId: number, peerDeviceNum = 1): string {
+  return peerDeviceNum > 1 ? `pw_${peerUserId}_d${peerDeviceNum}` : `pw_${peerUserId}`;
+}
+
+/** Canonical alternate/backup Double Ratchet session alias for ring buffer slots. */
+export function pairwiseAltSessionAlias(
+  peerUserId: number,
+  peerDeviceNum = 1,
+  slot?: number,
+): string {
+  const base = peerDeviceNum > 1 ? `pw_rx_${peerUserId}_d${peerDeviceNum}` : `pw_rx_${peerUserId}`;
+  return slot !== undefined ? `${base}_${slot}` : base;
+}
+
 export function cloneDrState(state: DoubleRatchetState): DoubleRatchetState {
   return {
     ...state,

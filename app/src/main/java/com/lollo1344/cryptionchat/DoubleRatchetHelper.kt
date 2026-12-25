@@ -397,9 +397,11 @@ object DoubleRatchetHelper {
         }
     }
 
-    fun pairwiseSessionKey(peerUserId: Int): String = "pw_$peerUserId"
+    fun pairwiseSessionKey(peerUserId: Int, peerDeviceNum: Int = 1): String =
+        if (peerDeviceNum <= 1) "pw_$peerUserId" else "pw_${peerUserId}_d$peerDeviceNum"
 
-    fun hasPairwiseSession(peerUserId: Int): Boolean = hasHealthySendSession(pairwiseSessionKey(peerUserId))
+    fun hasPairwiseSession(peerUserId: Int, peerDeviceNum: Int = 1): Boolean =
+        hasHealthySendSession(pairwiseSessionKey(peerUserId, peerDeviceNum))
 
     fun hasHealthySendSession(keyHex: String): Boolean {
         if (keyHex.isBlank()) return false

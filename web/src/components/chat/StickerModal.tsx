@@ -33,7 +33,7 @@ export const StickerModal: React.FC<StickerModalProps> = ({
   const [sort, setSort] = useState<StickerSortMode>('newest');
   const [preview, setPreview] = useState<StickerItem | null>(null);
   const fileRef = useRef<HTMLInputElement | null>(null);
-  const { t } = useI18n();
+  const { t, l } = useI18n();
 
   const visible = useMemo(() => {
     let list = [...stickers];
@@ -54,7 +54,7 @@ export const StickerModal: React.FC<StickerModalProps> = ({
     <Modal
       open={open}
       onClose={onClose}
-      title="Stickers"
+      title={l('Stickers', 'Sticker')}
       size="md"
       headerActions={
         <>
@@ -70,13 +70,13 @@ export const StickerModal: React.FC<StickerModalProps> = ({
               e.target.value = '';
             }}
           />
-          <button type="button" className="icon-btn" onClick={() => fileRef.current?.click()} title="Import ZIP / WebP / PNG">
+          <button type="button" className="icon-btn" onClick={() => fileRef.current?.click()} title={l('Import ZIP / WebP / PNG', 'Importa ZIP / WebP / PNG')}>
             <Upload size={17} />
           </button>
-          <button type="button" className="icon-btn" onClick={onExportZip} title="Export ZIP" disabled={stickers.length === 0}>
+          <button type="button" className="icon-btn" onClick={onExportZip} title={l('Export ZIP', 'Esporta ZIP')} disabled={stickers.length === 0}>
             <Download size={17} />
           </button>
-          <button type="button" className="icon-btn icon-btn-danger" onClick={onDeleteAll} title="Delete All" disabled={stickers.length === 0}>
+          <button type="button" className="icon-btn icon-btn-danger" onClick={onDeleteAll} title={l('Delete All', 'Elimina tutti')} disabled={stickers.length === 0}>
             <Trash2 size={17} />
           </button>
         </>
@@ -98,8 +98,8 @@ export const StickerModal: React.FC<StickerModalProps> = ({
             <button type="button" className={`chip ${tab === 'recent' ? 'active' : ''}`} onClick={() => setTab('recent')}>{t('stickers_tab_recent')}</button>
           </div>
           <select className="select" style={{ width: 'auto', padding: '5px 10px', fontSize: 12 }} value={sort} onChange={(e) => setSort(e.target.value as StickerSortMode)}>
-            <option value="newest">Newest</option>
-            <option value="oldest">Oldest</option>
+            <option value="newest">{l('Newest', 'Più recenti')}</option>
+            <option value="oldest">{l('Oldest', 'Meno recenti')}</option>
             <option value="az">A–Z</option>
             <option value="za">Z–A</option>
           </select>
@@ -107,9 +107,12 @@ export const StickerModal: React.FC<StickerModalProps> = ({
 
         {visible.length === 0 ? (
           <div className="section-card flex-col items-center gap-2" style={{ textAlign: 'center', marginBottom: 0 }}>
-            <div style={{ fontWeight: 600 }}>No stickers here yet</div>
+            <div style={{ fontWeight: 600 }}>{l('No stickers here yet', 'Nessuno sticker qui')}</div>
             <div style={{ fontSize: 12, color: 'var(--color-on-surface-variant)' }}>
-              Drag & drop `.zip` packs or `.webp`/`.png` stickers, or click Import above.
+              {l(
+                'Drag & drop `.zip` packs or `.webp`/`.png` stickers, or click Import above.',
+                'Trascina pacchetti `.zip` o sticker `.webp`/`.png`, oppure premi Importa qui sopra.',
+              )}
             </div>
           </div>
         ) : (
@@ -127,7 +130,7 @@ export const StickerModal: React.FC<StickerModalProps> = ({
                   e.preventDefault();
                   setPreview(s);
                 }}
-                title={`${s.name} (Right-click for options)`}
+                title={l(`${s.name} (Right-click for options)`, `${s.name} (Tasto destro per opzioni)`)}
               >
                 {stickerUrls[s.id] ? (
                   <img src={stickerUrls[s.id]} alt={s.name} />
@@ -147,7 +150,7 @@ export const StickerModal: React.FC<StickerModalProps> = ({
             <span className="truncate" style={{ fontSize: 13, fontWeight: 600 }}>{preview.name}</span>
             <div className="flex gap-2">
               <button type="button" className="btn btn-secondary btn-sm" onClick={() => onToggleFavorite(preview.id)}>
-                <Star size={13} /> {preview.isFavorite ? 'Unfavorite' : 'Favorite'}
+                <Star size={13} /> {preview.isFavorite ? l('Unfavorite', 'Rimuovi') : l('Favorite', 'Preferito')}
               </button>
               <button
                 type="button"
@@ -157,7 +160,7 @@ export const StickerModal: React.FC<StickerModalProps> = ({
                   setPreview(null);
                 }}
               >
-                <Trash2 size={13} /> Delete
+                <Trash2 size={13} /> {l('Delete', 'Elimina')}
               </button>
             </div>
           </div>

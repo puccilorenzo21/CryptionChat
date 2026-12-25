@@ -35,7 +35,7 @@ export const ChatBackgroundModal: React.FC<ChatBackgroundModalProps> = ({
 }) => {
   const [scope, setScope] = useState<BackgroundScope>(isChatContext ? 'chat' : scopeDefault);
   const fileRef = useRef<HTMLInputElement | null>(null);
-  const { t } = useI18n();
+  const { t, l } = useI18n();
 
   return (
     <Modal open={open} onClose={onClose} title={t('bg_settings_title')} size="md">
@@ -43,9 +43,9 @@ export const ChatBackgroundModal: React.FC<ChatBackgroundModalProps> = ({
         {!isChatContext && (
           <div className="flex gap-2" style={{ flexWrap: 'wrap' }}>
             {([
-              ['both', 'Home & Chat'],
-              ['global_home', 'Home Only'],
-              ['global_chat', 'Chat Only'],
+              ['both', l('Home & Chat', 'Home e Chat')],
+              ['global_home', l('Home Only', 'Solo Home')],
+              ['global_chat', l('Chat Only', 'Solo Chat')],
             ] as const).map(([key, label]) => (
               <button
                 key={key}
@@ -68,7 +68,7 @@ export const ChatBackgroundModal: React.FC<ChatBackgroundModalProps> = ({
             onOpenAiGenerator(isChatContext ? 'chat' : scope);
           }}
         >
-          <Sparkles size={17} /> Generate Wallpaper with AI
+          <Sparkles size={17} /> {l('Generate Wallpaper with AI', 'Genera sfondo con AI')}
         </button>
 
         <div className="flex gap-2">
@@ -89,20 +89,20 @@ export const ChatBackgroundModal: React.FC<ChatBackgroundModalProps> = ({
             style={{ flex: 1 }}
             onClick={() => fileRef.current?.click()}
           >
-            <ImageIcon size={16} /> Upload Gallery
+            <ImageIcon size={16} /> {l('Upload Gallery', 'Carica dalla galleria')}
           </button>
           <button
             type="button"
             className="btn btn-danger"
             onClick={() => onResetBackground(isChatContext ? 'chat' : scope)}
           >
-            <Trash2 size={16} /> Reset
+            <Trash2 size={16} /> {l('Reset', 'Ripristina')}
           </button>
         </div>
 
         <div className="field-group">
           <div className="flex justify-between">
-            <label className="field-label">Background Opacity / Brightness</label>
+            <label className="field-label">{l('Background Opacity / Brightness', 'Opacità / Luminosità sfondo')}</label>
             <span className="mono" style={{ fontSize: 12 }}>{bgOpacity}%</span>
           </div>
           <input
@@ -117,7 +117,7 @@ export const ChatBackgroundModal: React.FC<ChatBackgroundModalProps> = ({
 
         {predefined.length > 0 && (
           <div className="flex-col gap-2">
-            <div className="field-label">Wallpaper Library</div>
+            <div className="field-label">{l('Wallpaper Library', 'Libreria sfondi')}</div>
             <div className="bg-grid">
               {predefined.map((bg) => (
                 <button
@@ -125,12 +125,12 @@ export const ChatBackgroundModal: React.FC<ChatBackgroundModalProps> = ({
                   type="button"
                   className="bg-tile"
                   onClick={() => onPickPredefined(bg, isChatContext ? 'chat' : scope)}
-                  title={bg.name || 'Wallpaper'}
+                  title={bg.name || l('Wallpaper', 'Sfondo')}
                 >
                   {bg.isLive ? (
                     <video src={bg.url} autoPlay loop muted playsInline />
                   ) : (
-                    <img src={bg.url} alt={bg.name || 'Wallpaper'} loading="lazy" />
+                    <img src={bg.url} alt={bg.name || l('Wallpaper', 'Sfondo')} loading="lazy" />
                   )}
                   {bg.isLive && (
                     <span className="badge-live" style={{ position: 'absolute', top: 6, right: 6 }}>
