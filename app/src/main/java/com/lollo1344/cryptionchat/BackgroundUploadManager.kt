@@ -20,10 +20,8 @@ import com.otaliastudios.transcoder.strategy.DefaultAudioStrategy
 import com.otaliastudios.transcoder.strategy.DefaultVideoStrategy
 import id.zelory.compressor.Compressor
 import kotlinx.coroutines.*
-import okhttp3.MediaType
 import okhttp3.MediaType.Companion.toMediaTypeOrNull
 import okhttp3.MultipartBody
-import okhttp3.RequestBody
 import okhttp3.RequestBody.Companion.toRequestBody
 import retrofit2.Call
 import java.io.File
@@ -37,7 +35,6 @@ import java.util.Locale
 import java.util.TimeZone
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
-import javax.crypto.Cipher
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 
@@ -45,7 +42,15 @@ object BackgroundUploadManager {
 
     private const val TAG = "BackgroundUpload"
     private const val CHANNEL_ID = "file_upload_channel"
+    private const val PENDING_UPLOADS_FOLDER = "pending_uploads"
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val gson = Gson()
+
+    enum class UploadOutcome {
+        SUCCESS,
+        RETRY_LATER,
+        CANCELLED_OR_MISSING
+    }
 
     data class UploadProgressState(val text: String, val progress: Int)
 
@@ -60,13 +65,25 @@ object BackgroundUploadManager {
     val activeUploads = ConcurrentHashMap<String, UploadProgressState>()
     val uploadMetadataMap = ConcurrentHashMap<String, UploadMetadata>()
     val activeJobs = ConcurrentHashMap<String, Job>()
-    val activeCalls = ConcurrentHashMap<String, Call<*>>() // Traccia le chiamate di rete attive per chiuderle sul socket
+    val activeCalls = ConcurrentHashMap<String, Call<*>>()
+    private val cancelledTempIds = ConcurrentHashMap.newKeySet<String>()
 
     private val lastNotificationUpdateTimes = ConcurrentHashMap<String, Long>()
     private val lastNotificationTexts = ConcurrentHashMap<String, String>()
 
     private val uploadingUris = ConcurrentHashMap.newKeySet<String>()
     private val secureRandom = SecureRandom()
+
+    fun getPendingUploadsDir(context: Context): File {
+        return File(context.filesDir, PENDING_UPLOADS_FOLDER).apply {
+            if (!exists()) mkdirs()
+        }
+    }
+
+    fun isUploadInFlight(tempId: String?): Boolean {
+        if (tempId.isNullOrBlank()) return false
+        return activeUploads.containsKey(tempId) || activeCalls.containsKey(tempId)
+    }
 
     private fun generateRandomHex(numBytes: Int): String {
         val bytes = ByteArray(numBytes)
@@ -87,14 +104,35 @@ object BackgroundUploadManager {
     }
 
     /**
-     * Annulla l'upload in corso: chiude il socket di rete e interrompe la Coroutine.
+     * Annulla l'upload in corso o in coda: chiude eventuale socket attivo, ferma la coroutine,
+     * elimina in sicurezza il file locale in `pending_uploads` e rimuove il messaggio dalla coda.
      */
     fun cancelUpload(context: Context, tempId: String) {
         Log.i(TAG, "Richiesta annullamento upload per tempId=$tempId")
-        activeCalls.remove(tempId)?.cancel() // Chiude subito la connessione OkHttp/Retrofit
-        val job = activeJobs.remove(tempId)
-        job?.cancel() // Ferma la coroutine
+        cancelledTempIds.add(tempId)
+        activeCalls.remove(tempId)?.cancel()
+        activeJobs.remove(tempId)?.cancel()
+        PendingMessageManager.removeMessage(tempId, deleteStagedFile = true)
         notifyFinished(context, tempId, "Allegato", false)
+    }
+
+    fun cancelAllUploads(context: Context) {
+        activeCalls.values.forEach { try { it.cancel() } catch (_: Exception) {} }
+        activeCalls.clear()
+        activeJobs.values.forEach { try { it.cancel() } catch (_: Exception) {} }
+        activeJobs.clear()
+        val ids = activeUploads.keys.toList()
+        activeUploads.clear()
+        uploadMetadataMap.clear()
+        uploadingUris.clear()
+        cancelledTempIds.clear()
+        lastNotificationUpdateTimes.clear()
+        lastNotificationTexts.clear()
+        try {
+            val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+            ids.forEach { nm?.cancel(it.hashCode()) }
+        } catch (_: Exception) {
+        }
     }
 
     private fun notifyProgress(context: Context, tempId: String, text: String, progress: Int, fileName: String) {
@@ -137,6 +175,20 @@ object BackgroundUploadManager {
         dismissSystemProgressNotification(context, tempId, fileName, isSuccess)
     }
 
+    private fun inferQuickFileName(context: Context, uri: Uri, mimeType: String): String {
+        if (uri.scheme == "file") {
+            val name = File(uri.path ?: "").name
+            if (name.isNotBlank()) return name
+        }
+        return when {
+            mimeType == "image/webp" -> "sticker.webp"
+            mimeType.startsWith("image/") -> "photo.jpg"
+            mimeType.startsWith("audio/") -> "voice.m4a"
+            mimeType.startsWith("video/") -> "video.mp4"
+            else -> context.getString(R.string.upload_default_attachment_name)
+        }
+    }
+
     fun startUpload(
         context: Context,
         uri: Uri,
@@ -154,271 +206,443 @@ object BackgroundUploadManager {
         currentGroupIv: String,
         onLocalMessageCreated: () -> Unit,
         isE2eeV2: Boolean = false,
-        metadataEncryptor: ((String) -> String?)? = null
+        metadataEncryptor: ((String) -> String?)? = null,
+        skipCompression: Boolean = false,
+        replyToUsername: String? = null,
+        replyToContent: String? = null
     ) {
-        val uriString = uri.toString()
+        val appCtx = context.applicationContext
+        PendingMessageManager.init(appCtx)
 
-        if (uploadingUris.contains(uriString)) {
-            Log.w(TAG, "Upload per questo file già in corso, salto duplicato: $uriString")
+        val uriString = uri.toString()
+        if (!uploadingUris.add(uriString)) {
+            Log.w(TAG, "Preparazione per questo file già in corso, salto duplicato: $uriString")
             return
         }
-        uploadingUris.add(uriString)
 
         val tempId = UUID.randomUUID().toString()
+        cancelledTempIds.remove(tempId)
         uploadMetadataMap[tempId] = UploadMetadata(userId, groupId, username, groupName, isPrivateChat)
 
-        var compressedVideoFile: File? = null
-        var tempFileToSend: File? = null
+        val typeStr = when {
+            mimeType.startsWith("image/") -> "image"
+            mimeType.startsWith("audio/") -> "audio"
+            else -> "file"
+        }
 
-        val uploadJob = scope.launch {
-            var isSuccess = false
-            var fileName = context.getString(R.string.upload_default_attachment_name)
+        val prefs = SecurePrefs.get(appCtx)
+        val serverKey = prefs.getString("key_$groupId", null)
+        val isV2Upload = isE2eeV2 ||
+            metadataEncryptor != null ||
+            prefs.getInt("e2ee_version_$groupId", 1) >= 2 ||
+            currentGroupKey.isBlank() ||
+            (!serverKey.isNullOrEmpty() && currentGroupKey != serverKey) ||
+            DoubleRatchetHelper.hasActiveSession(currentGroupKey)
+
+        val sdf = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.getDefault()).apply {
+            timeZone = TimeZone.getTimeZone("UTC")
+        }
+        val currentUtcTimestamp = sdf.format(Date())
+        val initialName = inferQuickFileName(appCtx, uri, mimeType)
+        val initialPath = if (uri.scheme == "file") uri.path else uriString
+        val initialSize = if (uri.scheme == "file") uri.path?.let { File(it).length().takeIf { len -> len > 0L } } else null
+        val safeReplyId = replyToId?.takeIf { it > 0 }
+
+        // 1. INSERIMENTO OTTIMISTICO IMMEDIATO (<16ms): la bolla compare subito in chat con l'anteprima locale!
+        val optimisticPending = PendingMessage(
+            tempId = tempId,
+            userId = userId,
+            groupId = groupId,
+            encryptedMessage = "",
+            replyToMessageId = safeReplyId,
+            isViewOnce = isViewOnce,
+            mentionedUsersJson = mentionedUsersJson,
+            plainText = caption ?: "",
+            username = username,
+            timestamp = currentUtcTimestamp,
+            replyToUsername = replyToUsername,
+            replyToContent = replyToContent,
+            isTextOnly = false,
+            messageType = typeStr,
+            fileLocalPath = initialPath,
+            fileName = initialName,
+            fileSize = initialSize,
+            audioDuration = null,
+            fileMimeType = mimeType,
+            isMediaPrepared = false,
+            isPrivateChat = isPrivateChat,
+            groupName = groupName,
+            e2eeVersion = if (isV2Upload) 2 else 1
+        )
+        PendingMessageManager.addMessage(optimisticPending)
+        onLocalMessageCreated()
+
+        // 2. PREPARAZIONE LOCALE E STAGING PERSISTENTE IN `filesDir/pending_uploads` (100% OFFLINE, ZERO RETE)
+        val prepJob = scope.launch {
+            var compressedVideoFile: File? = null
+            var tempCopiedFile: File? = null
+            var fileName = initialName
 
             try {
-                val fileDetails = FileUtils.getFileDetails(context, uri)
-                if (fileDetails != null) {
+                val fileDetails = FileUtils.getFileDetails(appCtx, uri)
+                if (fileDetails != null && fileDetails.name.isNotBlank()) {
                     fileName = fileDetails.name
                 }
 
-                notifyProgress(context, tempId, context.getString(R.string.upload_preparing_file), 0, fileName)
+                if (cancelledTempIds.contains(tempId)) return@launch
 
-                var fileToSend = FileUtils.getFileFromUri(context, uri) ?: throw IOException(context.getString(R.string.upload_temp_file_error))
-                tempFileToSend = fileToSend
-                var audioDuration: Int? = null
-
-                val typeStr = when {
-                    mimeType.startsWith("image/") -> "image"
-                    mimeType.startsWith("audio/") -> "audio"
-                    else -> "file"
+                val isOnlineAtStart = PendingMessageManager.isNetworkCurrentlyConnected(appCtx)
+                if (isOnlineAtStart || mimeType.startsWith("video/")) {
+                    notifyProgress(appCtx, tempId, appCtx.getString(R.string.upload_preparing_file), 0, fileName)
                 }
 
-                val prefs = SecurePrefs.get(context)
-                val serverKey = prefs.getString("key_$groupId", null)
-                val isV2Upload = isE2eeV2 ||
-                    metadataEncryptor != null ||
-                    prefs.getInt("e2ee_version_$groupId", 1) >= 2 ||
-                    currentGroupKey.isBlank() ||
-                    (!serverKey.isNullOrEmpty() && currentGroupKey != serverKey) ||
-                    DoubleRatchetHelper.hasActiveSession(currentGroupKey)
+                var fileToProcess = FileUtils.getFileFromUri(appCtx, uri)
+                    ?: throw IOException(appCtx.getString(R.string.upload_temp_file_error))
+                tempCopiedFile = fileToProcess
+                var audioDuration: Int? = null
 
-                val sdf = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.getDefault())
-                sdf.timeZone = TimeZone.getTimeZone("UTC")
-                val currentUtcTimestamp = sdf.format(Date())
-
-                val finalFileToUpload: File
-                val uploadLabel: String
-
-                if (mimeType.startsWith("video/")) {
-                    notifyProgress(context, tempId, context.getString(R.string.upload_compressing_video), 0, fileName)
-
-                    compressedVideoFile = File(context.cacheDir, "vid_${System.currentTimeMillis()}.mp4")
-
+                val processedFile: File
+                if (mimeType.startsWith("video/") && !skipCompression) {
+                    notifyProgress(appCtx, tempId, appCtx.getString(R.string.upload_compressing_video), 0, fileName)
+                    compressedVideoFile = File(appCtx.cacheDir, "vid_${System.currentTimeMillis()}.mp4")
                     try {
-                        withTimeout(45000L) {
-                            compressVideo(context, fileToSend, compressedVideoFile!!) { progress ->
+                        withTimeout(45_000L) {
+                            compressVideo(appCtx, fileToProcess, compressedVideoFile!!) { progress ->
                                 val progressPercent = (progress * 100).toInt().coerceIn(0, 100)
-                                notifyProgress(context, tempId, context.getString(R.string.upload_compressing_video), progressPercent, fileName)
+                                notifyProgress(appCtx, tempId, appCtx.getString(R.string.upload_compressing_video), progressPercent, fileName)
                             }
                         }
                     } catch (e: TimeoutCancellationException) {
-                        Log.w(TAG, "La compressione video ha superato il tempo massimo di sicurezza (45s). Procedo con l'originale.")
+                        Log.w(TAG, "Compressione video oltre 45s: uso file originale.")
                     } catch (e: CancellationException) {
                         throw e
                     } catch (e: Exception) {
-                        Log.e(TAG, "La compressione video ha riscontrato un errore: ${e.message}. Procedo con l'originale.")
+                        Log.e(TAG, "Errore compressione video (${e.message}): uso file originale.")
                     }
 
-                    finalFileToUpload = if (compressedVideoFile != null && compressedVideoFile!!.exists() && compressedVideoFile!!.length() > 50 * 1024 && compressedVideoFile!!.length() < fileToSend.length()) {
+                    processedFile = if (compressedVideoFile != null &&
+                        compressedVideoFile!!.exists() &&
+                        compressedVideoFile!!.length() > 50 * 1024 &&
+                        compressedVideoFile!!.length() < fileToProcess.length()
+                    ) {
                         compressedVideoFile!!
                     } else {
-                        Log.i(TAG, "Uso file originale.")
-                        fileToSend
+                        fileToProcess
                     }
-                    uploadLabel = context.getString(R.string.upload_sending_video)
                 } else {
-                    if (mimeType.startsWith("image/") && mimeType != "image/gif" && mimeType != "image/webp") {
-                        notifyProgress(context, tempId, context.getString(R.string.upload_processing_image), 20, fileName)
-                        fileToSend = compressImageSafely(context, fileToSend)
+                    if (mimeType.startsWith("image/") && !skipCompression && mimeType != "image/gif" && mimeType != "image/webp") {
+                        if (isOnlineAtStart) {
+                            notifyProgress(appCtx, tempId, appCtx.getString(R.string.upload_processing_image), 20, fileName)
+                        }
+                        fileToProcess = compressImageSafely(appCtx, fileToProcess)
                     } else if (mimeType.startsWith("audio/")) {
                         val retriever = MediaMetadataRetriever()
                         try {
-                            retriever.setDataSource(fileToSend.absolutePath)
+                            retriever.setDataSource(fileToProcess.absolutePath)
                             audioDuration = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toIntOrNull()
                         } finally {
-                            try {
-                                retriever.release()
-                            } catch (_: Exception) {}
+                            try { retriever.release() } catch (_: Exception) {}
                         }
                     }
-                    finalFileToUpload = fileToSend
-                    uploadLabel = context.getString(R.string.upload_sending_file)
+                    processedFile = fileToProcess
                 }
 
-                val pendingMsg = PendingMessage(
+                if (cancelledTempIds.contains(tempId)) return@launch
+
+                val safeName = fileName.replace("[^a-zA-Z0-9._-]".toRegex(), "_").ifBlank { "attachment" }
+                val stagedFile = File(getPendingUploadsDir(appCtx), "queued_${tempId}_$safeName")
+                if (processedFile.absolutePath != stagedFile.absolutePath) {
+                    processedFile.copyTo(stagedFile, overwrite = true)
+                }
+
+                // Tenta cifratura istantanea dei metadati SOLO se le chiavi E2EE sono già calde in locale (zero rete!).
+                // Se la sessione è fredda o l'utente è offline, il worker FIFO di PendingMessageManager li cifrerà alla riconnessione.
+                val fileKeyHex = if (isV2Upload) generateRandomHex(32) else currentGroupKey.ifBlank { null }
+                val fileIvHex = if (isV2Upload) generateRandomHex(16) else currentGroupIv.ifBlank { null }
+
+                val encMetadata = PendingMessageManager.withGroupCryptoLock(groupId) {
+                    tryEncryptMetadataFastLocally(
+                        appCtx = appCtx,
+                        isV2Upload = isV2Upload,
+                        isPrivateChat = isPrivateChat,
+                        userId = userId,
+                        groupId = groupId,
+                        fileName = fileName,
+                        mimeType = mimeType,
+                        fileLength = stagedFile.length(),
+                        audioDuration = audioDuration,
+                        caption = caption,
+                        typeStr = typeStr,
+                        fileKeyHex = fileKeyHex,
+                        fileIvHex = fileIvHex,
+                        currentGroupKey = currentGroupKey,
+                        currentGroupIv = currentGroupIv,
+                        metadataEncryptor = metadataEncryptor
+                    )
+                } ?: ""
+
+                if (cancelledTempIds.remove(tempId)) {
+                    PanicHelper.secureDelete(stagedFile)
+                    PendingMessageManager.removeMessage(tempId, deleteStagedFile = true)
+                    return@launch
+                }
+
+                val marked = PendingMessageManager.markMediaPrepared(
                     tempId = tempId,
-                    userId = userId,
-                    groupId = groupId,
-                    encryptedMessage = "",
-                    replyToMessageId = replyToId,
-                    isViewOnce = isViewOnce,
-                    mentionedUsersJson = mentionedUsersJson,
-                    plainText = caption ?: "",
-                    username = username,
-                    timestamp = currentUtcTimestamp,
-                    isTextOnly = false,
+                    fileLocalPath = stagedFile.absolutePath,
+                    fileName = fileName,
+                    fileSize = stagedFile.length(),
+                    audioDuration = audioDuration,
+                    fileMimeType = mimeType,
                     messageType = typeStr,
-                    fileLocalPath = finalFileToUpload.absolutePath,
-                    fileName = fileName,
-                    fileSize = finalFileToUpload.length(),
-                    audioDuration = audioDuration,
-                    fileMimeType = mimeType
+                    encryptedMetadata = encMetadata,
+                    fileKeyHex = fileKeyHex,
+                    fileIvHex = fileIvHex,
+                    e2eeVersion = if (isV2Upload) 2 else 1
                 )
 
-                withContext(Dispatchers.Main) {
-                    PendingMessageManager.addMessage(pendingMsg)
-                    onLocalMessageCreated()
+                if (!marked) {
+                    PanicHelper.secureDelete(stagedFile)
+                    return@launch
                 }
 
-                encryptAndSendFile(
-                    context = context,
-                    tempId = tempId,
-                    fileToUpload = finalFileToUpload,
-                    fileName = fileName,
-                    mimeType = mimeType,
-                    typeStr = typeStr,
-                    audioDuration = audioDuration,
-                    caption = caption,
-                    userId = userId,
-                    groupId = groupId,
-                    replyToId = replyToId,
-                    isViewOnce = isViewOnce,
-                    mentionedUsersJson = mentionedUsersJson,
-                    currentGroupKey = currentGroupKey,
-                    currentGroupIv = currentGroupIv,
-                    isV2Upload = isV2Upload,
-                    metadataEncryptor = metadataEncryptor,
-                    uploadLabel = uploadLabel
-                )
-
-                isSuccess = true
-
+                if (PendingMessageManager.isNetworkCurrentlyConnected(appCtx)) {
+                    PendingMessageManager.sendAllPendingMessages(context = appCtx, forceRetry = true, targetGroupId = groupId)
+                } else {
+                    // Offline: il file è al sicuro in coda; chiudi la barra di avanzamento senza mostrare errori
+                    notifyFinished(appCtx, tempId, fileName, isSuccess = false)
+                }
             } catch (e: CancellationException) {
-                Log.i(TAG, "Upload annullato dall'utente.")
+                Log.i(TAG, "Preparazione upload annullata dall'utente.")
+                PendingMessageManager.removeMessage(tempId, deleteStagedFile = true)
+                notifyFinished(appCtx, tempId, fileName, isSuccess = false)
             } catch (e: Exception) {
-                Log.e(TAG, "Caricamento in background fallito", e)
+                Log.e(TAG, "Impossibile preparare il file locale per la coda d'invio", e)
+                PendingMessageManager.removeMessage(tempId, deleteStagedFile = true)
+                notifyFinished(appCtx, tempId, fileName, isSuccess = false)
                 Handler(Looper.getMainLooper()).post {
-                    Toast.makeText(context, context.getString(R.string.upload_error_toast, e.message ?: ""), Toast.LENGTH_SHORT).show()
+                    Toast.makeText(appCtx, appCtx.getString(R.string.upload_error_toast, e.message ?: ""), Toast.LENGTH_SHORT).show()
                 }
             } finally {
-                activeCalls.remove(tempId)
+                uploadingUris.remove(uriString)
+                activeJobs.remove(tempId)
                 compressedVideoFile?.let { PanicHelper.secureDelete(it) }
-                tempFileToSend?.let {
-                    if (it.absolutePath.startsWith(context.cacheDir.absolutePath)) {
+                tempCopiedFile?.let {
+                    if (it.exists() && it.absolutePath.startsWith(appCtx.cacheDir.absolutePath)) {
                         PanicHelper.secureDelete(it)
                     }
                 }
-                uploadingUris.remove(uriString)
-                PendingMessageManager.removeMessage(tempId)
-                notifyFinished(context, tempId, fileName, isSuccess)
             }
         }
 
-        activeJobs[tempId] = uploadJob
+        activeJobs[tempId] = prepJob
     }
 
-    private suspend fun encryptAndSendFile(
-        context: Context,
-        tempId: String,
-        fileToUpload: File,
-        fileName: String,
-        mimeType: String,
-        typeStr: String,
-        audioDuration: Int?,
-        caption: String?,
+    private fun tryEncryptMetadataFastLocally(
+        appCtx: Context,
+        isV2Upload: Boolean,
+        isPrivateChat: Boolean,
         userId: Int,
         groupId: Int,
-        replyToId: Int?,
-        isViewOnce: Boolean,
-        mentionedUsersJson: String?,
+        fileName: String,
+        mimeType: String,
+        fileLength: Long,
+        audioDuration: Int?,
+        caption: String?,
+        typeStr: String,
+        fileKeyHex: String?,
+        fileIvHex: String?,
         currentGroupKey: String,
         currentGroupIv: String,
-        isV2Upload: Boolean,
-        metadataEncryptor: ((String) -> String?)?,
-        uploadLabel: String
-    ) {
-        val fileKeyHex = if (isV2Upload) generateRandomHex(32) else currentGroupKey
-        val fileIvHex = if (isV2Upload) generateRandomHex(16) else currentGroupIv
-
-        val metadata = if (isV2Upload) {
-            FileMetadata(
-                name = fileName,
-                mime = mimeType,
-                size = fileToUpload.length(),
-                duration = audioDuration,
-                caption = caption,
-                fileKeyHex = fileKeyHex,
-                fileIvHex = fileIvHex,
-                msgType = typeStr
+        metadataEncryptor: ((String) -> String?)?
+    ): String? {
+        if (isV2Upload) {
+            if (fileKeyHex.isNullOrBlank() || fileIvHex.isNullOrBlank()) return null
+            val metaJson = gson.toJson(
+                FileMetadata(
+                    name = fileName,
+                    mime = mimeType,
+                    size = fileLength,
+                    duration = audioDuration,
+                    caption = caption?.ifBlank { null },
+                    fileKeyHex = fileKeyHex,
+                    fileIvHex = fileIvHex,
+                    msgType = typeStr
+                )
             )
+            if (metadataEncryptor != null) {
+                return metadataEncryptor.invoke(metaJson)
+            }
+            val prefs = SecurePrefs.get(appCtx)
+            return if (isPrivateChat) {
+                val peerId = prefs.getInt("private_peer_uid_$groupId", -1).takeIf { it > 0 }
+                    ?: LocalChatMetaCache.loadMembers(prefs, groupId).firstOrNull { it.userId != userId }?.userId
+                    ?: -1
+                if (peerId > 0 &&
+                    DoubleRatchetHelper.hasPairwiseSession(peerId) &&
+                    IdentityKeyManager.isIdentityAllowedForSend(appCtx, peerId)
+                ) {
+                    DoubleRatchetHelper.encryptMessage(DoubleRatchetHelper.pairwiseSessionKey(peerId), metaJson)
+                } else {
+                    null
+                }
+            } else {
+                val members = LocalChatMetaCache.loadMembers(prefs, groupId)
+                val epoch = prefs.getInt("membership_epoch_$groupId", 1).coerceAtLeast(1)
+                if (E2eeSessionOrchestrator.canEncryptGroupLocallyFast(appCtx, userId, groupId, members, epoch)) {
+                    SenderKeyHelper.encryptGroupMessage(groupId, userId, metaJson)
+                } else {
+                    null
+                }
+            }
         } else {
-            FileMetadata(
-                name = fileName,
-                mime = mimeType,
-                size = fileToUpload.length(),
-                duration = audioDuration,
-                caption = caption
+            val prefs = SecurePrefs.get(appCtx)
+            val isZk = prefs.getBoolean("is_zk_$groupId", false)
+            val key = currentGroupKey.ifBlank {
+                if (isZk) prefs.getString("zk_key_$groupId", "") ?: "" else prefs.getString("key_$groupId", "") ?: ""
+            }
+            val iv = currentGroupIv.ifBlank {
+                if (isZk) prefs.getString("zk_iv_$groupId", "") ?: "" else prefs.getString("iv_$groupId", "") ?: ""
+            }
+            if (key.isBlank() || iv.isBlank()) return null
+            val metaJson = gson.toJson(
+                FileMetadata(
+                    name = fileName,
+                    mime = mimeType,
+                    size = fileLength,
+                    duration = audioDuration,
+                    caption = caption?.ifBlank { null }
+                )
             )
+            return EncryptionHelper.encrypt(metaJson, key, iv)
+        }
+    }
+
+    /**
+     * Eseguito dal worker FIFO di [PendingMessageManager] quando la connessione è attiva
+     * e `msg.encryptedMessage` (i metadati cifrati del file) è già stato persistito.
+     */
+    suspend fun executeQueuedFileUploadSync(
+        context: Context,
+        msg: PendingMessage
+    ): UploadOutcome {
+        val appCtx = context.applicationContext
+        val tempId = msg.tempId
+
+        if (cancelledTempIds.remove(tempId)) {
+            PendingMessageManager.removeMessage(tempId, deleteStagedFile = true)
+            notifyFinished(appCtx, tempId, msg.fileName ?: "Allegato", isSuccess = false)
+            return UploadOutcome.CANCELLED_OR_MISSING
         }
 
-        val metadataJson = Gson().toJson(metadata)
-        val encMetadata = metadataEncryptor?.invoke(metadataJson)
-            ?: EncryptionHelper.encrypt(metadataJson, currentGroupKey, currentGroupIv)
-            ?: throw SecurityException(context.getString(R.string.upload_metadata_encrypt_error))
+        val localPath = msg.fileLocalPath
+        val fileToUpload = if (!localPath.isNullOrBlank() && !localPath.startsWith("content://")) File(localPath) else null
+        if (fileToUpload == null || !fileToUpload.exists() || fileToUpload.length() == 0L) {
+            PendingMessageManager.removeMessage(tempId, deleteStagedFile = false)
+            notifyFinished(appCtx, tempId, msg.fileName ?: "Allegato", isSuccess = false)
+            return UploadOutcome.CANCELLED_OR_MISSING
+        }
 
-        // Per upload v2 inviamo message_type opaco "file" al server: il tipo reale viaggia cifrato in FileMetadata
-        val wireMessageType = if (isV2Upload) "file" else typeStr
+        val fileName = msg.fileName ?: fileToUpload.name
+        val mimeType = msg.fileMimeType ?: "application/octet-stream"
+        val isV2Upload = msg.e2eeVersion >= 2
+        val prefs = SecurePrefs.get(appCtx)
+        val isZk = prefs.getBoolean("is_zk_${msg.groupId}", false)
+        val fileKeyHex = msg.fileKeyHex?.takeIf { it.isNotBlank() }
+            ?: (if (isZk) prefs.getString("zk_key_${msg.groupId}", null) else prefs.getString("key_${msg.groupId}", null))
+        val fileIvHex = msg.fileIvHex?.takeIf { it.isNotBlank() }
+            ?: (if (isZk) prefs.getString("zk_iv_${msg.groupId}", null) else prefs.getString("iv_${msg.groupId}", null))
+
+        if (fileKeyHex.isNullOrBlank() || fileIvHex.isNullOrBlank() || msg.encryptedMessage.isBlank()) {
+            notifyFinished(appCtx, tempId, fileName, isSuccess = false)
+            return UploadOutcome.RETRY_LATER
+        }
+
+        uploadMetadataMap[tempId] = UploadMetadata(
+            userId = msg.userId,
+            groupId = msg.groupId,
+            username = msg.username,
+            groupName = msg.groupName ?: "Chat",
+            isPrivateChat = msg.isPrivateChat
+        )
+
+        val uploadLabel = if (mimeType.startsWith("video/")) {
+            appCtx.getString(R.string.upload_sending_video)
+        } else {
+            appCtx.getString(R.string.upload_sending_file)
+        }
+        val wireMessageType = if (isV2Upload) "file" else msg.messageType
         val typeBody = wireMessageType.toRequestBody("text/plain".toMediaTypeOrNull())
+        val safeReplyId = msg.replyToMessageId?.takeIf { it > 0 }
+        val tempEncFile = File(appCtx.cacheDir, "temp_enc_${tempId}_${System.currentTimeMillis()}.dat")
 
-        val tempEncFile = File(context.cacheDir, "temp_enc_${System.currentTimeMillis()}.dat")
-        try {
-            if (mimeType.startsWith("video/")) {
-                notifyProgress(context, tempId, context.getString(R.string.upload_encrypting_file), 100, fileName)
+        return try {
+            notifyProgress(appCtx, tempId, uploadLabel, 0, fileName)
+
+            withContext(Dispatchers.IO) {
+                FileInputStream(fileToUpload).use { fis ->
+                    FileOutputStream(tempEncFile).use { fos ->
+                        EncryptionHelper.encryptStream(fis, fos, fileKeyHex, fileIvHex)
+                    }
+                }
             }
 
-            FileInputStream(fileToUpload).use { fis ->
-                FileOutputStream(tempEncFile).use { fos ->
-                    EncryptionHelper.encryptStream(fis, fos, fileKeyHex, fileIvHex)
-                }
+            if (cancelledTempIds.contains(tempId)) {
+                throw CancellationException("Upload cancelled")
             }
 
             val reqFile = ProgressRequestBody(
                 file = tempEncFile,
                 contentType = "application/octet-stream",
-                isCancelled = { activeJobs[tempId]?.isCancelled == true || !activeJobs.containsKey(tempId) },
-                onProgressUpdate = { prog -> notifyProgress(context, tempId, uploadLabel, prog, fileName) }
+                isCancelled = { cancelledTempIds.contains(tempId) },
+                onProgressUpdate = { prog -> notifyProgress(appCtx, tempId, uploadLabel, prog, fileName) }
             )
 
             val body = MultipartBody.Part.createFormData("encrypted_file", "zk_payload.enc", reqFile)
-
             val call = ApiClient.instance.sendFile(
                 action = "send_file".toRequestBody("text/plain".toMediaTypeOrNull()),
-                userId = userId.toString().toRequestBody("text/plain".toMediaTypeOrNull()),
-                groupId = groupId.toString().toRequestBody("text/plain".toMediaTypeOrNull()),
-                encryptedMetadata = encMetadata.toRequestBody("text/plain".toMediaTypeOrNull()),
+                userId = msg.userId.toString().toRequestBody("text/plain".toMediaTypeOrNull()),
+                groupId = msg.groupId.toString().toRequestBody("text/plain".toMediaTypeOrNull()),
+                encryptedMetadata = msg.encryptedMessage.toRequestBody("text/plain".toMediaTypeOrNull()),
                 encryptedFile = body,
-                replyToMessageId = replyToId?.toString()?.toRequestBody("text/plain".toMediaTypeOrNull()),
-                isViewOnce = isViewOnce.toString().toRequestBody("text/plain".toMediaTypeOrNull()),
-                mentionedUsersJson = mentionedUsersJson?.toRequestBody("text/plain".toMediaTypeOrNull()),
+                replyToMessageId = safeReplyId?.toString()?.toRequestBody("text/plain".toMediaTypeOrNull()),
+                isViewOnce = msg.isViewOnce.toString().toRequestBody("text/plain".toMediaTypeOrNull()),
+                mentionedUsersJson = msg.mentionedUsersJson?.toRequestBody("text/plain".toMediaTypeOrNull()),
                 messageType = typeBody
             )
 
             activeCalls[tempId] = call
             val response = withContext(Dispatchers.IO) { call.execute() }
 
-            if (!response.isSuccessful || response.body()?.status != "success") {
-                throw IOException(context.getString(R.string.upload_server_failed))
+            if (cancelledTempIds.remove(tempId)) {
+                PendingMessageManager.removeMessage(tempId, deleteStagedFile = true)
+                notifyFinished(appCtx, tempId, fileName, isSuccess = false)
+                UploadOutcome.CANCELLED_OR_MISSING
+            } else if (response.isSuccessful && response.body()?.status == "success") {
+                notifyFinished(appCtx, tempId, fileName, isSuccess = true)
+                UploadOutcome.SUCCESS
+            } else {
+                Log.w(TAG, "Invio file rimandato (risposta server non valida): tempId=$tempId")
+                notifyFinished(appCtx, tempId, fileName, isSuccess = false)
+                UploadOutcome.RETRY_LATER
+            }
+        } catch (e: CancellationException) {
+            cancelledTempIds.remove(tempId)
+            PendingMessageManager.removeMessage(tempId, deleteStagedFile = true)
+            notifyFinished(appCtx, tempId, fileName, isSuccess = false)
+            UploadOutcome.CANCELLED_OR_MISSING
+        } catch (e: Exception) {
+            if (cancelledTempIds.remove(tempId)) {
+                PendingMessageManager.removeMessage(tempId, deleteStagedFile = true)
+                notifyFinished(appCtx, tempId, fileName, isSuccess = false)
+                UploadOutcome.CANCELLED_OR_MISSING
+            } else {
+                Log.w(TAG, "Upload file in pausa (connessione debole/assente), verrà ritentato in automatico: ${e.message}")
+                notifyFinished(appCtx, tempId, fileName, isSuccess = false)
+                UploadOutcome.RETRY_LATER
             }
         } finally {
+            activeCalls.remove(tempId)
             PanicHelper.secureDelete(tempEncFile)
         }
     }
@@ -517,7 +741,7 @@ object BackgroundUploadManager {
         } finally {
             try {
                 retriever.release()
-            } catch (e: Exception) {}
+            } catch (_: Exception) {}
         }
     }
 
@@ -547,7 +771,7 @@ object BackgroundUploadManager {
         } finally {
             try {
                 retriever.release()
-            } catch (e: Exception) {}
+            } catch (_: Exception) {}
         }
     }
 

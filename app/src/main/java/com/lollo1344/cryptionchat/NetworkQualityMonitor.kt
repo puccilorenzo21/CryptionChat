@@ -63,9 +63,12 @@ class NetworkQualityMonitor(
         val newStatus: NetworkStatus
 
         if (activeNetworkCapabilities == null ||
-            !activeNetworkCapabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) ||
-            !activeNetworkCapabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)) {
+            !activeNetworkCapabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) {
             newStatus = NetworkStatus.DISCONNECTED
+        } else if (!activeNetworkCapabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)) {
+            // Con segnale debole o cambio cella Android può perdere temporaneamente VALIDATED pur avendo connettività:
+            // trattiamo come POOR (non DISCONNECTED) per non bloccare invio e sincronizzazione messaggi.
+            newStatus = NetworkStatus.POOR
         } else {
             // Logica Raffinata:
             // 1. Controlla bandwidth
@@ -73,7 +76,6 @@ class NetworkQualityMonitor(
 
             // 2. Controlla tipo di connessione (Cellular è spesso più instabile di WiFi anche con banda simile)
             val isCellular = activeNetworkCapabilities.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)
-            val isWifi = activeNetworkCapabilities.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
 
             // Soglie:
             // < 500kbps = POOR (Quasi inutilizzabile per audio HD)

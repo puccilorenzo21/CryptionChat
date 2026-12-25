@@ -56,6 +56,18 @@ class CallActivity : BaseActivity(), CallManager.CallStateListener {
         return !key.isNullOrBlank() && key.matches(Regex("^[0-9a-fA-F]{32,64}$"))
     }
 
+    private fun sanitizeProfilePicUrl(relativePath: String?): String? {
+        val raw = relativePath?.trim()?.replace('\\', '/') ?: return null
+        if (raw.isEmpty() || raw.contains("..") || raw.contains("://") || raw.contains("?") || raw.contains("#") || raw.startsWith("/")) {
+            return null
+        }
+        return if (raw.matches(Regex("^profile_pictures/[a-zA-Z0-9._-]+$"))) {
+            ApiClient.BASE_URL + raw
+        } else {
+            null
+        }
+    }
+
     private val timerHandler = Handler(Looper.getMainLooper())
     private val timerRunnable = object : Runnable {
         override fun run() {
@@ -108,6 +120,11 @@ class CallActivity : BaseActivity(), CallManager.CallStateListener {
         })
 
         val prefs = SecurePrefs.get(this)
+        if (prefs.getBoolean("use_proxy", false)) {
+            Toast.makeText(this, getString(R.string.call_error_tor_enabled), Toast.LENGTH_LONG).show()
+            finish()
+            return
+        }
         val myUserId = prefs.getInt("user_id", -1)
         intentCallId = intent.getIntExtra("CALL_ID", -1)
         intentGroupId = intent.getIntExtra("GROUP_ID", -1)
@@ -232,9 +249,10 @@ class CallActivity : BaseActivity(), CallManager.CallStateListener {
     private fun restoreUiFromManager() {
         binding.textUsername.text = CallManager.otherUserName
         if (!CallManager.otherUserProfilePic.isNullOrBlank()) {
-            val url = ApiClient.BASE_URL + CallManager.otherUserProfilePic
-            Glide.with(this).load(url).into(binding.profileImage)
-            Glide.with(this).load(url).override(20).into(binding.backgroundBlur)
+            sanitizeProfilePicUrl(CallManager.otherUserProfilePic)?.let { url ->
+                Glide.with(this).load(url).into(binding.profileImage)
+                Glide.with(this).load(url).override(20).into(binding.backgroundBlur)
+            }
         }
 
         binding.actionLayout.visibility = View.VISIBLE
@@ -262,6 +280,11 @@ class CallActivity : BaseActivity(), CallManager.CallStateListener {
     }
 
     private fun startCallLogic() {
+        if (SecurePrefs.get(this).getBoolean("use_proxy", false)) {
+            Toast.makeText(this, getString(R.string.call_error_tor_enabled), Toast.LENGTH_LONG).show()
+            finish()
+            return
+        }
         if (CallManager.isActive) return
 
         if (isIncoming) {
@@ -288,9 +311,10 @@ class CallActivity : BaseActivity(), CallManager.CallStateListener {
         }
 
         if (!intentProfilePic.isNullOrBlank()) {
-            val url = ApiClient.BASE_URL + intentProfilePic
-            Glide.with(this).load(url).into(binding.profileImage)
-            Glide.with(this).load(url).override(20).into(binding.backgroundBlur)
+            sanitizeProfilePicUrl(intentProfilePic)?.let { url ->
+                Glide.with(this).load(url).into(binding.profileImage)
+                Glide.with(this).load(url).override(20).into(binding.backgroundBlur)
+            }
         }
     }
 
@@ -389,6 +413,11 @@ class CallActivity : BaseActivity(), CallManager.CallStateListener {
         isInitializingCallKeys = true
         binding.textStatus.text = getString(R.string.call_status_fetching_keys)
         val prefs = SecurePrefs.get(this)
+        if (prefs.getBoolean("use_proxy", false)) {
+            Toast.makeText(this, getString(R.string.call_error_tor_enabled), Toast.LENGTH_LONG).show()
+            finish()
+            return
+        }
         val myUserId = prefs.getInt("user_id", -1)
 
         ApiClient.instance.getMessages(
@@ -406,7 +435,7 @@ class CallActivity : BaseActivity(), CallManager.CallStateListener {
                             .putInt("membership_epoch_$intentGroupId", data.membershipEpoch)
                             .apply()
 
-                        if (!data.encryptionKey.isNullOrBlank() && !data.encryptionIv.isNullOrBlank() && isValidAesHexKey(data.encryptionKey)) {
+                        if (data.e2eeVersion < 2 && !data.encryptionKey.isNullOrBlank() && !data.encryptionIv.isNullOrBlank() && isValidAesHexKey(data.encryptionKey)) {
                             isInitializingCallKeys = false
                             intentGroupKey = data.encryptionKey
                             intentGroupIv = data.encryptionIv

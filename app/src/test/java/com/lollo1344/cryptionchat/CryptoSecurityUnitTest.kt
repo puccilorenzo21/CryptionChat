@@ -879,4 +879,280 @@ class CryptoSecurityUnitTest {
             E2eeSessionOrchestrator.decryptPairwiseMessage(null, bob.userId, alice.userId, msgAfterIdentityReset)
         )
     }
+
+    @Test
+    fun historicalMessageWithOldIdentityKey_neverOverwritesPinnedOrKeyChangedIdentity() {
+        val aliceOld = UserTestEnv(userId = 6)
+        val aliceNew = UserTestEnv(userId = 6)
+        val bob = UserTestEnv(userId = 4)
+
+        val bobBundle = buildRemoteBundleFromLocal(bob, includeOpk = false)
+        aliceOld.activate()
+        val idOld = IdentityKeyManager.ensureLocalIdentity(userId = aliceOld.userId)
+        val aliasOld = DoubleRatchetHelper.pairwiseSessionKey(bob.userId)
+        assertNotNull(X3dhHelper.initiateSession(aliceOld.userId, bobBundle, aliasOld))
+        val oldMsgFromAlice = DoubleRatchetHelper.encryptMessage(aliasOld, "Vecchio messaggio")!!
+
+        Thread.sleep(20)
+
+        aliceNew.activate()
+        val idNew = IdentityKeyManager.ensureLocalIdentity(userId = aliceNew.userId)
+        val aliasNew = DoubleRatchetHelper.pairwiseSessionKey(bob.userId)
+        assertNotNull(X3dhHelper.initiateSession(aliceNew.userId, bobBundle, aliasNew))
+        val newMsgFromAlice = DoubleRatchetHelper.encryptMessage(aliasNew, "Nuovo messaggio")!!
+
+        // 1. Bob pinna la vecchia chiave, poi riceve il cambio chiave a idNew (STATE_KEY_CHANGED):
+        //    un vecchio messaggio con idOld NON deve sovrascrivere idNew in trusted_identities!
+        bob.activate()
+        IdentityKeyManager.evaluateOrPinIdentity(peerUserId = 6, ikSignPubB64 = idOld.ikSignPubB64, ikDhPubB64 = idOld.ikDhPubB64)
+        val changed = IdentityKeyManager.evaluateOrPinIdentity(peerUserId = 6, ikSignPubB64 = idNew.ikSignPubB64, ikDhPubB64 = idNew.ikDhPubB64)
+        assertEquals(TrustedIdentityEntity.STATE_KEY_CHANGED, changed.trustState)
+        assertNull(E2eeSessionOrchestrator.decryptPairwiseMessage(null, bob.userId, 6, oldMsgFromAlice))
+        val afterOldPoll = IdentityKeyManager.getTrustedIdentity(peerUserId = 6)
+        assertNotNull(afterOldPoll)
+        assertEquals(idNew.ikSignPubB64, afterOldPoll!!.ikSignPubB64)
+        assertEquals(TrustedIdentityEntity.STATE_KEY_CHANGED, afterOldPoll.trustState)
+
+        // 2. Bob verifica idNew (STATE_VERIFIED) e poi ripolla il vecchio messaggio storico:
+        //    trusted_identities deve restare su idNew STATE_VERIFIED (nessun loop TOFU!),
+        //    e il nuovo messaggio con idNew deve decifrarsi correttamente.
+        IdentityKeyManager.confirmVerifiedIdentity(peerUserId = 6)
+        val aliasOnBob = DoubleRatchetHelper.pairwiseSessionKey(6)
+        DoubleRatchetHelper.resetSessionKeepVault(aliasOnBob)
+        assertNull(E2eeSessionOrchestrator.decryptPairwiseMessage(null, bob.userId, 6, oldMsgFromAlice))
+        val afterVerifiedOldPoll = IdentityKeyManager.getTrustedIdentity(peerUserId = 6)
+        assertNotNull(afterVerifiedOldPoll)
+        assertEquals(idNew.ikSignPubB64, afterVerifiedOldPoll!!.ikSignPubB64)
+        assertEquals(TrustedIdentityEntity.STATE_VERIFIED, afterVerifiedOldPoll.trustState)
+        assertEquals(
+            "Nuovo messaggio",
+            E2eeSessionOrchestrator.decryptPairwiseMessage(null, bob.userId, 6, newMsgFromAlice)
+        )
+
+        // 3. Stesso comportamento con acceptKeyChange (STATE_UNVERIFIED, verifiedAt == null)
+        IdentityKeyManager.evaluateOrPinIdentity(peerUserId = 6, ikSignPubB64 = idNew.ikSignPubB64, ikDhPubB64 = idNew.ikDhPubB64)
+        IdentityKeyManager.acceptKeyChange(peerUserId = 6)
+        DoubleRatchetHelper.resetSessionKeepVault(aliasOnBob)
+        assertNull(E2eeSessionOrchestrator.decryptPairwiseMessage(null, bob.userId, 6, oldMsgFromAlice))
+        val afterAcceptedOldPoll = IdentityKeyManager.getTrustedIdentity(peerUserId = 6)
+        assertNotNull(afterAcceptedOldPoll)
+        assertEquals(idNew.ikSignPubB64, afterAcceptedOldPoll!!.ikSignPubB64)
+        assertEquals(TrustedIdentityEntity.STATE_UNVERIFIED, afterAcceptedOldPoll.trustState)
+    }
+
+    @Test
+    fun corruptedLocalIdentityAndSpk_autoRepairSafely() {
+        val env = UserTestEnv(userId = 77)
+        env.activate()
+        E2eeSessionOrchestrator.clearTransientStateForTests()
+
+        val original = IdentityKeyManager.ensureLocalIdentity(userId = 77)
+        // 1. Corrompi solo la firma ik_dh_sig: deve rifirmare preservando la stessa identità (Safety Number)
+        val badSigIdentity = original.copy(ikDhSigB64 = Base64.getEncoder().encodeToString(ByteArray(64) { 0x11 }))
+        env.keyStorage.putString("ikm_identity_77", Gson().toJson(badSigIdentity))
+        val (repairedSig, wasRepaired1) = IdentityKeyManager.verifyAndRepairLocalIdentity(userId = 77)
+        assertTrue(wasRepaired1)
+        assertEquals(original.ikSignPubB64, repairedSig.ikSignPubB64)
+        assertEquals(original.ikDhPubB64, repairedSig.ikDhPubB64)
+        assertTrue(
+            EcdhHelper.verifySignature(
+                repairedSig.ikSignPubB64,
+                IdentityKeyManager.buildIkDhSignedData(repairedSig.ikDhPubB64),
+                repairedSig.ikDhSigB64
+            )
+        )
+
+        // 2. Corrompi la chiave privata IK_sign: deve rigenerare una nuova identità valida
+        val badPrivIdentity = repairedSig.copy(ikSignPrivB64 = "!!!not_base64!!!")
+        env.keyStorage.putString("ikm_identity_77", Gson().toJson(badPrivIdentity))
+        val (regenerated, wasRepaired2) = IdentityKeyManager.verifyAndRepairLocalIdentity(userId = 77)
+        assertTrue(wasRepaired2)
+        assertNotEquals(original.ikSignPubB64, regenerated.ikSignPubB64)
+
+        // 3. Corrompi la firma della SPK corrente: verifyAndRepairLocalBundle deve ruotare SPK valida
+        val (bundle1, _) = IdentityKeyManager.verifyAndRepairLocalBundle(userId = 77)
+        val currentSpk = IdentityKeyManager.getCurrentSignedPreKey(77)!!
+        val corruptedSpk = currentSpk.copy(sigB64 = Base64.getEncoder().encodeToString(ByteArray(64) { 0x22 }))
+        env.keyStorage.putString("ikm_spk_current_77", Gson().toJson(corruptedSpk))
+        val (bundle2, wasSpkRepaired) = IdentityKeyManager.verifyAndRepairLocalBundle(userId = 77)
+        assertTrue(wasSpkRepaired)
+        assertNotEquals(bundle1.spkId, bundle2.spkId)
+        assertTrue(
+            IdentityKeyManager.verifyRemoteBundle(
+                userId = bundle2.userId,
+                ikSignPubB64 = bundle2.ikSignPubB64,
+                ikDhPubB64 = bundle2.ikDhPubB64,
+                ikDhSigB64 = bundle2.ikDhSigB64,
+                spkId = bundle2.spkId,
+                spkPubB64 = bundle2.spkPubB64,
+                spkSigB64 = bundle2.spkSigB64,
+                spkCreatedAt = bundle2.spkCreatedAt
+            )
+        )
+    }
+
+    @Test
+    fun corruptedSessionsAndSenderKeys_detectedAndCleared() {
+        val env = UserTestEnv(userId = 88)
+        env.activate()
+
+        val pwKey = DoubleRatchetHelper.pairwiseSessionKey(99)
+        val hash = DoubleRatchetHelper.sha256Hex(pwKey)
+        env.drStorage.saveSessionJson(hash, "{corrupted-json")
+        assertTrue(DoubleRatchetHelper.hasCorruptedSession(pwKey))
+        assertFalse(DoubleRatchetHelper.hasPairwiseSession(99))
+        assertNull(env.drStorage.loadSessionJson(hash))
+
+        // Sessione half-initialized (solo responder senza sendChainKey) non deve risultare pronta per l'invio
+        val dummyKey = ByteArray(32) { 0x33 }
+        val dummyAd = ByteArray(32) { 0x44 }
+        val pair = EcdhHelper.generateKeyPair()!!
+        assertTrue(
+            DoubleRatchetHelper.initSessionFromX3dh(
+                sessionAliasKey = pwKey,
+                rootKey = dummyKey,
+                adBytes = dummyAd,
+                myDhPriv = pair.first,
+                myDhPub = pair.second,
+                theirRatchetPub = "",
+                isInitiator = false
+            )
+        )
+        assertTrue(DoubleRatchetHelper.hasActiveSession(pwKey))
+        assertFalse(DoubleRatchetHelper.hasHealthySendSession(pwKey))
+        assertFalse(DoubleRatchetHelper.hasPairwiseSession(99))
+
+        // SenderKey corrotto deve essere scartato e rigenerato correttamente
+        env.skStorage.saveStateJson("55_88", "{broken")
+        assertFalse(SenderKeyHelper.hasOwnSenderKey(55, 88))
+        val freshSk = SenderKeyHelper.getOrCreateMySenderKey(55, 88)
+        assertTrue(freshSk.chainId > 0)
+        assertTrue(SenderKeyHelper.hasOwnSenderKey(55, 88))
+        val ct = SenderKeyHelper.encryptGroupMessage(55, 88, "ok dopo riparazione")
+        assertNotNull(ct)
+        assertEquals("ok dopo riparazione", SenderKeyHelper.decryptGroupMessage(ct!!))
+    }
+
+    @Test
+    fun deferredOpkConsumption_preservesOpkOnFailedDecryptAndConsumesOnSuccess() {
+        val alice = UserTestEnv(userId = 101)
+        val bob = UserTestEnv(userId = 102)
+        E2eeSessionOrchestrator.clearTransientStateForTests()
+
+        val bobBundle = buildRemoteBundleFromLocal(bob, includeOpk = true)
+        val usedOpkId = bobBundle.opkId!!
+
+        alice.activate()
+        val aliasA = DoubleRatchetHelper.pairwiseSessionKey(bob.userId)
+        assertNotNull(X3dhHelper.initiateSession(alice.userId, bobBundle, aliasA))
+        val validCt = DoubleRatchetHelper.encryptMessage(aliasA, "Messaggio valido con OPK")!!
+
+        // Crea una versione manomessa del ciphertext mantenendo l'header X3DH autentico
+        val sep = validCt.indexOf(':', DoubleRatchetHelper.DR_PREFIX.length)
+        val ctBytes = Base64.getDecoder().decode(validCt.substring(sep + 1))
+        ctBytes[ctBytes.size - 1] = (ctBytes[ctBytes.size - 1].toInt() xor 0xFF).toByte()
+        val tamperedCt = validCt.substring(0, sep + 1) + Base64.getEncoder().encodeToString(ctBytes)
+
+        // 1. Con payload manomesso la decifratura fallisce ma la OPK di Bob NON deve essere bruciata
+        bob.activate()
+        assertNull(E2eeSessionOrchestrator.decryptPairwiseMessage(null, bob.userId, alice.userId, tamperedCt))
+        assertNotNull(IdentityKeyManager.peekOneTimePreKey(usedOpkId, bob.userId))
+
+        // 2. Lo stesso handshake autentico decifra correttamente e ora consuma la OPK
+        E2eeSessionOrchestrator.clearTransientStateForTests()
+        assertEquals(
+            "Messaggio valido con OPK",
+            E2eeSessionOrchestrator.decryptPairwiseMessage(null, bob.userId, alice.userId, validCt)
+        )
+        assertNull(IdentityKeyManager.peekOneTimePreKey(usedOpkId, bob.userId))
+    }
+
+    @Test
+    fun explicitPairwiseRekey_ignoresCrossDeviceClockSkew() {
+        val alice = UserTestEnv(userId = 201)
+        val bob = UserTestEnv(userId = 202)
+        E2eeSessionOrchestrator.clearTransientStateForTests()
+
+        val aliceBundle = buildRemoteBundleFromLocal(alice, includeOpk = false)
+        val bobBundle = buildRemoteBundleFromLocal(bob, includeOpk = false)
+        val aliasOnAlice = DoubleRatchetHelper.pairwiseSessionKey(bob.userId)
+        val aliasOnBob = DoubleRatchetHelper.pairwiseSessionKey(alice.userId)
+
+        // Alice crea una sessione iniziale (e il suo orologio è avanti rispetto a Bob)
+        alice.activate()
+        assertNotNull(X3dhHelper.initiateSession(alice.userId, bobBundle, aliasOnAlice))
+        val msg1 = DoubleRatchetHelper.encryptMessage(aliasOnAlice, "Ciao da Alice")!!
+        val aliceTs = DoubleRatchetHelper.getSessionInitTimestamp(aliasOnAlice)
+
+        // Bob accetta msg1 (avendo initTimestamp == aliceTs)
+        bob.activate()
+        assertEquals("Ciao da Alice", E2eeSessionOrchestrator.decryptPairwiseMessage(null, bob.userId, alice.userId, msg1))
+
+        // Simula Bob che invia un pairwise_rekey esplicito con orologio indietro rispetto ad Alice
+        val oldBobRekeyPayload = run {
+            val skewedTs = aliceTs - 60_000L
+            val bobIdentity = IdentityKeyManager.ensureLocalIdentity(userId = bob.userId)
+            val ekB = EcdhHelper.generateKeyPair()!!
+            val ratchetB = EcdhHelper.generateKeyPair()!!
+            val dh1 = EcdhHelper.computeRawSharedSecret(bobIdentity.ikDhPrivB64, aliceBundle.spkPubB64)!!
+            val dh2 = EcdhHelper.computeRawSharedSecret(ekB.first, aliceBundle.ikDhPubB64)!!
+            val dh3 = EcdhHelper.computeRawSharedSecret(ekB.first, aliceBundle.spkPubB64)!!
+            val ikm = ByteArray(32) { 0xFF.toByte() } + dh1 + dh2 + dh3
+            val sk = EcdhHelper.hkdfSha256(ikm, ByteArray(32), "CryptionChat-X3DH-v1".toByteArray(Charsets.UTF_8), 32)
+            val ad = X3dhHelper.computeAssociatedData(
+                bobIdentity.ikSignPubB64, bobIdentity.ikDhPubB64,
+                aliceBundle.ikSignPubB64, aliceBundle.ikDhPubB64
+            )
+            val hdr = Gson().toJson(
+                X3dhHelper.X3dhInitHeader(
+                    ver = 2,
+                    ikSignA = bobIdentity.ikSignPubB64,
+                    ikDhA = bobIdentity.ikDhPubB64,
+                    ikDhSigA = bobIdentity.ikDhSigB64,
+                    ekA = ekB.second,
+                    spkIdB = aliceBundle.spkId,
+                    opkIdB = null,
+                    ts = skewedTs
+                )
+            )
+            DoubleRatchetHelper.resetSessionKeepVault(aliasOnBob)
+            assertTrue(
+                DoubleRatchetHelper.initSessionFromX3dh(
+                    sessionAliasKey = aliasOnBob,
+                    rootKey = sk,
+                    adBytes = ad,
+                    myDhPriv = ratchetB.first,
+                    myDhPub = ratchetB.second,
+                    theirRatchetPub = aliceBundle.spkPubB64,
+                    isInitiator = true,
+                    x3dhInitHeaderJson = hdr,
+                    initTimestamp = skewedTs
+                )
+            )
+            DoubleRatchetHelper.encryptMessage(aliasOnBob, """{"type":"pairwise_rekey"}""")!!
+        }
+        val bobSidAfterRekey = DoubleRatchetHelper.getSessionMeta(aliasOnBob)!!.sessionId
+
+        // Alice riceve il pairwise_rekey esplicito con clock skew: DEVE promuovere la sessione di Bob a primaria!
+        alice.activate()
+        assertEquals(
+            """{"type":"pairwise_rekey"}""",
+            E2eeSessionOrchestrator.decryptPairwiseMessage(
+                context = null,
+                myUserId = alice.userId,
+                peerUserId = bob.userId,
+                drPayload = oldBobRekeyPayload,
+                forcePreferIncomingHandshake = true
+            )
+        )
+        assertEquals(bobSidAfterRekey, DoubleRatchetHelper.getSessionMeta(aliasOnAlice)?.sessionId)
+
+        // Alice risponde subito e Bob decifra senza alcun disallineamento
+        val replyFromAlice = DoubleRatchetHelper.encryptMessage(aliasOnAlice, "Allineati anche con clock skew!")!!
+        bob.activate()
+        assertEquals(
+            "Allineati anche con clock skew!",
+            E2eeSessionOrchestrator.decryptPairwiseMessage(null, bob.userId, alice.userId, replyFromAlice)
+        )
+    }
 }

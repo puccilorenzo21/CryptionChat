@@ -27,6 +27,7 @@ object EncryptionHelper {
     private val PAD_MAGIC = "PAD1".toByteArray(Charsets.US_ASCII)
     private const val PAD_BLOCK_SIZE = 128
     private const val GCM_TAG_LENGTH = 128
+    private const val GCM_TAG_BYTES = GCM_TAG_LENGTH / 8
     private const val GCM_IV_LENGTH = 12
     private const val STREAM_IV_LENGTH = 16
     private const val CTR2_CHUNK_SIZE = 65536
@@ -59,6 +60,7 @@ object EncryptionHelper {
      * Formato: [PAD1 (4B)] + [payloadLen (4B big-endian)] + [payload] + [random padding].
      */
     fun applyPadding(data: ByteArray, blockSize: Int = PAD_BLOCK_SIZE): ByteArray {
+        require(blockSize > 0) { "blockSize deve essere positivo" }
         val headerAndDataLen = PAD_MAGIC.size + 4 + data.size
         val paddedLen = ((headerAndDataLen + blockSize - 1) / blockSize) * blockSize
         val result = ByteArray(paddedLen)
@@ -67,6 +69,7 @@ object EncryptionHelper {
             val randomPad = ByteArray(padLen)
             secureRandom.nextBytes(randomPad)
             System.arraycopy(randomPad, 0, result, headerAndDataLen, padLen)
+            randomPad.fill(0)
         }
         System.arraycopy(PAD_MAGIC, 0, result, 0, PAD_MAGIC.size)
         val lenBytes = ByteBuffer.allocate(4).putInt(data.size).array()
@@ -76,17 +79,24 @@ object EncryptionHelper {
     }
 
     /**
-     * Rimuove il padding PAD1 se presente; mantiene retrocompatibilità con messaggi non paddati.
+     * Rimuove il padding PAD1 se presente. Se il magic PAD1 è presente ma la lunghezza
+     * dichiarata è corrotta/troncata, fallisce in modo sicuro (fail-closed).
      */
-    fun removePadding(data: ByteArray): ByteArray {
-        if (data.size < PAD_MAGIC.size + 4) return data
+    fun removePadding(data: ByteArray, strict: Boolean = false): ByteArray {
+        if (data.size < PAD_MAGIC.size + 4) {
+            if (strict) throw IllegalArgumentException("Padding PAD1 mancante o troncato")
+            return data
+        }
         for (i in PAD_MAGIC.indices) {
-            if (data[i] != PAD_MAGIC[i]) return data
+            if (data[i] != PAD_MAGIC[i]) {
+                if (strict) throw IllegalArgumentException("Magic PAD1 mancante")
+                return data
+            }
         }
         val payloadLen = ByteBuffer.wrap(data, PAD_MAGIC.size, 4).int
         val offset = PAD_MAGIC.size + 4
         if (payloadLen < 0 || offset + payloadLen > data.size) {
-            return data
+            throw IllegalArgumentException("Lunghezza padding PAD1 non valida: $payloadLen")
         }
         return data.copyOfRange(offset, offset + payloadLen)
     }
@@ -95,9 +105,11 @@ object EncryptionHelper {
      * Cifrario legacy AES/CBC/PKCS5Padding per garantire la retrocompatibilità.
      */
     fun getCipher(mode: Int, keyHex: String, ivHex: String): Cipher? {
+        var key: ByteArray? = null
+        var iv: ByteArray? = null
         return try {
-            val key = hexStringToByteArray(keyHex)
-            val iv = hexStringToByteArray(ivHex)
+            key = hexStringToByteArray(keyHex)
+            iv = hexStringToByteArray(ivHex)
             val secretKeySpec = SecretKeySpec(key, "AES")
             val ivParameterSpec = IvParameterSpec(iv)
             val cipher = Cipher.getInstance("AES/CBC/PKCS5Padding")
@@ -106,6 +118,9 @@ object EncryptionHelper {
         } catch (e: Exception) {
             logError("Errore nella creazione del cifrario legacy CBC", e)
             null
+        } finally {
+            key?.fill(0)
+            iv?.fill(0)
         }
     }
 
@@ -125,19 +140,26 @@ object EncryptionHelper {
      * Cifra direttamente con AES-256-GCM (senza avanzare il Double Ratchet).
      * Utile per pacchetti di controllo e segnalazione WebRTC fuori banda.
      */
-    fun encryptDirect(value: String, keyHex: String, ivHex: String): String? {
+    fun encryptDirect(value: String, keyHex: String, ivHex: String, aad: ByteArray? = null): String? {
+        var key: ByteArray? = null
+        var rawPlain: ByteArray? = null
+        var padded: ByteArray? = null
         return try {
             val iv = ByteArray(GCM_IV_LENGTH)
             secureRandom.nextBytes(iv)
 
-            val key = hexStringToByteArray(keyHex)
+            key = hexStringToByteArray(keyHex)
             val secretKeySpec = SecretKeySpec(key, "AES")
             val gcmSpec = GCMParameterSpec(GCM_TAG_LENGTH, iv)
 
             val cipher = Cipher.getInstance("AES/GCM/NoPadding")
             cipher.init(Cipher.ENCRYPT_MODE, secretKeySpec, gcmSpec)
+            if (aad != null && aad.isNotEmpty()) {
+                cipher.updateAAD(aad)
+            }
 
-            val padded = applyPadding(value.toByteArray(Charsets.UTF_8))
+            rawPlain = value.toByteArray(Charsets.UTF_8)
+            padded = applyPadding(rawPlain)
             val cipherText = cipher.doFinal(padded)
             val combined = ByteArray(iv.size + cipherText.size)
             System.arraycopy(iv, 0, combined, 0, iv.size)
@@ -147,6 +169,10 @@ object EncryptionHelper {
         } catch (e: Exception) {
             logError("Errore durante la cifratura GCM del testo", e)
             null
+        } finally {
+            key?.fill(0)
+            rawPlain?.fill(0)
+            padded?.fill(0)
         }
     }
 
@@ -155,9 +181,15 @@ object EncryptionHelper {
      * - "DR1:": decifratura Double Ratchet (con LocalVault cifrato per riletture UI)
      * - "SK1:": decifratura Sender Key di gruppo (con LocalVault cifrato per riletture UI)
      * - "GCM1:": AES/GCM/NoPadding + rimozione padding PAD1
-     * - Altro: fallback legacy AES/CBC/PKCS5Padding
+     * - Altro: fallback legacy AES/CBC/PKCS5Padding (solo se [allowLegacyCbc] è true)
      */
-    fun decrypt(value: String, keyHex: String, ivHex: String): String? {
+    fun decrypt(
+        value: String,
+        keyHex: String,
+        ivHex: String,
+        aad: ByteArray? = null,
+        allowLegacyCbc: Boolean = true
+    ): String? {
         if (value.startsWith(DoubleRatchetHelper.DR_PREFIX)) {
             return DoubleRatchetHelper.decryptMessage(keyHex, value)
         }
@@ -166,36 +198,52 @@ object EncryptionHelper {
         }
 
         if (value.startsWith(GCM_PREFIX)) {
+            var key: ByteArray? = null
+            var paddedBytes: ByteArray? = null
+            var plainBytes: ByteArray? = null
             return try {
                 val base64Payload = value.substring(GCM_PREFIX.length)
                 val combined = SafeBase64.decodeStandard(base64Payload)
-                if (combined.size < GCM_IV_LENGTH) return null
+                if (combined.size < GCM_IV_LENGTH + GCM_TAG_BYTES) return null
 
                 val iv = combined.copyOfRange(0, GCM_IV_LENGTH)
                 val cipherText = combined.copyOfRange(GCM_IV_LENGTH, combined.size)
 
-                val key = hexStringToByteArray(keyHex)
+                key = hexStringToByteArray(keyHex)
                 val secretKeySpec = SecretKeySpec(key, "AES")
                 val gcmSpec = GCMParameterSpec(GCM_TAG_LENGTH, iv)
 
                 val cipher = Cipher.getInstance("AES/GCM/NoPadding")
                 cipher.init(Cipher.DECRYPT_MODE, secretKeySpec, gcmSpec)
+                if (aad != null && aad.isNotEmpty()) {
+                    cipher.updateAAD(aad)
+                }
 
-                val decryptedBytes = removePadding(cipher.doFinal(cipherText))
-                String(decryptedBytes, Charsets.UTF_8)
+                paddedBytes = cipher.doFinal(cipherText)
+                plainBytes = removePadding(paddedBytes, strict = false)
+                String(plainBytes, Charsets.UTF_8)
             } catch (_: Exception) {
                 null
+            } finally {
+                key?.fill(0)
+                paddedBytes?.fill(0)
+                plainBytes?.fill(0)
             }
         }
 
-        // Fallback di retrocompatibilità su AES/CBC/PKCS5Padding
+        if (!allowLegacyCbc) return null
+
+        // Fallback di retrocompatibilità su AES/CBC/PKCS5Padding (solo chat v1 legacy)
+        var decryptedValue: ByteArray? = null
         return try {
             val decodedValue = SafeBase64.decodeStandardLenientWhitespace(value)
             val cipher = getCipher(Cipher.DECRYPT_MODE, keyHex, ivHex) ?: return null
-            val decryptedValue = cipher.doFinal(decodedValue)
+            decryptedValue = cipher.doFinal(decodedValue)
             String(decryptedValue, Charsets.UTF_8)
         } catch (_: Exception) {
             null
+        } finally {
+            decryptedValue?.fill(0)
         }
     }
 
@@ -326,7 +374,13 @@ object EncryptionHelper {
      * - "CTR1": Legacy AES/CTR senza MAC
      * - Altro: Legacy AES/CBC/PKCS5Padding
      */
-    fun decryptStream(inputStream: InputStream, outputStream: OutputStream, keyHex: String, ivHex: String) {
+    fun decryptStream(
+        inputStream: InputStream,
+        outputStream: OutputStream,
+        keyHex: String,
+        ivHex: String,
+        allowLegacyUnauthenticated: Boolean = true
+    ) {
         val headerLen = STREAM_MAGIC_CTR2.size + STREAM_IV_LENGTH
         val pushbackStream = PushbackInputStream(inputStream, headerLen)
 
@@ -422,6 +476,9 @@ object EncryptionHelper {
                 }
             }
         } else if (matchesMagic(STREAM_MAGIC_CTR1)) {
+            if (!allowLegacyUnauthenticated) {
+                throw SecurityException("Stream CTR1 non autenticato rifiutato per chat E2EE v2.")
+            }
             val fileIv = headerBuffer.copyOfRange(STREAM_MAGIC_CTR1.size, headerLen)
             val key = hexStringToByteArray(keyHex)
             val secretKeySpec = SecretKeySpec(key, "AES")
@@ -441,9 +498,13 @@ object EncryptionHelper {
             } catch (e: Exception) {
                 throw IOException("Errore I/O durante la decifratura CTR1 dello stream.", e)
             } finally {
+                key.fill(0)
                 cipherInputStream.close()
             }
         } else {
+            if (!allowLegacyUnauthenticated) {
+                throw SecurityException("Stream CBC non autenticato rifiutato per chat E2EE v2.")
+            }
             // Rollback dei byte letti per il fallback su CBC
             if (totalRead > 0) {
                 pushbackStream.unread(headerBuffer, 0, totalRead)
@@ -471,17 +532,21 @@ object EncryptionHelper {
         }
     }
 
-    fun encrypt(data: ByteArray, keyHex: String, ivHex: String): ByteArray? {
+    fun encrypt(data: ByteArray, keyHex: String, ivHex: String, aad: ByteArray? = null): ByteArray? {
+        var key: ByteArray? = null
         return try {
             val iv = ByteArray(GCM_IV_LENGTH)
             secureRandom.nextBytes(iv)
 
-            val key = hexStringToByteArray(keyHex)
+            key = hexStringToByteArray(keyHex)
             val secretKeySpec = SecretKeySpec(key, "AES")
             val gcmSpec = GCMParameterSpec(GCM_TAG_LENGTH, iv)
 
             val cipher = Cipher.getInstance("AES/GCM/NoPadding")
             cipher.init(Cipher.ENCRYPT_MODE, secretKeySpec, gcmSpec)
+            if (aad != null && aad.isNotEmpty()) {
+                cipher.updateAAD(aad)
+            }
 
             val cipherText = cipher.doFinal(data)
             val prefix = GCM_PREFIX.toByteArray(Charsets.US_ASCII)
@@ -493,10 +558,18 @@ object EncryptionHelper {
         } catch (e: Exception) {
             logError("Errore durante la cifratura ByteArray GCM", e)
             null
+        } finally {
+            key?.fill(0)
         }
     }
 
-    fun decrypt(data: ByteArray, keyHex: String, ivHex: String): ByteArray? {
+    fun decrypt(
+        data: ByteArray,
+        keyHex: String,
+        ivHex: String,
+        aad: ByteArray? = null,
+        allowLegacyCbc: Boolean = true
+    ): ByteArray? {
         val prefix = GCM_PREFIX.toByteArray(Charsets.US_ASCII)
         if (data.size >= prefix.size + GCM_IV_LENGTH) {
             var isGcm = true
@@ -507,24 +580,33 @@ object EncryptionHelper {
                 }
             }
             if (isGcm) {
+                if (data.size < prefix.size + GCM_IV_LENGTH + GCM_TAG_BYTES) return null
+                var key: ByteArray? = null
                 return try {
                     val iv = data.copyOfRange(prefix.size, prefix.size + GCM_IV_LENGTH)
                     val cipherText = data.copyOfRange(prefix.size + GCM_IV_LENGTH, data.size)
 
-                    val key = hexStringToByteArray(keyHex)
+                    key = hexStringToByteArray(keyHex)
                     val secretKeySpec = SecretKeySpec(key, "AES")
                     val gcmSpec = GCMParameterSpec(GCM_TAG_LENGTH, iv)
 
                     val cipher = Cipher.getInstance("AES/GCM/NoPadding")
                     cipher.init(Cipher.DECRYPT_MODE, secretKeySpec, gcmSpec)
+                    if (aad != null && aad.isNotEmpty()) {
+                        cipher.updateAAD(aad)
+                    }
                     cipher.doFinal(cipherText)
                 } catch (_: Exception) {
                     null
+                } finally {
+                    key?.fill(0)
                 }
             }
         }
 
-        // Fallback su CBC
+        if (!allowLegacyCbc) return null
+
+        // Fallback su CBC (solo legacy v1)
         return try {
             val cipher = getCipher(Cipher.DECRYPT_MODE, keyHex, ivHex) ?: return null
             cipher.doFinal(data)

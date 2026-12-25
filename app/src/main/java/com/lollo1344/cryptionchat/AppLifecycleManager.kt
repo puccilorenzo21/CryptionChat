@@ -32,6 +32,11 @@ object AppLifecycleManager : Application.ActivityLifecycleCallbacks {
     @Volatile
     var tempBypassLock: Boolean = false
 
+    fun markInternalNavigation(intent: android.content.Intent?, ownPackageName: String) {
+        val targetPackage = intent?.component?.packageName ?: intent?.`package`
+        tempBypassLock = !targetPackage.isNullOrBlank() && targetPackage == ownPackageName
+    }
+
     private val handler = Handler(Looper.getMainLooper())
     private var backgroundTransitionRunnable: Runnable? = null
 
@@ -44,6 +49,7 @@ object AppLifecycleManager : Application.ActivityLifecycleCallbacks {
     private val heartbeatRunnable = object : Runnable {
         override fun run() {
             if (!::appContext.isInitialized || startedActivities <= 0) return
+            if (!PendingMessageManager.isNetworkCurrentlyConnected(appContext)) return
             val prefs = SecurePrefs.get(appContext)
             if (!SessionLifecycleHelper.isOnlineStatusHidden(prefs)) {
                 setUserStatus(status = "online", hideOnline = false, ignorePrivacyCheck = true)
@@ -68,6 +74,9 @@ object AppLifecycleManager : Application.ActivityLifecycleCallbacks {
         val now = System.currentTimeMillis()
 
         handler.removeCallbacks(heartbeatRunnable)
+        if (!PendingMessageManager.isNetworkCurrentlyConnected(appContext)) {
+            return
+        }
         if (targetStatus == "online") {
             handler.postDelayed(heartbeatRunnable, ONLINE_HEARTBEAT_INTERVAL_MS)
         }
@@ -90,6 +99,7 @@ object AppLifecycleManager : Application.ActivityLifecycleCallbacks {
         if (!ignorePrivacyCheck && isHidden && status == "online") return
         val userId = prefs.getInt("user_id", -1)
         if (userId == -1) return
+        if (!PendingMessageManager.isNetworkCurrentlyConnected(appContext)) return
 
         lifecycleScope.launch {
             try {
@@ -141,9 +151,10 @@ object AppLifecycleManager : Application.ActivityLifecycleCallbacks {
             backgroundTransitionRunnable?.let { handler.removeCallbacks(it) }
             val runnable = Runnable {
                 if (startedActivities == 0) {
+                    isAppUnlocked = false
+                    tempBypassLock = false
                     val hideOnline = SessionLifecycleHelper.isOnlineStatusHidden(SecurePrefs.get(appContext))
                     setUserStatus(status = "offline", hideOnline = hideOnline, ignorePrivacyCheck = true)
-                    tempBypassLock = false
                 }
                 backgroundTransitionRunnable = null
             }

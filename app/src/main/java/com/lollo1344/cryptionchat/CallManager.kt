@@ -10,10 +10,13 @@ import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.PowerManager
+import android.os.SystemClock
 import android.util.Log
 import com.google.gson.Gson
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -26,7 +29,11 @@ import java.util.concurrent.ConcurrentLinkedQueue
 object CallManager {
 
     private const val TAG = "CallManager"
+    private const val TAG_TIMING = "CallTiming"
     private const val RECONNECTION_TIMEOUT_MS = 15000L // 15 secondi per timeout riconnessione
+    private const val ICE_RESTART_DELAY_MS = 2500L // 2.5s su DISCONNECTED prima dell'ICE restart (chiamante)
+    private const val ICE_RESTART_MIN_INTERVAL_MS = 3000L
+    private const val ICE_CANDIDATE_BATCH_MS = 150L
 
     var isActive = false
     var isAnswered = false
@@ -61,6 +68,14 @@ object CallManager {
 
     @Volatile
     private var userAcceptedCall = false
+    @Volatile
+    private var initToken: Int = 0
+    private var initialOfferCreated = false
+    private var initialAnswerReceived = false
+    private var isCreatingAnswer = false
+    private var lastIceState: PeerConnection.IceConnectionState? = null
+    private var lastIceRestartAtMs: Long = 0L
+    private var callTimingStartMs: Long = 0L
 
     // Variabili di stato interne per garantire l'allineamento hardware con la UI
     private var isMuted = false
@@ -74,6 +89,38 @@ object CallManager {
     private val reconnectionRunnable = Runnable {
         Log.w(TAG, "Tempo limite di riconnessione superato. Termino la chiamata rimasta appesa.")
         endCall()
+    }
+
+    // Riconnessione rapida: se DISCONNECTED persiste per 2.5s il chiamante avvia un ICE restart
+    private val iceRestartRunnable = Runnable {
+        if (!isActive || isIncoming) return@Runnable
+        if (lastIceState == PeerConnection.IceConnectionState.DISCONNECTED ||
+            lastIceState == PeerConnection.IceConnectionState.FAILED
+        ) {
+            triggerIceRestart("DISCONNECTED > 2.5s")
+        }
+    }
+
+    private fun elapsedFromInitMs(): Long {
+        return if (callTimingStartMs > 0L) (SystemClock.elapsedRealtime() - callTimingStartMs).coerceAtLeast(0L) else 0L
+    }
+
+    private fun triggerIceRestart(reason: String) {
+        if (!isActive || isIncoming) return
+        val now = SystemClock.elapsedRealtime()
+        if (now - lastIceRestartAtMs < ICE_RESTART_MIN_INTERVAL_MS) return
+        lastIceRestartAtMs = now
+
+        Log.i(TAG_TIMING, "ICE restart ($reason) a +${elapsedFromInitMs()}ms")
+        val retryingText = appContext?.getString(R.string.call_status_retrying) ?: "Retrying connection..."
+        updateStatus(retryingText)
+        sendSignal("call_status", WebRtcSignal(type = "call_status", callStatus = retryingText))
+        webRtcClient?.restartIce()
+        webRtcClient?.createOffer(iceRestart = true) { sdp ->
+            uiHandler.post {
+                if (isActive) sendSignal("offer", sdp)
+            }
+        }
     }
 
     private val statsRunnable = object : Runnable {
@@ -177,16 +224,29 @@ object CallManager {
     }
 
     fun startOutgoingCall(context: Context, targetId: Int, gId: Int, key: String?, iv: String?, targetName: String?, targetPic: String?) {
+        if (SecurePrefs.get(context).getBoolean("use_proxy", false)) {
+            Log.w(TAG, "Chiamata in uscita bloccata: Proxy/Tor attivo.")
+            return
+        }
         reset(); isActive = true; isIncoming = false; isAnswered = true; otherUserId = targetId; groupId = gId; groupKey = key; groupIv = iv; otherUserName = targetName ?: context.getString(R.string.default_user_label); otherUserProfilePic = targetPic; this.appContext = context.applicationContext
+        callTimingStartMs = SystemClock.elapsedRealtime()
+        Log.i(TAG_TIMING, "Avvio chiamata in uscita")
         networkQualityMonitor?.register(); updateStatus(context.getString(R.string.call_status_ringing))
         acquireCallLocks(context)
         setupAudioManager(context)
 
         initWebRtc(context) {
-            webRtcClient?.createOffer { sdp ->
+            initialOfferCreated = true
+            webRtcClient?.createOffer(iceRestart = false) { sdp ->
                 uiHandler.post {
-                    pendingOfferSdp = sdp
-                    if (callId != -1) { sendSignal("offer", sdp); pendingOfferSdp = null }
+                    if (!isActive) return@post
+                    Log.i(TAG_TIMING, "Offer iniziale creata a +${elapsedFromInitMs()}ms (callId=$callId)")
+                    if (callId != -1) {
+                        sendSignal("offer", sdp)
+                        Log.i(TAG_TIMING, "Offer iniziale inviata a +${elapsedFromInitMs()}ms (callId=$callId)")
+                    } else {
+                        pendingOfferSdp = sdp
+                    }
                 }
             }
         }
@@ -194,10 +254,17 @@ object CallManager {
         ApiClient.instance.initiateCall(callerId = myUserId, receiverId = otherUserId, groupId = groupId).enqueue(object : Callback<CallResponse> {
             override fun onResponse(call: Call<CallResponse>, response: Response<CallResponse>) {
                 if (response.isSuccessful && response.body()?.status == "success") {
+                    if (!isActive) return
                     callId = response.body()?.data?.callId ?: -1
+                    Log.i(TAG_TIMING, "callId=$callId ottenuto a +${elapsedFromInitMs()}ms")
                     NotificationService.activeCallIdForPolling = callId
+                    // Invia sempre prima l'offer e solo dopo i candidati in coda
+                    pendingOfferSdp?.let {
+                        sendSignal("offer", it)
+                        Log.i(TAG_TIMING, "Offer pendente inviata a +${elapsedFromInitMs()}ms (callId=$callId)")
+                        pendingOfferSdp = null
+                    }
                     flushOutgoingBuffer()
-                    pendingOfferSdp?.let { sendSignal("offer", it); pendingOfferSdp = null }
                 } else endCall()
             }
             override fun onFailure(call: Call<CallResponse>, t: Throwable) { endCall() }
@@ -205,8 +272,14 @@ object CallManager {
     }
 
     fun prepareIncomingCall(context: Context, cId: Int, gId: Int, callerId: Int, key: String?, iv: String?, callerName: String?, callerPic: String?) {
+        if (SecurePrefs.get(context).getBoolean("use_proxy", false)) {
+            Log.w(TAG, "Chiamata in arrivo bloccata: Proxy/Tor attivo.")
+            return
+        }
         if (isActive && callId == cId) return
         reset(); isActive = true; isIncoming = true; isAnswered = false; callId = cId; groupId = gId; otherUserId = callerId; groupKey = key; groupIv = iv; otherUserName = callerName ?: context.getString(R.string.default_user_label); otherUserProfilePic = callerPic; this.appContext = context.applicationContext
+        callTimingStartMs = SystemClock.elapsedRealtime()
+        Log.i(TAG_TIMING, "Preparazione chiamata in arrivo callId=$cId")
         NotificationService.activeCallIdForPolling = callId; networkQualityMonitor?.register(); updateStatus(context.getString(R.string.call_status_incoming))
         acquireCallLocks(context)
         setupAudioManager(context)
@@ -220,17 +293,30 @@ object CallManager {
         updateStatus(appContext?.getString(R.string.call_status_connecting) ?: "Connecting...")
         userAcceptedCall = true
         isAnswered = true
+        Log.i(TAG_TIMING, "Rispondi premuto a +${elapsedFromInitMs()}ms (hasDeferredAnswer=${deferredAnswerSdp != null}, hasRemoteDesc=${webRtcClient?.isRemoteDescriptionSet() == true})")
 
         if (webRtcClient?.isRemoteDescriptionSet() == true) {
-            if (deferredAnswerSdp != null) {
-                sendSignal("answer", deferredAnswerSdp!!)
+            val cachedAnswer = deferredAnswerSdp
+            if (cachedAnswer != null) {
+                sendSignal("answer", cachedAnswer)
+                Log.i(TAG_TIMING, "Answer differita inviata a +${elapsedFromInitMs()}ms")
                 deferredAnswerSdp = null
                 userAcceptedCall = false
-            } else {
-                webRtcClient?.createAnswer { sdp ->
-                    sendSignal("answer", sdp)
-                    userAcceptedCall = false
+            } else if (!isCreatingAnswer) {
+                isCreatingAnswer = true
+                webRtcClient?.createAnswer(
+                    onFailure = { uiHandler.post { isCreatingAnswer = false } }
+                ) { sdp ->
+                    uiHandler.post {
+                        isCreatingAnswer = false
+                        if (!isActive) return@post
+                        sendSignal("answer", sdp)
+                        Log.i(TAG_TIMING, "Answer creata e inviata a +${elapsedFromInitMs()}ms")
+                        userAcceptedCall = false
+                    }
                 }
+            } else {
+                Log.d(TAG, "acceptCall: creazione answer già in corso, invio automatico al completamento.")
             }
         } else {
             Log.i(TAG, "acceptCall chiamato prima dell'SDP offer. L'invio della risposta avverrà automaticamente non appena l'offerta sarà configurata.")
@@ -242,33 +328,40 @@ object CallManager {
 
         isActive = false
         isAnswered = false
+        initToken++
+        val clientToClose = webRtcClient
+        webRtcClient = null
+        val endingCallId = callId
+        val endingUserId = myUserId
+        val ctx = appContext
 
         stateListener?.onCallEnded()
         uiHandler.removeCallbacks(statsRunnable)
         uiHandler.removeCallbacks(reconnectionRunnable)
+        uiHandler.removeCallbacks(iceRestartRunnable)
 
         CoroutineScope(Dispatchers.IO).launch {
             try {
-                webRtcClient?.stopAudio()
-                delay(200)
-
-                webRtcClient?.close()
-                webRtcClient = null
+                clientToClose?.stopAudio()
+                if (clientToClose != null) delay(200)
+                clientToClose?.close()
 
                 withContext(Dispatchers.Main) {
                     resetAudioManager()
                     networkQualityMonitor?.unregister()
 
-                    if (callId > 0) {
-                        ApiClient.instance.endCall(callId = callId, userId = myUserId).enqueue(object : Callback<BaseResponse> {
+                    if (endingCallId > 0) {
+                        ApiClient.instance.endCall(callId = endingCallId, userId = endingUserId).enqueue(object : Callback<BaseResponse> {
                             override fun onResponse(call: Call<BaseResponse>, r: Response<BaseResponse>) {}
                             override fun onFailure(call: Call<BaseResponse>, t: Throwable) {}
                         })
                     }
 
-                    appContext?.let { SecurePrefs.get(it).edit().putBoolean("temp_call_protect_ip", false).apply() }
+                    ctx?.let { SecurePrefs.get(it).edit().putBoolean("temp_call_protect_ip", false).apply() }
                     NotificationService.activeCallIdForPolling = 0
-                    reset()
+                    if (!isActive) {
+                        reset()
+                    }
                 }
             } catch (e: Exception) {
                 Log.e(TAG, "Errore durante chiusura chiamata", e)
@@ -324,37 +417,51 @@ object CallManager {
             onReady()
             return
         }
-        webRtcClient = WebRtcClient(context, object : WebRtcClient.PeerConnectionObserver {
+        val appCtx = context.applicationContext
+        val token = ++initToken
+        val observer = object : WebRtcClient.PeerConnectionObserver {
             override fun onIceCandidate(candidate: IceCandidate?) {
                 candidate?.let {
+                    if (!isActive) return@let
+                    var shouldSchedule = false
                     synchronized(iceCandidateBuffer) {
                         iceCandidateBuffer.add(it)
+                        if (!isIceBufferTimerRunning) {
+                            isIceBufferTimerRunning = true
+                            shouldSchedule = true
+                        }
                     }
-                    if (!isIceBufferTimerRunning) {
-                        isIceBufferTimerRunning = true
-
-                        // Batching per ridurre le chiamate concorrenti
+                    if (shouldSchedule) {
+                        // Batching rapido (150ms) per ridurre le richieste concorrenti senza rallentare ICE
                         uiHandler.postDelayed({
-                            synchronized(iceCandidateBuffer) {
-                                if (iceCandidateBuffer.isNotEmpty()) {
-                                    sendSignal("candidates_batch", iceCandidateBuffer.toList())
-                                    iceCandidateBuffer.clear()
-                                }
+                            val batch = synchronized(iceCandidateBuffer) {
                                 isIceBufferTimerRunning = false
+                                if (isActive && iceCandidateBuffer.isNotEmpty()) {
+                                    iceCandidateBuffer.toList().also { iceCandidateBuffer.clear() }
+                                } else {
+                                    iceCandidateBuffer.clear()
+                                    emptyList()
+                                }
                             }
-                        }, 350)
+                            if (batch.isNotEmpty()) {
+                                sendSignal("candidates_batch", batch)
+                            }
+                        }, ICE_CANDIDATE_BATCH_MS)
                     }
                 }
             }
             override fun onIceConnectionChange(state: PeerConnection.IceConnectionState?) {
                 uiHandler.post {
-                    when(state) {
+                    lastIceState = state
+                    when (state) {
                         PeerConnection.IceConnectionState.CONNECTED,
                         PeerConnection.IceConnectionState.COMPLETED -> {
                             uiHandler.removeCallbacks(reconnectionRunnable)
+                            uiHandler.removeCallbacks(iceRestartRunnable)
                             if (callStartTime == 0L) {
                                 callStartTime = System.currentTimeMillis()
                                 poorConnectionCounter = 0
+                                Log.i(TAG_TIMING, "ICE CONNECTED a +${elapsedFromInitMs()}ms (incoming=$isIncoming)")
                                 uiHandler.post(statsRunnable)
                             }
                             updateStatus(appContext?.getString(R.string.call_status_connected) ?: "Connected")
@@ -363,14 +470,18 @@ object CallManager {
                             updateStatus(appContext?.getString(R.string.call_status_reconnecting) ?: "Reconnecting...")
                             uiHandler.removeCallbacks(reconnectionRunnable)
                             uiHandler.postDelayed(reconnectionRunnable, RECONNECTION_TIMEOUT_MS)
+                            if (!isIncoming) {
+                                uiHandler.removeCallbacks(iceRestartRunnable)
+                                uiHandler.postDelayed(iceRestartRunnable, ICE_RESTART_DELAY_MS)
+                            }
                         }
                         PeerConnection.IceConnectionState.FAILED -> {
+                            uiHandler.removeCallbacks(iceRestartRunnable)
                             val retryingText = appContext?.getString(R.string.call_status_retrying) ?: "Retrying connection..."
                             updateStatus(retryingText)
-                            sendSignal("call_status", WebRtcSignal(type = "call_status", callStatus = retryingText))
-                            webRtcClient?.restartIce()
-                            webRtcClient?.createOffer { sendSignal("offer", it) }
-
+                            if (!isIncoming) {
+                                triggerIceRestart("FAILED")
+                            }
                             uiHandler.removeCallbacks(reconnectionRunnable)
                             uiHandler.postDelayed(reconnectionRunnable, RECONNECTION_TIMEOUT_MS)
                         }
@@ -379,7 +490,21 @@ object CallManager {
                 }
             }
 
-            override fun onRenegotiationNeeded() { if (!isIncoming && isActive && webRtcClient?.getSignalingState() == PeerConnection.SignalingState.STABLE) webRtcClient?.createOffer { sendSignal("offer", it) } }
+            override fun onRenegotiationNeeded() {
+                uiHandler.post {
+                    if (!isIncoming && isActive && initialOfferCreated && initialAnswerReceived &&
+                        webRtcClient?.getSignalingState() == PeerConnection.SignalingState.STABLE
+                    ) {
+                        webRtcClient?.createOffer(iceRestart = false) { sdp ->
+                            uiHandler.post {
+                                if (isActive) sendSignal("offer", sdp)
+                            }
+                        }
+                    } else if (!isIncoming && !initialAnswerReceived) {
+                        Log.d(TAG, "onRenegotiationNeeded ignorato durante negoziazione iniziale.")
+                    }
+                }
+            }
             override fun onAddStream(p0: MediaStream?) {}
             override fun onSignalingChange(p0: PeerConnection.SignalingState?) {}
             override fun onIceConnectionReceivingChange(p0: Boolean) {}
@@ -388,14 +513,33 @@ object CallManager {
             override fun onRemoveStream(p0: MediaStream?) {}
             override fun onDataChannel(p0: DataChannel?) {}
             override fun onAddTrack(p0: RtpReceiver?, p1: Array<out MediaStream>?) {}
-        })
+        }
 
-        // Recupero asincrono delle credenziali per l'account TURN ottimale
+        // Inizializza WebRtcClient e server ICE in parallelo fuori dal main thread
         CoroutineScope(Dispatchers.IO).launch {
-            val iceServers = MeteredcaManager.fetchIceServers(context)
-            withContext(Dispatchers.Main) {
-                webRtcClient?.initConnection(iceServers)
-                onReady()
+            var createdClient: WebRtcClient? = null
+            try {
+                val (client, iceServers) = coroutineScope {
+                    val clientDeferred = async { WebRtcClient(appCtx, observer).also { createdClient = it } }
+                    val serversDeferred = async { MeteredcaManager.fetchIceServers(appCtx) }
+                    Pair(clientDeferred.await(), serversDeferred.await())
+                }
+                Log.i(TAG_TIMING, "Server ICE (${iceServers.size}) e WebRtcClient pronti a +${elapsedFromInitMs()}ms")
+                withContext(Dispatchers.Main) {
+                    if (!isActive || initToken != token) {
+                        CoroutineScope(Dispatchers.IO).launch { client.close() }
+                        return@withContext
+                    }
+                    webRtcClient = client
+                    client.initConnection(iceServers)
+                    onReady()
+                }
+            } catch (e: Exception) {
+                Log.e(TAG, "Errore durante inizializzazione WebRTC", e)
+                createdClient?.close()
+                withContext(Dispatchers.Main) {
+                    if (isActive && initToken == token) endCall()
+                }
             }
         }
     }
@@ -431,23 +575,37 @@ object CallManager {
                         updateStatus(localized)
                     }
                     "offer" -> {
+                        Log.i(TAG_TIMING, "Offer ricevuta a +${elapsedFromInitMs()}ms")
                         webRtcClient?.setRemoteDescription(SessionDescription(SessionDescription.Type.OFFER, rtcSignal.sdp)) {
                             if (isIncoming) {
-                                webRtcClient?.createAnswer { sdp ->
-                                    deferredAnswerSdp = sdp
-                                    Log.d(TAG, "SDP Answer differito generato con successo.")
+                                uiHandler.post {
+                                    if (!isActive) return@post
+                                    isCreatingAnswer = true
+                                    webRtcClient?.createAnswer(
+                                        onFailure = { uiHandler.post { isCreatingAnswer = false } }
+                                    ) { sdp ->
+                                        uiHandler.post {
+                                            isCreatingAnswer = false
+                                            if (!isActive) return@post
+                                            deferredAnswerSdp = sdp
+                                            Log.d(TAG, "SDP Answer generato con successo.")
 
-                                    if (userAcceptedCall) {
-                                        sendSignal("answer", sdp)
-                                        deferredAnswerSdp = null
-                                        userAcceptedCall = false
-                                        Log.i(TAG, "Risposta inviata automaticamente su ricezione SDP Offer.")
+                                            // Rispondi subito anche alle offer successive (es. ICE restart) se già accettata
+                                            if (isAnswered || userAcceptedCall) {
+                                                sendSignal("answer", sdp)
+                                                Log.i(TAG_TIMING, "Answer inviata automaticamente a +${elapsedFromInitMs()}ms")
+                                                deferredAnswerSdp = null
+                                                userAcceptedCall = false
+                                            }
+                                        }
                                     }
                                 }
                             }
                         }
                     }
                     "answer" -> {
+                        initialAnswerReceived = true
+                        Log.i(TAG_TIMING, "Answer ricevuta a +${elapsedFromInitMs()}ms (signalingState=${webRtcClient?.getSignalingState()})")
                         if (webRtcClient?.getSignalingState() != PeerConnection.SignalingState.STABLE) {
                             webRtcClient?.setRemoteDescription(SessionDescription(SessionDescription.Type.ANSWER, rtcSignal.sdp))
                         }
@@ -559,13 +717,21 @@ object CallManager {
 
     private fun reset() {
         releaseCallLocks()
+        initToken++
         callId = -1; groupId = -1; groupKey = null; groupIv = null; deferredAnswerSdp = null; pendingOfferSdp = null; pendingOutgoingSignals.clear(); currentStatus = ""; callStartTime = 0; poorConnectionCounter = 0; uiHandler.removeCallbacks(statsRunnable)
         uiHandler.removeCallbacks(reconnectionRunnable)
+        uiHandler.removeCallbacks(iceRestartRunnable)
         synchronized(iceCandidateBuffer) { iceCandidateBuffer.clear(); isIceBufferTimerRunning = false }
         userAcceptedCall = false
         isAnswered = false
         isMuted = false
         isSpeakerOn = false
+        initialOfferCreated = false
+        initialAnswerReceived = false
+        isCreatingAnswer = false
+        lastIceState = null
+        lastIceRestartAtMs = 0L
+        callTimingStartMs = 0L
         appContext?.let { SecurePrefs.get(it).edit().remove("active_call_metered_app").apply() }
     }
 }

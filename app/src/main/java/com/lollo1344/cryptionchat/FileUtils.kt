@@ -178,9 +178,25 @@ object FileUtils {
      * Rileva l'orientamento EXIF originale della fotocamera e ruota la Bitmap
      * per garantire che sia sempre dritta prima dell'invio.
      */
+    private const val MAX_BITMAP_DIM = 2048
+
     private fun getCorrectlyOrientedBitmap(context: Context, uri: Uri): Bitmap? {
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        context.contentResolver.openInputStream(uri)?.use { inputStream ->
+            BitmapFactory.decodeStream(inputStream, null, bounds)
+        } ?: return null
+        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+
+        var sampleSize = 1
+        while (bounds.outWidth / sampleSize > MAX_BITMAP_DIM || bounds.outHeight / sampleSize > MAX_BITMAP_DIM) {
+            sampleSize *= 2
+        }
+        val decodeOpts = BitmapFactory.Options().apply {
+            inJustDecodeBounds = false
+            inSampleSize = sampleSize
+        }
         val bitmap = context.contentResolver.openInputStream(uri)?.use { inputStream ->
-            BitmapFactory.decodeStream(inputStream)
+            BitmapFactory.decodeStream(inputStream, null, decodeOpts)
         } ?: return null
 
         return try {
@@ -231,7 +247,9 @@ object FileUtils {
 
     fun saveBitmapToTempUri(context: Context, bitmap: Bitmap): Uri? {
         return try {
-            val file = File(context.cacheDir, "temp_ai_avatar_${System.currentTimeMillis()}.jpg")
+            val sharedDir = File(context.cacheDir, "shared").apply { mkdirs() }
+            sharedDir.listFiles { _, name -> name.startsWith("temp_ai_avatar_") }?.forEach { it.delete() }
+            val file = File(sharedDir, "temp_ai_avatar_${System.currentTimeMillis()}.jpg")
             FileOutputStream(file).use { out ->
                 bitmap.compress(Bitmap.CompressFormat.JPEG, 92, out)
             }

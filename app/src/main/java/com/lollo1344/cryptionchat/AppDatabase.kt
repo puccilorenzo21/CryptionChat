@@ -11,12 +11,22 @@ import net.zetetic.database.sqlcipher.SupportOpenHelperFactory
 import java.io.FileInputStream
 import java.security.SecureRandom
 
-@Database(entities = [LocalMessageEntity::class, VaultEntryEntity::class, TrustedIdentityEntity::class], version = 3, exportSchema = false)
+@Database(
+    entities = [
+        LocalMessageEntity::class,
+        VaultEntryEntity::class,
+        TrustedIdentityEntity::class,
+        PendingMessageEntity::class
+    ],
+    version = 4,
+    exportSchema = false
+)
 abstract class AppDatabase : RoomDatabase() {
 
     abstract fun messageDao(): MessageDao
     abstract fun vaultDao(): VaultDao
     abstract fun trustedIdentityDao(): TrustedIdentityDao
+    abstract fun pendingMessageDao(): PendingMessageDao
 
     companion object {
         private const val TAG = "AppDatabase"
@@ -36,6 +46,16 @@ abstract class AppDatabase : RoomDatabase() {
                 db.execSQL(
                     "CREATE TABLE IF NOT EXISTS `trusted_identities` (`peerUserId` INTEGER NOT NULL, `ikSignPubB64` TEXT NOT NULL, `ikDhPubB64` TEXT NOT NULL, `fingerprintHex` TEXT NOT NULL, `trustState` TEXT NOT NULL, `firstSeenAt` INTEGER NOT NULL, `verifiedAt` INTEGER, PRIMARY KEY(`peerUserId`))"
                 )
+            }
+        }
+
+        private val MIGRATION_3_4 = object : Migration(3, 4) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    "CREATE TABLE IF NOT EXISTS `pending_outbox` (`seqId` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, `tempId` TEXT NOT NULL, `userId` INTEGER NOT NULL, `groupId` INTEGER NOT NULL, `encryptedMessage` TEXT NOT NULL, `replyToMessageId` INTEGER, `isViewOnce` INTEGER NOT NULL, `mentionedUsersJson` TEXT, `plainText` TEXT NOT NULL, `username` TEXT NOT NULL, `timestamp` TEXT NOT NULL, `replyToUsername` TEXT, `replyToContent` TEXT, `isTextOnly` INTEGER NOT NULL, `messageType` TEXT NOT NULL, `fileLocalPath` TEXT, `fileName` TEXT, `fileSize` INTEGER, `audioDuration` INTEGER, `fileMimeType` TEXT, `isMediaPrepared` INTEGER NOT NULL, `isPrivateChat` INTEGER NOT NULL, `groupName` TEXT, `e2eeVersion` INTEGER NOT NULL, `fileKeyHex` TEXT, `fileIvHex` TEXT, `createdAtMs` INTEGER NOT NULL)"
+                )
+                db.execSQL("CREATE UNIQUE INDEX IF NOT EXISTS `index_pending_outbox_tempId` ON `pending_outbox` (`tempId`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_pending_outbox_groupId` ON `pending_outbox` (`groupId`)")
             }
         }
 
@@ -95,9 +115,10 @@ abstract class AppDatabase : RoomDatabase() {
         }
 
         /**
-         * Chiude l'istanza corrente ed elimina fisicamente il database SQLCipher e i suoi file WAL/SHM.
+         * Chiude l'istanza corrente SOLO se gia' aperta (senza mai rigenerare DB o passphrase)
+         * ed elimina fisicamente il database SQLCipher e i suoi file WAL/SHM/journal.
          */
-        fun deleteLocalDatabase(context: Context) {
+        fun closeIfOpenAndDelete(context: Context) {
             synchronized(this) {
                 try {
                     INSTANCE?.close()
@@ -105,8 +126,27 @@ abstract class AppDatabase : RoomDatabase() {
                 } finally {
                     INSTANCE = null
                 }
-                deleteDatabaseFiles(context.applicationContext, DB_NAME)
+                val appContext = context.applicationContext
+                try {
+                    val dbFolder = appContext.getDatabasePath(DB_NAME).parentFile
+                    dbFolder?.listFiles()?.forEach { file ->
+                        PanicHelper.secureDelete(file)
+                    }
+                } catch (_: Throwable) {
+                }
+                deleteDatabaseFiles(appContext, DB_NAME)
+                try {
+                    appContext.databaseList().forEach { appContext.deleteDatabase(it) }
+                } catch (_: Throwable) {
+                }
             }
+        }
+
+        /**
+         * Chiude l'istanza corrente ed elimina fisicamente il database SQLCipher e i suoi file WAL/SHM.
+         */
+        fun deleteLocalDatabase(context: Context) {
+            closeIfOpenAndDelete(context)
         }
 
         private fun hasPlaintextSqliteHeader(dbFile: java.io.File): Boolean {
@@ -130,9 +170,8 @@ abstract class AppDatabase : RoomDatabase() {
                 DB_NAME
             )
                 .openHelperFactory(SupportOpenHelperFactory(passphrase))
-                .addMigrations(MIGRATION_1_2, MIGRATION_2_3)
+                .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4)
                 .allowMainThreadQueries()
-                .fallbackToDestructiveMigration()
                 .build()
         }
 

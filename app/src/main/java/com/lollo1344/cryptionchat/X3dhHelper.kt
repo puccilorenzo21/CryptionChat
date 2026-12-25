@@ -13,20 +13,37 @@ import java.security.MessageDigest
 object X3dhHelper {
 
     private const val TAG = "X3dhHelper"
+    private const val OPK_CACHE_TTL_MS = 60_000L
+    private const val MAX_OPK_CACHE_ENTRIES = 32
     private val X3DH_INFO = "CryptionChat-X3DH-v1".toByteArray(Charsets.UTF_8)
     private val gson = Gson()
-    private val sameHandshakeOpkCache = java.util.concurrent.ConcurrentHashMap<String, IdentityKeyManager.OneTimePreKeyRecord>()
+    private data class CachedOpk(val record: IdentityKeyManager.OneTimePreKeyRecord, val cachedAtMs: Long)
+    private val sameHandshakeOpkCache = java.util.concurrent.ConcurrentHashMap<String, CachedOpk>()
 
     data class X3dhInitHeader(
         @SerializedName("ver") val ver: Int = 2,
         @SerializedName("ik_sign_a") val ikSignA: String,
         @SerializedName("ik_dh_a") val ikDhA: String,
         @SerializedName("ik_dh_sig_a") val ikDhSigA: String,
+        @SerializedName("ik_dh_sig_v2_a") val ikDhSigV2A: String? = null,
         @SerializedName("ek_a") val ekA: String,
         @SerializedName("spk_id_b") val spkIdB: Int,
         @SerializedName("opk_id_b") val opkIdB: Int? = null,
         @SerializedName("ts") val ts: Long = System.currentTimeMillis()
     )
+
+    fun clearRuntimeCaches() {
+        sameHandshakeOpkCache.clear()
+    }
+
+    private fun pruneExpiredOpkCache(nowMs: Long = System.currentTimeMillis()) {
+        sameHandshakeOpkCache.entries.removeIf { (nowMs - it.value.cachedAtMs) > OPK_CACHE_TTL_MS }
+        if (sameHandshakeOpkCache.size > MAX_OPK_CACHE_ENTRIES) {
+            val overflow = sameHandshakeOpkCache.entries.sortedBy { it.value.cachedAtMs }
+                .take(sameHandshakeOpkCache.size - MAX_OPK_CACHE_ENTRIES)
+            overflow.forEach { sameHandshakeOpkCache.remove(it.key) }
+        }
+    }
 
     fun init(context: Context) {
         val appCtx = context.applicationContext
@@ -107,7 +124,7 @@ object X3dhHelper {
         sessionAliasKey: String = DoubleRatchetHelper.pairwiseSessionKey(remoteBundle.userId),
         context: Context? = null
     ): Pair<String, String>? {
-        if (myUserId <= 0 || sessionAliasKey.isBlank()) return null
+        if (myUserId <= 0 || sessionAliasKey.isBlank() || remoteBundle.userId == myUserId) return null
 
         if (!IdentityKeyManager.verifyRemoteBundle(remoteBundle)) {
             logError("Verifica firme PreKeyBundle remoto fallita per userId=${remoteBundle.userId}")
@@ -172,6 +189,7 @@ object X3dhHelper {
             ikSignA = myIdentity.ikSignPubB64,
             ikDhA = myIdentity.ikDhPubB64,
             ikDhSigA = myIdentity.ikDhSigB64,
+            ikDhSigV2A = myIdentity.ikDhSigV2B64,
             ekA = ekA.second,
             spkIdB = remoteBundle.spkId,
             opkIdB = if (useOpk) remoteBundle.opkId else null,
@@ -209,10 +227,35 @@ object X3dhHelper {
         peerUserId: Int,
         x3dhInitHeaderJson: String,
         sessionAliasKey: String = DoubleRatchetHelper.pairwiseSessionKey(peerUserId),
-        context: Context? = null
+        context: Context? = null,
+        allowIdentityUpdate: Boolean = true,
+        consumeOpkImmediately: Boolean = true
     ): String? {
         val header = parseHeader(x3dhInitHeaderJson) ?: return null
-        return acceptSession(myUserId, peerUserId, header, sessionAliasKey, context)
+        return acceptSession(
+            myUserId = myUserId,
+            peerUserId = peerUserId,
+            header = header,
+            sessionAliasKey = sessionAliasKey,
+            context = context,
+            allowIdentityUpdate = allowIdentityUpdate,
+            consumeOpkImmediately = consumeOpkImmediately
+        )
+    }
+
+    fun finalizeAcceptedOpk(
+        myUserId: Int,
+        peerUserId: Int,
+        header: X3dhInitHeader,
+        context: Context? = null
+    ) {
+        val opkId = header.opkIdB ?: return
+        val cacheKey = "$myUserId|$peerUserId|${header.ekA}|$opkId"
+        val consumed = IdentityKeyManager.consumeOneTimePreKey(opkId, myUserId, context)
+        if (consumed != null) {
+            pruneExpiredOpkCache()
+            sameHandshakeOpkCache[cacheKey] = CachedOpk(consumed, System.currentTimeMillis())
+        }
     }
 
     fun acceptSession(
@@ -220,22 +263,46 @@ object X3dhHelper {
         peerUserId: Int,
         header: X3dhInitHeader,
         sessionAliasKey: String = DoubleRatchetHelper.pairwiseSessionKey(peerUserId),
-        context: Context? = null
+        context: Context? = null,
+        allowIdentityUpdate: Boolean = true,
+        consumeOpkImmediately: Boolean = true
     ): String? {
-        if (myUserId <= 0 || peerUserId <= 0 || sessionAliasKey.isBlank()) return null
-        if (header.ver != 2) return null
+        if (myUserId <= 0 || peerUserId <= 0 || peerUserId == myUserId || sessionAliasKey.isBlank()) return null
+        if (header.ver != 2 || header.spkIdB <= 0) return null
         if (header.ikSignA.isBlank() || header.ikDhA.isBlank() || header.ikDhSigA.isBlank() || header.ekA.isBlank()) {
             return null
         }
+        if (!EcdhHelper.isValidP256PublicKey(header.ekA)) return null
 
-        val sigOk = EcdhHelper.verifySignature(
-            pubB64 = header.ikSignA,
-            dataBytes = IdentityKeyManager.buildIkDhSignedData(header.ikDhA),
-            sigB64 = header.ikDhSigA
+        val sigOk = IdentityKeyManager.verifyIkDhSignature(
+            userId = peerUserId,
+            ikSignPubB64 = header.ikSignA,
+            ikDhPubB64 = header.ikDhA,
+            ikDhSigV1B64 = header.ikDhSigA,
+            ikDhSigV2B64 = header.ikDhSigV2A
         )
         if (!sigOk) {
             logError("Firma ik_dh_sig_a non valida per peer=$peerUserId")
             return null
+        }
+
+        val existingTrust = IdentityKeyManager.getTrustedIdentity(context, peerUserId)
+        if (existingTrust != null) {
+            val keysMatch = existingTrust.ikSignPubB64 == header.ikSignA &&
+                existingTrust.ikDhPubB64 == header.ikDhA
+            if (existingTrust.trustState == TrustedIdentityEntity.STATE_KEY_CHANGED) {
+                logError("TOFU fail-closed: Identity Key in attesa di conferma per peer=$peerUserId")
+                return null
+            }
+            val isRejectedOldKey = !keysMatch && IdentityKeyManager.isRejectedPeerIdentity(
+                context = context,
+                peerUserId = peerUserId,
+                ikSignPubB64 = header.ikSignA,
+                ikDhPubB64 = header.ikDhA
+            )
+            if (!keysMatch && (!allowIdentityUpdate || isRejectedOldKey || IdentityKeyManager.isOlderThanPeerResolution(context, peerUserId, header.ts))) {
+                return null
+            }
         }
 
         val tofu = IdentityKeyManager.evaluateOrPinIdentity(
@@ -256,14 +323,21 @@ object X3dhHelper {
         }
 
         val opkB = if (header.opkIdB != null) {
+            val nowMs = System.currentTimeMillis()
+            pruneExpiredOpkCache(nowMs)
             val cacheKey = "$myUserId|$peerUserId|${header.ekA}|${header.opkIdB}"
-            val consumed = IdentityKeyManager.consumeOneTimePreKey(header.opkIdB, myUserId, context)
-            if (consumed != null) {
-                if (sameHandshakeOpkCache.size > 64) sameHandshakeOpkCache.clear()
-                sameHandshakeOpkCache[cacheKey] = consumed
-                consumed
+            val fetched = if (consumeOpkImmediately) {
+                IdentityKeyManager.consumeOneTimePreKey(header.opkIdB, myUserId, context)
             } else {
-                sameHandshakeOpkCache[cacheKey] ?: run {
+                IdentityKeyManager.peekOneTimePreKey(header.opkIdB, myUserId, context)
+            }
+            if (fetched != null) {
+                if (consumeOpkImmediately) {
+                    sameHandshakeOpkCache[cacheKey] = CachedOpk(fetched, nowMs)
+                }
+                fetched
+            } else {
+                sameHandshakeOpkCache[cacheKey]?.record ?: run {
                     logError("OneTimePreKey ${header.opkIdB} non trovata o già consumata per userId=$myUserId")
                     return null
                 }

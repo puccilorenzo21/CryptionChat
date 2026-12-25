@@ -9,11 +9,16 @@ import android.os.SystemClock
 import android.util.Log
 import com.google.gson.GsonBuilder
 import okhttp3.CertificatePinner
+import okhttp3.ConnectionPool
+import okhttp3.Dispatcher
 import okhttp3.Dns
 import okhttp3.FormBody
+import okhttp3.HttpUrl
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
+import okhttp3.MultipartBody
 import okhttp3.OkHttpClient
+import okhttp3.Protocol
 import okhttp3.Request
-import org.json.JSONObject
 import retrofit2.Retrofit
 import retrofit2.converter.gson.GsonConverterFactory
 import java.io.IOException
@@ -28,26 +33,48 @@ import java.util.concurrent.atomic.AtomicBoolean
 object ApiClient {
     const val BASE_URL = "https://your-server.example.com/CryptionChat/"
     private const val TAG = "ApiClient"
-    // User-Agent uniforme OkHttp (senza fingerprinting di modello/OS e compatibile con .htaccess)
     private const val UNIFORM_USER_AGENT = "okhttp/4.12.0"
 
+    private val BASE_HTTP_URL: HttpUrl? = BASE_URL.toHttpUrlOrNull()
+
     private var _okHttpClient: OkHttpClient? = null
+    private var _externalHttpClient: OkHttpClient? = null
     private var _apiService: ApiService? = null
     private val isRedirectingToAuth = AtomicBoolean(false)
 
-    // Cache in-memory di auth_token e user_id sincronizzata con SecurePrefs per evitare decifrature Tink ad ogni richiesta HTTP
     @Volatile private var cachedAuthToken: String? = null
     @Volatile private var cachedUserId: Int = -1
     @Volatile private var prefsCacheInitialized = false
     private var prefsChangeListener: SharedPreferences.OnSharedPreferenceChangeListener? = null
 
-    // Cache breve (solo esito positivo) della raggiungibilità locale di Orbot per evitare doppi socket su richieste ravvicinate
     private const val TOR_REACHABLE_CACHE_MS = 5_000L
     @Volatile private var lastTorReachableElapsedMs: Long = 0L
     @Volatile private var lastTorReachableEndpoint: String = ""
 
     fun resetUnauthorizedRedirectFlag() {
         isRedirectingToAuth.set(false)
+    }
+
+    /**
+     * Verifica in modo rigoroso che un URL appartenga esattamente all'origine/path di [BASE_URL]
+     * (scheme=https, stesso host, stessa porta e stesso prefisso di percorso `/CryptionChat/`).
+     */
+    internal fun isBackendOriginUrl(url: HttpUrl?): Boolean {
+        val base = BASE_HTTP_URL ?: return false
+        if (url == null) return false
+        if (!url.scheme.equals("https", ignoreCase = true)) return false
+        if (!url.host.equals(base.host, ignoreCase = true)) return false
+        if (url.port != base.port) return false
+        return url.encodedPath.startsWith(base.encodedPath)
+    }
+
+    internal fun isBackendOriginUrl(rawUrl: String?): Boolean {
+        if (rawUrl.isNullOrBlank()) return false
+        return isBackendOriginUrl(rawUrl.trim().toHttpUrlOrNull())
+    }
+
+    internal fun shouldAttachAuthHeader(url: HttpUrl?, token: String?): Boolean {
+        return !token.isNullOrEmpty() && isBackendOriginUrl(url)
     }
 
     private fun ensureAuthCacheRegistered(context: Context) {
@@ -76,16 +103,15 @@ object ApiClient {
     }
 
     fun init(context: Context) {
-        Log.d(TAG, "Inizializzazione ApiClient...")
         val appCtx = context.applicationContext
         ensureAuthCacheRegistered(appCtx)
         lastTorReachableElapsedMs = 0L
         _okHttpClient = buildClient(appCtx)
+        _externalHttpClient = buildExternalClient(appCtx)
         _apiService = buildRetrofit(_okHttpClient!!)
     }
 
     fun reloadConfiguration(context: Context) {
-        Log.i(TAG, "Ricaricamento configurazione di rete...")
         init(context)
     }
 
@@ -105,6 +131,21 @@ object ApiClient {
             return _okHttpClient!!
         }
 
+    /**
+     * Client HTTP dedicato alle richieste verso host di terze parti (modelli Vosk/Whisper,
+     * Pollinations AI, MyMemory): rispetta Tor SOCKS5 fail-closed e User-Agent uniforme,
+     * ma NON allega mai `Authorization: Bearer` e NON applica il CertificatePinner del backend.
+     */
+    fun getExternalHttpClient(context: Context): OkHttpClient {
+        val existing = _externalHttpClient
+        if (existing != null) return existing
+        return synchronized(this) {
+            _externalHttpClient ?: buildExternalClient(context.applicationContext).also {
+                _externalHttpClient = it
+            }
+        }
+    }
+
     private fun applyCertificatePinning(builder: OkHttpClient.Builder): OkHttpClient.Builder {
         val host = try { URI(BASE_URL).host } catch (_: Exception) { null }
         if (!host.isNullOrBlank() && !host.contains("example.com")) {
@@ -121,7 +162,7 @@ object ApiClient {
 
     /**
      * Scarica il contenuto testuale di un URL usando [okHttpClient] (Tor SOCKS5, DNS fail-closed,
-     * CertificatePinner e User-Agent uniforme).
+     * CertificatePinner su backend e User-Agent uniforme).
      */
     fun fetchUrlAsString(url: String): String? {
         return try {
@@ -134,25 +175,42 @@ object ApiClient {
                 response.body?.string()
             }
         } catch (e: Exception) {
-            Log.e(TAG, "Errore durante fetchUrlAsString per $url", e)
+            Log.e(TAG, "Errore durante fetchUrlAsString (${e.javaClass.simpleName})")
             null
         }
     }
 
+    private fun isNumericIpLiteral(host: String): Boolean {
+        return host.matches(Regex("^\\d{1,3}(\\.\\d{1,3}){3}$")) || host.contains(":")
+    }
+
     private fun configureNetworkSecurity(
         builder: OkHttpClient.Builder,
-        context: Context
+        context: Context,
+        pinBackend: Boolean
     ): OkHttpClient.Builder {
-        applyCertificatePinning(builder)
-        // FIX CRITICO: Forza HTTP/1.1 ed evita il crash "Required SETTINGS preface not received"
-        builder.protocols(listOf(okhttp3.Protocol.HTTP_1_1))
+        if (pinBackend) {
+            applyCertificatePinning(builder)
+        }
+        builder.protocols(listOf(Protocol.HTTP_1_1))
 
-        // Header User-Agent uniforme per evitare fingerprinting di modello/OS
         builder.addInterceptor { chain ->
             val updatedRequest = chain.request().newBuilder()
                 .header("User-Agent", UNIFORM_USER_AGENT)
                 .build()
             chain.proceed(updatedRequest)
+        }
+
+        // Fail-closed se SecurePrefs e' in fallback RAM con file cifrato preesistente su disco
+        // (impossibile verificare se Tor era abilitato dall'utente).
+        if (SecurePrefs.isFallbackWithExistingPrefsOnDisk()) {
+            builder.dns(Dns { hostname ->
+                throw UnknownHostException("DNS bloccato: archivio preferenze temporaneamente non leggibile ($hostname)")
+            })
+            builder.addInterceptor { _ ->
+                throw IOException("Archivio sicuro non leggibile: traffico di rete sospeso (fail-closed).")
+            }
+            return builder
         }
 
         var directAllowed = false
@@ -166,22 +224,20 @@ object ApiClient {
                     .ifEmpty { "127.0.0.1" }
                 val portStr = prefs.getString("proxy_port", "9050")?.trim()
                 val port = portStr?.toIntOrNull()?.takeIf { it in 1..65535 }
-                    ?: throw IllegalArgumentException("Porta proxy non valida: $portStr")
+                    ?: throw IllegalArgumentException("Porta proxy non valida")
 
-                Log.i(TAG, "Abilitazione Proxy SOCKS5h (DNS remoto, fail-closed): $host:$port")
-                val proxyAddress = if (host == "127.0.0.1") {
-                    InetSocketAddress(InetAddress.getByAddress(byteArrayOf(127, 0, 0, 1)), port)
-                } else {
-                    InetSocketAddress(host, port)
+                // Evita qualsiasi risoluzione DNS locale se proxy_host e' un hostname
+                val proxyAddress = when {
+                    host == "127.0.0.1" -> InetSocketAddress(InetAddress.getByAddress(byteArrayOf(127, 0, 0, 1)), port)
+                    isNumericIpLiteral(host) -> InetSocketAddress(host, port)
+                    else -> InetSocketAddress.createUnresolved(host, port)
                 }
                 builder.proxy(Proxy(Proxy.Type.SOCKS, proxyAddress))
 
-                // Impedisce qualsiasi fallback su Dns.SYSTEM (niente leak DNS locale)
                 builder.dns(Dns { hostname ->
                     throw UnknownHostException("Risoluzione DNS locale bloccata con Tor attivo: $hostname")
                 })
 
-                // Fail-closed se Orbot non è raggiungibile localmente (con cache breve solo sugli esiti positivi)
                 builder.addInterceptor { chain ->
                     val endpoint = "$host:$port"
                     val nowElapsed = SystemClock.elapsedRealtime()
@@ -191,7 +247,7 @@ object ApiClient {
                     if (!recentlyVerified) {
                         if (!OrbotHelper.isTorProxyReachable(host, port)) {
                             lastTorReachableElapsedMs = 0L
-                            throw IOException("Proxy Tor non raggiungibile su $host:$port (fail-closed).")
+                            throw IOException("Proxy Tor non raggiungibile (fail-closed).")
                         }
                         lastTorReachableEndpoint = endpoint
                         lastTorReachableElapsedMs = nowElapsed
@@ -208,11 +264,10 @@ object ApiClient {
                 builder.proxy(Proxy.NO_PROXY)
             }
         } catch (e: Exception) {
-            Log.e(TAG, "Errore durante la configurazione del proxy.", e)
+            Log.e(TAG, "Errore durante la configurazione del proxy (${e.javaClass.simpleName}).")
             if (directAllowed) {
                 builder.proxy(Proxy.NO_PROXY)
             } else {
-                // FAIL-CLOSED: non fare MAI fallback a Proxy.NO_PROXY quando Tor è attivo o incerto
                 builder.dns(Dns { hostname ->
                     throw UnknownHostException("DNS locale bloccato (fail-closed): $hostname")
                 })
@@ -231,89 +286,137 @@ object ApiClient {
         return builder
     }
 
+    private fun isFastOutboundSendRequest(request: Request): Boolean {
+        val form = request.body as? FormBody ?: return false
+        return isFormAction(form, "send_message", "update_typing_status")
+    }
+
+    internal fun isLongPollRequest(request: Request): Boolean {
+        val form = request.body as? FormBody ?: return false
+        return isFormAction(form, "unified_poll")
+    }
+
+    internal fun isFormAction(form: FormBody, vararg actions: String): Boolean {
+        for (i in 0 until form.size) {
+            if (form.name(i) == "action") {
+                val act = form.value(i)
+                return actions.any { it == act }
+            }
+        }
+        return false
+    }
+
+    internal fun resolveLongPollReadTimeoutMs(useProxy: Boolean): Int {
+        return if (useProxy) 50_000 else 35_000
+    }
+
+    private fun isLongTransferRequest(request: Request): Boolean {
+        if (request.body is MultipartBody) return true
+        if (request.header("Range") != null) return true
+        if (request.header("Connection").equals("close", ignoreCase = true)) return true
+        val path = request.url.encodedPath.lowercase()
+        return path.endsWith(".apk") ||
+            path.endsWith(".zip") ||
+            path.endsWith(".bin") ||
+            path.endsWith(".mp4") ||
+            path.endsWith(".m4a") ||
+            path.endsWith(".ogg") ||
+            path.contains("download.php") ||
+            path.contains("upload_apk.php") ||
+            path.contains("upload_profile_picture.php")
+    }
+
+    private fun buildExternalClient(context: Context): OkHttpClient {
+        val useProxy = try {
+            SecurePrefs.get(context).getBoolean("use_proxy", false)
+        } catch (_: Exception) {
+            false
+        }
+        return configureNetworkSecurity(OkHttpClient.Builder(), context, pinBackend = false)
+            .connectTimeout(if (useProxy) 30L else 15L, TimeUnit.SECONDS)
+            .readTimeout(if (useProxy) 90L else 60L, TimeUnit.SECONDS)
+            .writeTimeout(60L, TimeUnit.SECONDS)
+            .retryOnConnectionFailure(true)
+            .addInterceptor { chain ->
+                if (!PendingMessageManager.isNetworkCurrentlyConnected(context)) {
+                    throw IOException("Dispositivo offline: richiesta sospesa senza consumo radio.")
+                }
+                chain.proceed(chain.request())
+            }
+            .build()
+    }
+
     private fun buildClient(context: Context): OkHttpClient {
-        val builder = configureNetworkSecurity(OkHttpClient.Builder(), context)
-            .readTimeout(10, TimeUnit.MINUTES)  // 10 minuti per la ricezione di file grandi
-            .writeTimeout(10, TimeUnit.MINUTES) // 10 minuti per l'invio
-            .connectTimeout(60, TimeUnit.SECONDS)
+        val useProxy = try {
+            SecurePrefs.get(context).getBoolean("use_proxy", false)
+        } catch (_: Exception) {
+            false
+        }
+        val dispatcher = Dispatcher().apply {
+            maxRequests = 64
+            maxRequestsPerHost = 16
+        }
 
+        val apiConnectSec = if (useProxy) 25L else 12L
+        val apiIoSec = if (useProxy) 35L else 18L
 
-        // --- SISTEMA DI AUTO-MIGRAZIONE E AUTH TOKEN ---
+        val builder = configureNetworkSecurity(OkHttpClient.Builder(), context, pinBackend = true)
+            .dispatcher(dispatcher)
+            .connectionPool(ConnectionPool(8, 90, TimeUnit.SECONDS))
+            .connectTimeout(apiConnectSec, TimeUnit.SECONDS)
+            .readTimeout(apiIoSec, TimeUnit.SECONDS)
+            .writeTimeout(apiIoSec, TimeUnit.SECONDS)
+            .retryOnConnectionFailure(true)
+
+        builder.addInterceptor { chain ->
+            if (!PendingMessageManager.isNetworkCurrentlyConnected(context)) {
+                throw IOException("Dispositivo offline: richiesta sospesa senza consumo radio.")
+            }
+            val req = chain.request()
+            when {
+                isLongTransferRequest(req) -> {
+                    chain
+                        .withConnectTimeout(maxOf(chain.connectTimeoutMillis(), 45_000), TimeUnit.MILLISECONDS)
+                        .withReadTimeout(maxOf(chain.readTimeoutMillis(), 10 * 60 * 1000), TimeUnit.MILLISECONDS)
+                        .withWriteTimeout(maxOf(chain.writeTimeoutMillis(), 10 * 60 * 1000), TimeUnit.MILLISECONDS)
+                        .proceed(req)
+                }
+                isFastOutboundSendRequest(req) -> {
+                    val fastConnectMs = if (useProxy) 20_000 else 7_000
+                    val fastIoMs = if (useProxy) 25_000 else 10_000
+                    chain
+                        .withConnectTimeout(fastConnectMs, TimeUnit.MILLISECONDS)
+                        .withReadTimeout(fastIoMs, TimeUnit.MILLISECONDS)
+                        .withWriteTimeout(fastIoMs, TimeUnit.MILLISECONDS)
+                        .proceed(req)
+                }
+                isLongPollRequest(req) -> {
+                    val longPollReadMs = resolveLongPollReadTimeoutMs(useProxy)
+                    chain
+                        .withReadTimeout(longPollReadMs, TimeUnit.MILLISECONDS)
+                        .proceed(req)
+                }
+                else -> chain.proceed(req)
+            }
+        }
+
+        // Allega Bearer auth_token e gestisce 401 ESCLUSIVAMENTE verso l'origine del backend CryptionChat.
+        // Flusso legacy auto_migrate_token rimosso: in caso di token assente e' richiesto un nuovo login.
         builder.addInterceptor { chain ->
             val request = chain.request()
             ensureAuthCacheRegistered(context)
-            var token = cachedAuthToken
-            val userId = cachedUserId
+            val token = cachedAuthToken
+            val isBackend = isBackendOriginUrl(request.url)
 
-            // Se l'utente è loggato localmente, ma non ha un token, effettuiamo
-            // la migrazione invisibile bloccando la richiesta in corso per un istante.
-            if (token.isNullOrEmpty() && userId != -1) {
-                synchronized(this) {
-                    val prefs = SecurePrefs.get(context)
-                    token = prefs.getString("auth_token", null) // Ricontrolliamo per thread safety
-                    cachedAuthToken = token
-                    if (token.isNullOrEmpty()) {
-                        Log.i(TAG, "Token mancante. Avvio procedura di auto-migrazione silenziosa...")
-
-                        try {
-                            val deviceId = DeviceUtils.getDeviceId(context)
-
-                            val migrationBody = FormBody.Builder()
-                                .add("action", "auto_migrate_token")
-                                .add("user_id", userId.toString())
-                                .add("device_id", deviceId)
-                                .build()
-
-                            val migrationRequest = Request.Builder()
-                                .url(BASE_URL + "api.php")
-                                .post(migrationBody)
-                                .build()
-
-                            // Usiamo un client pulito per evitare loop infiniti nell'interceptor,
-                            // ereditando comunque proxy SOCKS5, anti-DNS-leak, fail-closed, pinning e User-Agent
-                            val cleanClient = configureNetworkSecurity(OkHttpClient.Builder(), context)
-                                .connectTimeout(15, TimeUnit.SECONDS)
-                                .build()
-
-                            cleanClient.newCall(migrationRequest).execute().use { response ->
-                                if (response.isSuccessful) {
-                                    val responseString = response.body?.string()
-                                    if (responseString != null && responseString.contains("\"status\":\"success\"")) {
-                                        val jsonObj = JSONObject(responseString)
-                                        val dataObj = jsonObj.getJSONObject("data")
-                                        token = dataObj.getString("token")
-                                        cachedAuthToken = token
-
-                                        // Salviamo il token
-                                        prefs.edit().putString("auth_token", token).apply()
-                                        Log.i(TAG, "Migrazione al sistema Token completata con successo!")
-                                    } else {
-                                        Log.e(TAG, "Migrazione rifiutata dal server: $responseString")
-                                    }
-                                }
-                            }
-                        } catch (e: Exception) {
-                            Log.e(TAG, "Errore di rete durante l'auto-migrazione", e)
-                        }
-                    }
-                }
-            }
-
-            // Costruiamo la richiesta reale aggiungendo l'Header
             val requestBuilder = request.newBuilder()
-            if (!token.isNullOrEmpty()) {
-                requestBuilder.addHeader("Authorization", "Bearer $token")
+            if (isBackend && shouldAttachAuthHeader(request.url, token)) {
+                requestBuilder.header("Authorization", "Bearer $token")
             }
 
             val finalResponse = chain.proceed(requestBuilder.build())
 
-            // Se il server risponde con 401 Unauthorized, la sessione è scaduta o il token è invalido.
-            // Pulisce solo le credenziali di sessione (preservando chiavi E2EE, preferenze e DB locale)
-            // ed evita redirect duplicati se più richieste falliscono contemporaneamente.
-            if (finalResponse.code == 401) {
-                val sentBearerToken = request.header("Authorization")
-                    ?.removePrefix("Bearer ")
-                    ?.trim()
+            if (isBackend && finalResponse.code == 401) {
+                val sentBearerToken = if (shouldAttachAuthHeader(request.url, token)) token else null
 
                 val shouldRedirect = synchronized(this@ApiClient) {
                     val prefs = SecurePrefs.get(context)
@@ -334,7 +437,7 @@ object ApiClient {
 
                 if (shouldRedirect) {
                     Handler(Looper.getMainLooper()).post {
-                        Log.e(TAG, "Ricevuto 401 Unauthorized. Logout sessione senza formattazione locale.")
+                        Log.e(TAG, "Ricevuto 401 Unauthorized dal backend. Logout sessione senza formattazione locale.")
                         try { ServiceScheduler.stopServiceAndWatchdog(context) } catch (_: Exception) {}
 
                         val intent = Intent(context, AuthActivity::class.java).apply {
@@ -347,11 +450,9 @@ object ApiClient {
                     }
                 }
             }
-            // ---------------------------------
 
             finalResponse
         }
-        // --- FINE SISTEMA TOKEN ---
 
         return builder.build()
     }

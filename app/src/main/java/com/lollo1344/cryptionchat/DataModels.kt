@@ -35,7 +35,8 @@ data class UnifiedPollData(
     @SerializedName("messages") val messages: List<NewMessageNotification>?,
     @SerializedName("signals") val signals: List<SignalData>?,
     @SerializedName("call_ended") val callEnded: Boolean?,
-    @SerializedName("has_key_distributions") val hasKeyDistributions: Boolean? = null
+    @SerializedName("has_key_distributions") val hasKeyDistributions: Boolean? = null,
+    @SerializedName("latest_dist_id") val latestDistId: Long? = null
 )
 
 data class IncomingCallDetails(
@@ -105,7 +106,9 @@ data class StartChatResponse(
 data class ChatInfo(
     @SerializedName("group_id") val groupId: Int,
     @SerializedName("group_name") val groupName: String,
-    @SerializedName("is_private_chat") val isPrivateChat: Boolean
+    @SerializedName("is_private_chat") val isPrivateChat: Boolean,
+    @SerializedName("e2ee_version") val e2eeVersion: Int = 1,
+    @SerializedName("membership_epoch") val membershipEpoch: Int = 1
 )
 
 data class CreateGroupResponse(
@@ -398,6 +401,7 @@ data class PreKeyBundleData(
     @SerializedName("identity_sign_key") val identitySignKey: String,
     @SerializedName("identity_dh_key") val identityDhKey: String,
     @SerializedName("identity_dh_sig") val identityDhSig: String,
+    @SerializedName("identity_dh_sig_v2") val identityDhSigV2: String? = null,
     @SerializedName("spk_id") val spkId: Int,
     @SerializedName("spk_pub") val spkPub: String,
     @SerializedName("spk_sig") val spkSig: String,
@@ -410,7 +414,8 @@ data class PeerIdentityKeyData(
     @SerializedName("user_id") val userId: Int,
     @SerializedName("identity_sign_key") val identitySignKey: String,
     @SerializedName("identity_dh_key") val identityDhKey: String,
-    @SerializedName("identity_dh_sig") val identityDhSig: String
+    @SerializedName("identity_dh_sig") val identityDhSig: String,
+    @SerializedName("identity_dh_sig_v2") val identityDhSigV2: String? = null
 )
 
 data class KeyDistributionItem(

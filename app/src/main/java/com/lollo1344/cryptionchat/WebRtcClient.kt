@@ -6,9 +6,9 @@ import org.webrtc.*
 import org.webrtc.audio.JavaAudioDeviceModule
 import java.math.BigInteger
 
-class WebRtcClient(private val context: Context, private val observer: PeerConnectionObserver) {
+class WebRtcClient(context: Context, private val observer: PeerConnectionObserver) {
 
-    private val rootEglBase: EglBase = EglBase.create()
+    private val appContext: Context = context.applicationContext
     private var peerConnectionFactory: PeerConnectionFactory
     private var peerConnection: PeerConnection? = null
     private var localAudioTrack: AudioTrack? = null
@@ -25,21 +25,36 @@ class WebRtcClient(private val context: Context, private val observer: PeerConne
     private var previousTimestamp: Double = 0.0
     private var currentAppliedBitrate: Int = -1
 
-    init {
-        val options = PeerConnectionFactory.InitializationOptions.builder(context)
-            .setEnableInternalTracer(false)
-            .createInitializationOptions()
-        PeerConnectionFactory.initialize(options)
+    companion object {
+        private const val TAG = "WebRtcClient"
 
-        val audioDeviceModule = JavaAudioDeviceModule.builder(context)
+        @Volatile
+        private var isFactoryInitialized = false
+
+        private fun ensureFactoryInitialized(context: Context) {
+            if (isFactoryInitialized) return
+            synchronized(WebRtcClient::class.java) {
+                if (isFactoryInitialized) return
+                val options = PeerConnectionFactory.InitializationOptions.builder(context.applicationContext)
+                    .setEnableInternalTracer(false)
+                    .createInitializationOptions()
+                PeerConnectionFactory.initialize(options)
+                isFactoryInitialized = true
+            }
+        }
+    }
+
+    init {
+        ensureFactoryInitialized(appContext)
+
+        val audioDeviceModule = JavaAudioDeviceModule.builder(appContext)
             .setUseHardwareAcousticEchoCanceler(true)
             .setUseHardwareNoiseSuppressor(true)
             .createAudioDeviceModule()
 
+        // Chiamate solo audio: nessuna inizializzazione EglBase o codec video hardware
         peerConnectionFactory = PeerConnectionFactory.builder()
             .setAudioDeviceModule(audioDeviceModule)
-            .setVideoEncoderFactory(DefaultVideoEncoderFactory(rootEglBase.eglBaseContext, true, true))
-            .setVideoDecoderFactory(DefaultVideoDecoderFactory(rootEglBase.eglBaseContext))
             .createPeerConnectionFactory()
 
         audioDeviceModule.release()
@@ -50,7 +65,9 @@ class WebRtcClient(private val context: Context, private val observer: PeerConne
     }
 
     fun initConnection(iceServers: List<PeerConnection.IceServer>) {
-        val protectIp = SecurePrefs.get(context).getBoolean("temp_call_protect_ip", false)
+        val prefs = SecurePrefs.get(appContext)
+        val protectIp = prefs.getBoolean("temp_call_protect_ip", false) ||
+            prefs.getBoolean("use_proxy", false)
 
         val rtcConfig = PeerConnection.RTCConfiguration(iceServers).apply {
             bundlePolicy = PeerConnection.BundlePolicy.MAXBUNDLE
@@ -66,8 +83,8 @@ class WebRtcClient(private val context: Context, private val observer: PeerConne
 
             pruneTurnPorts = true
 
-            // Pre-gathering aggressivo per accelerare lo scambio ICE
-            iceCandidatePoolSize = 5
+            // Pool ridotto a 1 per evitare allocazioni TURN superflue (contesa e consumo quota)
+            iceCandidatePoolSize = 1
         }
 
         peerConnection = peerConnectionFactory.createPeerConnection(rtcConfig, observer)
@@ -124,13 +141,13 @@ class WebRtcClient(private val context: Context, private val observer: PeerConne
                     callback(rxKbps, txKbps)
 
                     // Tracciamento dei consumi reali dell'Account 2 (Account 2) se attivo nella sessione corrente
-                    val activeApp = SecurePrefs.get(context).getString("active_call_metered_app", "")
+                    val activeApp = SecurePrefs.get(appContext).getString("active_call_metered_app", "")
                     if (activeApp == "YOUR_METERED_APP2_NAME") {
                         val deltaRx = rx - previousBytesReceived
                         val deltaTx = tx - previousBytesSent
                         val totalDelta = (if (deltaRx > 0) deltaRx else 0L) + (if (deltaTx > 0) deltaTx else 0L)
                         if (totalDelta > 0L) {
-                            MeteredcaManager.addBytesUsed(context, totalDelta)
+                            MeteredcaManager.addBytesUsed(appContext, totalDelta)
                         }
                     }
                 }
@@ -210,25 +227,51 @@ class WebRtcClient(private val context: Context, private val observer: PeerConne
     fun setAudioEnabled(enabled: Boolean) { localAudioTrack?.setEnabled(enabled) }
     fun isAudioEnabled() = localAudioTrack?.enabled() ?: false
 
-    fun createOffer(cb: (SessionDescription) -> Unit) {
+    fun createOffer(iceRestart: Boolean = false, onFailure: (() -> Unit)? = null, cb: (SessionDescription) -> Unit) {
         val constraints = MediaConstraints().apply {
             mandatory.add(MediaConstraints.KeyValuePair("OfferToReceiveAudio", "true"))
-            mandatory.add(MediaConstraints.KeyValuePair("IceRestart", "true"))
+            if (iceRestart) {
+                mandatory.add(MediaConstraints.KeyValuePair("IceRestart", "true"))
+            }
         }
         peerConnection?.createOffer(object : SimpleSdpObserver() {
             override fun onCreateSuccess(desc: SessionDescription?) {
-                desc?.let { peerConnection?.setLocalDescription(SimpleSdpObserver(), it); cb(it) }
+                desc?.let {
+                    peerConnection?.setLocalDescription(object : SimpleSdpObserver() {
+                        override fun onSetFailure(error: String?) {
+                            Log.e(TAG, "setLocalDescription (offer) fallito: $error")
+                        }
+                    }, it)
+                    cb(it)
+                }
+            }
+
+            override fun onCreateFailure(error: String?) {
+                Log.e(TAG, "createOffer fallito: $error")
+                onFailure?.invoke()
             }
         }, constraints)
     }
 
-    fun createAnswer(cb: (SessionDescription) -> Unit) {
+    fun createAnswer(onFailure: (() -> Unit)? = null, cb: (SessionDescription) -> Unit) {
         val constraints = MediaConstraints().apply {
             mandatory.add(MediaConstraints.KeyValuePair("OfferToReceiveAudio", "true"))
         }
         peerConnection?.createAnswer(object : SimpleSdpObserver() {
             override fun onCreateSuccess(desc: SessionDescription?) {
-                desc?.let { peerConnection?.setLocalDescription(SimpleSdpObserver(), it); cb(it) }
+                desc?.let {
+                    peerConnection?.setLocalDescription(object : SimpleSdpObserver() {
+                        override fun onSetFailure(error: String?) {
+                            Log.e(TAG, "setLocalDescription (answer) fallito: $error")
+                        }
+                    }, it)
+                    cb(it)
+                }
+            }
+
+            override fun onCreateFailure(error: String?) {
+                Log.e(TAG, "createAnswer fallito: $error")
+                onFailure?.invoke()
             }
         }, constraints)
     }
@@ -240,18 +283,20 @@ class WebRtcClient(private val context: Context, private val observer: PeerConne
             localAudioTrack = null
             audioSource?.dispose()
             audioSource = null
-        } catch (e: Exception) { Log.e("WebRtcClient", "Errore stopAudio", e) }
+        } catch (e: Exception) { Log.e(TAG, "Errore stopAudio", e) }
     }
 
     fun close() {
         try {
+            val hadConnection = peerConnection != null
             peerConnection?.close()
             peerConnection?.dispose()
             peerConnection = null
-            Thread.sleep(100)
+            if (hadConnection) {
+                Thread.sleep(100)
+            }
             peerConnectionFactory.dispose()
-            rootEglBase.release()
-        } catch (e: Exception) { Log.e("WebRtcClient", "Errore chiusura WebRTC", e) }
+        } catch (e: Exception) { Log.e(TAG, "Errore chiusura WebRTC", e) }
     }
 
     open class SimpleSdpObserver : SdpObserver {

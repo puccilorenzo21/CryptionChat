@@ -30,8 +30,11 @@ object SenderKeyHelper {
     private const val TAG = "SenderKeyHelper"
     const val SK_PREFIX = "SK1:"
     private const val MAX_SKIP = 64
+    private const val MAX_VAULT_RAM_ENTRIES = 256
+    private const val MAX_ECDSA_DER_SIG_BYTES = 128
     private const val GCM_IV_LENGTH = 12
     private const val GCM_TAG_LENGTH = 128
+    private const val GCM_TAG_BYTES = GCM_TAG_LENGTH / 8
 
     private val gson = Gson()
     private val secureRandom = SecureRandom()
@@ -46,8 +49,11 @@ object SenderKeyHelper {
 
         fun getVaultPlaintext(ciphertextHash: String): String?
         fun putVaultPlaintext(ciphertextHash: String, sessionId: String, plaintext: String)
+        fun deleteVaultEntry(ciphertextHash: String) {}
         fun deleteVaultBySession(sessionId: String)
         fun clearAllVault()
+        fun clearRuntimeCaches() {}
+        fun quarantineCorruptedState(stateKey: String, rawJson: String) {}
     }
 
     class InMemoryStorageBackend : StorageBackend {
@@ -65,6 +71,9 @@ object SenderKeyHelper {
         override fun getVaultPlaintext(ciphertextHash: String): String? = vault[ciphertextHash]?.second
         override fun putVaultPlaintext(ciphertextHash: String, sessionId: String, plaintext: String) {
             vault[ciphertextHash] = Pair(sessionId, plaintext)
+        }
+        override fun deleteVaultEntry(ciphertextHash: String) {
+            vault.remove(ciphertextHash)
         }
         override fun deleteVaultBySession(sessionId: String) {
             vault.entries.removeIf { it.value.first == sessionId }
@@ -121,9 +130,13 @@ object SenderKeyHelper {
     private class AndroidStorageBackend(context: Context) : StorageBackend {
         private val appContext = context.applicationContext
         private val memoryStateCache = ConcurrentHashMap<String, String>()
-        private val memoryVaultCache = ConcurrentHashMap<String, String>()
+        private val memoryVaultCache = object : LinkedHashMap<String, String>(MAX_VAULT_RAM_ENTRIES, 0.75f, true) {
+            override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, String>?): Boolean =
+                size > MAX_VAULT_RAM_ENTRIES
+        }
 
         private fun prefKey(stateKey: String) = "sk_state_$stateKey"
+        private fun quarantineKey(stateKey: String) = "sk_quarantine_$stateKey"
 
         override fun loadStateJson(stateKey: String): String? {
             memoryStateCache[stateKey]?.let { return it }
@@ -155,6 +168,15 @@ object SenderKeyHelper {
             }
         }
 
+        override fun quarantineCorruptedState(stateKey: String, rawJson: String) {
+            try {
+                SecurePrefs.get(appContext).edit()
+                    .putString(quarantineKey(stateKey), rawJson.take(4096))
+                    .commit()
+            } catch (_: Exception) {
+            }
+        }
+
         override fun deleteStatesByPrefix(prefix: String) {
             memoryStateCache.keys.removeIf { it.startsWith(prefix) }
             try {
@@ -173,7 +195,7 @@ object SenderKeyHelper {
             try {
                 val prefs = SecurePrefs.get(appContext)
                 val editor = prefs.edit()
-                prefs.all.keys.filter { it.startsWith("sk_state_") }.forEach { editor.remove(it) }
+                prefs.all.keys.filter { it.startsWith("sk_state_") || it.startsWith("sk_quarantine_") }.forEach { editor.remove(it) }
                 editor.commit()
             } catch (e: Exception) {
                 logError("Errore pulizia completa stati SenderKey", e)
@@ -181,10 +203,16 @@ object SenderKeyHelper {
         }
 
         override fun getVaultPlaintext(ciphertextHash: String): String? {
-            memoryVaultCache[ciphertextHash]?.let { return it }
+            synchronized(memoryVaultCache) {
+                memoryVaultCache[ciphertextHash]?.let { return it }
+            }
             return try {
                 val plain = AppDatabase.getInstance(appContext).vaultDao().getPlaintextSync(ciphertextHash)
-                if (plain != null) memoryVaultCache[ciphertextHash] = plain
+                if (plain != null) {
+                    synchronized(memoryVaultCache) {
+                        memoryVaultCache[ciphertextHash] = plain
+                    }
+                }
                 plain
             } catch (e: Exception) {
                 logError("Errore lettura LocalVault per SK1", e)
@@ -193,7 +221,9 @@ object SenderKeyHelper {
         }
 
         override fun putVaultPlaintext(ciphertextHash: String, sessionId: String, plaintext: String) {
-            memoryVaultCache[ciphertextHash] = plaintext
+            synchronized(memoryVaultCache) {
+                memoryVaultCache[ciphertextHash] = plaintext
+            }
             try {
                 AppDatabase.getInstance(appContext).vaultDao().insertEntrySync(
                     VaultEntryEntity(
@@ -208,8 +238,16 @@ object SenderKeyHelper {
             }
         }
 
+        override fun deleteVaultEntry(ciphertextHash: String) {
+            synchronized(memoryVaultCache) {
+                memoryVaultCache.remove(ciphertextHash)
+            }
+        }
+
         override fun deleteVaultBySession(sessionId: String) {
-            memoryVaultCache.clear()
+            synchronized(memoryVaultCache) {
+                memoryVaultCache.clear()
+            }
             try {
                 AppDatabase.getInstance(appContext).vaultDao().deleteBySessionSync(sessionId)
             } catch (e: Exception) {
@@ -218,11 +256,20 @@ object SenderKeyHelper {
         }
 
         override fun clearAllVault() {
-            memoryVaultCache.clear()
+            synchronized(memoryVaultCache) {
+                memoryVaultCache.clear()
+            }
             try {
                 AppDatabase.getInstance(appContext).vaultDao().clearAllSync()
             } catch (e: Exception) {
                 logError("Errore pulizia completa LocalVault SK1", e)
+            }
+        }
+
+        override fun clearRuntimeCaches() {
+            memoryStateCache.clear()
+            synchronized(memoryVaultCache) {
+                memoryVaultCache.clear()
             }
         }
     }
@@ -258,7 +305,8 @@ object SenderKeyHelper {
         @SerializedName("chain_id") val chainId: Int,
         @SerializedName("iteration") val iteration: Int,
         @SerializedName("chain_key_b64") val chainKeyB64: String,
-        @SerializedName("sig_pub_b64") val sigPubB64: String
+        @SerializedName("sig_pub_b64") val sigPubB64: String,
+        @SerializedName("ik_sig_b64") val ikSigB64: String? = null
     )
 
     data class SkEnvelopeHeader(
@@ -273,7 +321,23 @@ object SenderKeyHelper {
 
     fun init(context: Context) {
         synchronized(lock) {
-            storage = AndroidStorageBackend(context.applicationContext)
+            val appCtx = context.applicationContext
+            if (storage !is AndroidStorageBackend) {
+                storage = AndroidStorageBackend(appCtx)
+            }
+        }
+    }
+
+    fun clearRuntimeCaches() {
+        synchronized(lock) {
+            storage.clearRuntimeCaches()
+        }
+    }
+
+    fun evictVaultForPayload(payload: String?) {
+        if (payload.isNullOrBlank()) return
+        synchronized(lock) {
+            storage.deleteVaultEntry(DoubleRatchetHelper.sha256Hex(payload))
         }
     }
 
@@ -303,16 +367,18 @@ object SenderKeyHelper {
     private fun groupPrefix(groupId: Int): String = "${groupId}_"
     private fun vaultSessionId(groupId: Int): String = "sk_$groupId"
 
-    private fun isValidEcPublicKey(pubB64: String): Boolean {
-        if (pubB64.isBlank()) return false
-        return try {
-            val bytes = decodeB64(pubB64)
-            KeyFactory.getInstance("EC").generatePublic(X509EncodedKeySpec(bytes))
-            true
-        } catch (_: Exception) {
-            false
-        }
-    }
+    private fun isValidEcPublicKey(pubB64: String): Boolean =
+        EcdhHelper.isValidP256PublicKey(pubB64)
+
+    private fun buildDistributionSignedData(
+        groupId: Int,
+        senderUserId: Int,
+        chainId: Int,
+        iteration: Int,
+        chainKeyB64: String,
+        sigPubB64: String
+    ): ByteArray =
+        "CC-SKD-v1|$groupId|$senderUserId|$chainId|$iteration|$chainKeyB64|$sigPubB64".toByteArray(Charsets.UTF_8)
 
     private fun kdfChainKey(chainKey: ByteArray): Pair<ByteArray, ByteArray> {
         val mac = Mac.getInstance("HmacSHA256")
@@ -341,13 +407,42 @@ object SenderKeyHelper {
         return result
     }
 
+    private fun isValidState(state: SenderKeyState?, requireOwnPrivateKey: Boolean): Boolean {
+        if (state == null) return false
+        if (state.groupId <= 0 || state.senderUserId <= 0 || state.chainId <= 0 || state.iteration < 0) {
+            return false
+        }
+        val ckOk = try {
+            val bytes = decodeB64(state.chainKeyB64)
+            val valid = bytes.size == 32
+            bytes.fill(0)
+            valid
+        } catch (_: Exception) {
+            false
+        }
+        if (!ckOk) return false
+        if (!isValidEcPublicKey(state.sigPubB64)) return false
+        if (requireOwnPrivateKey) {
+            val priv = state.sigPrivB64 ?: return false
+            if (!EcdhHelper.isValidP256PrivateKey(priv)) return false
+        }
+        return true
+    }
+
     private fun loadState(groupId: Int, senderUserId: Int): SenderKeyState? {
-        val json = storage.loadStateJson(stateKey(groupId, senderUserId)) ?: return null
-        return try {
+        val key = stateKey(groupId, senderUserId)
+        val json = storage.loadStateJson(key) ?: return null
+        val parsed = try {
             gson.fromJson(json, SenderKeyState::class.java)
         } catch (_: Exception) {
             null
         }
+        if (!isValidState(parsed, requireOwnPrivateKey = false)) {
+            storage.quarantineCorruptedState(key, json)
+            storage.deleteStateJson(key)
+            return null
+        }
+        return parsed
     }
 
     private fun saveState(state: SenderKeyState) {
@@ -374,12 +469,20 @@ object SenderKeyHelper {
         return state
     }
 
+    fun hasOwnSenderKey(groupId: Int, myUserId: Int): Boolean {
+        if (groupId <= 0 || myUserId <= 0) return false
+        synchronized(lock) {
+            val existing = loadState(groupId, myUserId)
+            return isValidState(existing, requireOwnPrivateKey = true)
+        }
+    }
+
     fun getOrCreateMySenderKey(groupId: Int, myUserId: Int): SenderKeyState {
         require(groupId > 0 && myUserId > 0) { "groupId e myUserId devono essere positivi" }
         synchronized(lock) {
             val existing = loadState(groupId, myUserId)
-            if (existing != null && !existing.sigPrivB64.isNullOrBlank() && existing.chainKeyB64.isNotBlank()) {
-                return existing
+            if (isValidState(existing, requireOwnPrivateKey = true)) {
+                return existing!!
             }
             return createFreshSenderKey(groupId, myUserId)
         }
@@ -392,10 +495,31 @@ object SenderKeyHelper {
         }
     }
 
-    fun exportDistributionJson(groupId: Int, myUserId: Int): String {
+    fun getMySenderKeyChainId(groupId: Int, myUserId: Int): Int? {
+        if (groupId <= 0 || myUserId <= 0) return null
+        synchronized(lock) {
+            val existing = loadState(groupId, myUserId)
+            return if (isValidState(existing, requireOwnPrivateKey = true)) existing!!.chainId else null
+        }
+    }
+
+    fun exportDistributionJson(groupId: Int, myUserId: Int, myIkSignPrivB64: String? = null): String {
         require(groupId > 0 && myUserId > 0) { "groupId e myUserId devono essere positivi" }
         synchronized(lock) {
             val state = getOrCreateMySenderKey(groupId, myUserId)
+            val ikSig = myIkSignPrivB64?.takeIf { it.isNotBlank() }?.let { priv ->
+                EcdhHelper.signData(
+                    priv,
+                    buildDistributionSignedData(
+                        groupId = state.groupId,
+                        senderUserId = state.senderUserId,
+                        chainId = state.chainId,
+                        iteration = state.iteration,
+                        chainKeyB64 = state.chainKeyB64,
+                        sigPubB64 = state.sigPubB64
+                    )
+                )
+            }
             val dist = SenderKeyDistributionMessage(
                 ver = 1,
                 groupId = state.groupId,
@@ -403,13 +527,20 @@ object SenderKeyHelper {
                 chainId = state.chainId,
                 iteration = state.iteration,
                 chainKeyB64 = state.chainKeyB64,
-                sigPubB64 = state.sigPubB64
+                sigPubB64 = state.sigPubB64,
+                ikSigB64 = ikSig
             )
             return gson.toJson(dist)
         }
     }
 
-    fun importDistributionJson(json: String): Boolean {
+    fun importDistributionJson(
+        json: String,
+        expectedGroupId: Int = 0,
+        expectedSenderId: Int = 0,
+        myUserId: Int = 0,
+        pinnedIkSignPubB64: String? = null
+    ): Boolean {
         if (json.isBlank()) return false
         val dist = try {
             gson.fromJson(json, SenderKeyDistributionMessage::class.java)
@@ -420,6 +551,11 @@ object SenderKeyHelper {
         if (dist.ver != 1 || dist.groupId <= 0 || dist.senderUserId <= 0 || dist.chainId <= 0 || dist.iteration < 0) {
             return false
         }
+        // Strict origin binding: prevent cross-group / cross-sender injection and self-key overwrite
+        if (expectedGroupId > 0 && dist.groupId != expectedGroupId) return false
+        if (expectedSenderId > 0 && dist.senderUserId != expectedSenderId) return false
+        if (myUserId > 0 && dist.senderUserId == myUserId) return false
+
         val ckBytes = try { decodeB64(dist.chainKeyB64) } catch (_: Exception) { return false }
         if (ckBytes.size != 32) {
             ckBytes.fill(0)
@@ -428,11 +564,34 @@ object SenderKeyHelper {
         ckBytes.fill(0)
         if (!isValidEcPublicKey(dist.sigPubB64)) return false
 
+        if (!dist.ikSigB64.isNullOrBlank() && !pinnedIkSignPubB64.isNullOrBlank()) {
+            val sigOk = EcdhHelper.verifySignature(
+                pubB64 = pinnedIkSignPubB64,
+                dataBytes = buildDistributionSignedData(
+                    groupId = dist.groupId,
+                    senderUserId = dist.senderUserId,
+                    chainId = dist.chainId,
+                    iteration = dist.iteration,
+                    chainKeyB64 = dist.chainKeyB64,
+                    sigPubB64 = dist.sigPubB64
+                ),
+                sigB64 = dist.ikSigB64
+            )
+            if (!sigOk) {
+                logError("Firma IK_sign non valida su SenderKeyDistribution group=${dist.groupId} sender=${dist.senderUserId}")
+                return false
+            }
+        }
+
         synchronized(lock) {
             val existing = loadState(dist.groupId, dist.senderUserId)
+            // Never allow an inbound distribution to overwrite our own SenderKey (where sigPrivB64 is present)
+            if (existing != null && !existing.sigPrivB64.isNullOrBlank()) {
+                return existing.chainId == dist.chainId && existing.sigPubB64 == dist.sigPubB64
+            }
             if (existing != null && existing.chainId == dist.chainId && existing.sigPubB64 == dist.sigPubB64) {
-                // Non riavvolgere una catena già avanzata localmente (es. pacchetto duplicato o nostro stato locale)
-                if (existing.iteration >= dist.iteration || !existing.sigPrivB64.isNullOrBlank()) {
+                // Non riavvolgere una catena già avanzata localmente (es. pacchetto duplicato)
+                if (existing.iteration >= dist.iteration) {
                     return true
                 }
             }
@@ -448,6 +607,13 @@ object SenderKeyHelper {
             )
             saveState(imported)
             return true
+        }
+    }
+
+    fun removeSenderState(groupId: Int, senderUserId: Int) {
+        if (groupId <= 0 || senderUserId <= 0) return
+        synchronized(lock) {
+            storage.deleteStateJson(stateKey(groupId, senderUserId))
         }
     }
 
@@ -491,8 +657,11 @@ object SenderKeyHelper {
             val ivB64 = encodeB64(iv)
             val aadBytes = buildAadBytes(groupId, myUserId, state.chainId, currentIteration, ivB64)
 
+            var rawPlain: ByteArray? = null
+            var paddedPlain: ByteArray? = null
             return try {
-                val paddedPlain = EncryptionHelper.applyPadding(plaintext.toByteArray(Charsets.UTF_8))
+                rawPlain = plaintext.toByteArray(Charsets.UTF_8)
+                paddedPlain = EncryptionHelper.applyPadding(rawPlain)
                 val cipher = Cipher.getInstance("AES/GCM/NoPadding")
                 cipher.init(Cipher.ENCRYPT_MODE, SecretKeySpec(messageKey, "AES"), GCMParameterSpec(GCM_TAG_LENGTH, iv))
                 cipher.updateAAD(aadBytes)
@@ -533,6 +702,9 @@ object SenderKeyHelper {
                 logError("Errore cifratura SenderKey SK1", e)
                 null
             } finally {
+                rawPlain?.fill(0)
+                paddedPlain?.fill(0)
+                aadBytes.fill(0)
                 messageKey.fill(0)
                 nextChainKey.fill(0)
             }
@@ -554,12 +726,12 @@ object SenderKeyHelper {
             if (groupId <= 0 || senderUserId <= 0 || chainId <= 0 || iteration < 0) return null
 
             val combined = try { decodeB64(parts[4]) } catch (_: Exception) { return null }
-            if (combined.size <= GCM_IV_LENGTH + 16 + 2) return null
+            if (combined.size < GCM_IV_LENGTH + GCM_TAG_BYTES + 2) return null
 
             val sigLen = ((combined[combined.size - 2].toInt() and 0xFF) shl 8) or
                 (combined[combined.size - 1].toInt() and 0xFF)
             val sigStart = combined.size - 2 - sigLen
-            if (sigLen <= 0 || sigStart <= GCM_IV_LENGTH + 16) return null
+            if (sigLen <= 0 || sigLen > MAX_ECDSA_DER_SIG_BYTES || sigStart < GCM_IV_LENGTH + GCM_TAG_BYTES) return null
 
             val iv = combined.copyOfRange(0, GCM_IV_LENGTH)
             val gcmCiphertext = combined.copyOfRange(GCM_IV_LENGTH, sigStart)
@@ -616,12 +788,14 @@ object SenderKeyHelper {
                 return null
             }
 
+            var paddedPlain: ByteArray? = null
+            var plainBytes: ByteArray? = null
             return try {
                 val cipher = Cipher.getInstance("AES/GCM/NoPadding")
                 cipher.init(Cipher.DECRYPT_MODE, SecretKeySpec(messageKey, "AES"), GCMParameterSpec(GCM_TAG_LENGTH, iv))
                 cipher.updateAAD(aadBytes)
-                val paddedPlain = cipher.doFinal(gcmCiphertext)
-                val plainBytes = EncryptionHelper.removePadding(paddedPlain)
+                paddedPlain = cipher.doFinal(gcmCiphertext)
+                plainBytes = EncryptionHelper.removePadding(paddedPlain, strict = false)
                 val plaintext = String(plainBytes, Charsets.UTF_8)
 
                 saveState(working)
@@ -630,6 +804,9 @@ object SenderKeyHelper {
             } catch (_: Exception) {
                 null
             } finally {
+                paddedPlain?.fill(0)
+                plainBytes?.fill(0)
+                aadBytes.fill(0)
                 messageKey.fill(0)
             }
         }

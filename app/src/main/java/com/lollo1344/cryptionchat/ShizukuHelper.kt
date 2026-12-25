@@ -9,55 +9,61 @@ import java.io.InputStreamReader
 object ShizukuHelper {
 
     private const val TAG = "ShizukuHelper"
+    private val PACKAGE_NAME_REGEX = Regex("^[a-zA-Z0-9._]+$")
 
-    /**
-     * Controlla se il servizio Shizuku è attivo e raggiungibile, riprovando per max 2 secondi
-     */
     fun isShizukuAvailable(): Boolean {
-        if (try { Shizuku.pingBinder() } catch (e: Exception) { false }) return true
+        if (try { Shizuku.pingBinder() } catch (_: Exception) { false }) return true
 
-        Log.w(TAG, "Binder non pronto, attendo Shizuku...")
         for (i in 1..10) {
-            Thread.sleep(200)
-            if (try { Shizuku.pingBinder() } catch (e: Exception) { false }) return true
+            try {
+                Thread.sleep(200)
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+                return false
+            }
+            if (try { Shizuku.pingBinder() } catch (_: Exception) { false }) return true
         }
         return false
     }
 
     /**
-     * Esegue il comando specifico richiesto tramite il Kill Code
+     * Esegue esclusivamente azioni di panic fisse tramite argv espliciti (nessuna shell `sh -c`).
      */
     fun executePanicCommand(suffix: String, packageName: String) {
         if (!isShizukuAvailable()) {
-            Log.e(TAG, "Shizuku non è disponibile o non è in esecuzione.")
+            Log.e(TAG, "Shizuku non disponibile.")
             return
         }
 
         if (Shizuku.checkSelfPermission() != PackageManager.PERMISSION_GRANTED) {
-            Log.e(TAG, "Permesso Shizuku non concesso. Concedilo dall'app Shizuku Manager.")
+            Log.e(TAG, "Permesso Shizuku non concesso.")
             return
         }
 
         when (suffix) {
             "/off" -> {
-                executeCommand("setprop sys.powerctl shutdown")
-                executeCommand("reboot -p")
-                executeCommand("svc power shutdown")
+                executeFixedArgv(arrayOf("setprop", "sys.powerctl", "shutdown"))
+                executeFixedArgv(arrayOf("reboot", "-p"))
+                executeFixedArgv(arrayOf("svc", "power", "shutdown"))
             }
             "/reboot" -> {
-                executeCommand("setprop sys.powerctl reboot")
-                executeCommand("reboot")
-                executeCommand("svc power reboot")
+                executeFixedArgv(arrayOf("setprop", "sys.powerctl", "reboot"))
+                executeFixedArgv(arrayOf("reboot"))
+                executeFixedArgv(arrayOf("svc", "power", "reboot"))
             }
-            "/uninstall" -> executeCommand("pm uninstall $packageName")
+            "/uninstall" -> {
+                if (PACKAGE_NAME_REGEX.matches(packageName)) {
+                    executeFixedArgv(arrayOf("pm", "uninstall", packageName))
+                }
+            }
         }
     }
 
-    /**
-     * Esegue un comando shell bash tramite il binder di Shizuku aggirando la restrizione di visibilità
-     * Rimosso il modificatore 'private' per consentire l'utilizzo da parte di altri helper dell'applicazione.
-     */
-    fun executeCommand(command: String): Pair<Boolean, String> {
+    private fun executeFixedArgv(argv: Array<String>): Pair<Boolean, String> {
+        if (argv.isEmpty()) return Pair(false, "Empty argv")
+        var reader: BufferedReader? = null
+        var errorReader: BufferedReader? = null
+        var process: Process? = null
         return try {
             val method = Shizuku::class.java.getDeclaredMethod(
                 "newProcess",
@@ -67,11 +73,9 @@ object ShizukuHelper {
             )
             method.isAccessible = true
 
-            val process = method.invoke(null, arrayOf("sh", "-c", command), null, null) as Process
-
-            val reader = BufferedReader(InputStreamReader(process.inputStream))
-            val errorReader = BufferedReader(InputStreamReader(process.errorStream))
-
+            process = method.invoke(null, argv, null, null) as Process
+            reader = BufferedReader(InputStreamReader(process.inputStream))
+            errorReader = BufferedReader(InputStreamReader(process.errorStream))
             val output = StringBuilder()
             var line: String?
             while (reader.readLine().also { line = it } != null) {
@@ -80,14 +84,18 @@ object ShizukuHelper {
             while (errorReader.readLine().also { line = it } != null) {
                 output.append(line).append("\n")
             }
-
             val exitCode = process.waitFor()
-            Log.i(TAG, "Comando eseguito: $command | ExitCode: $exitCode | Output: $output")
             Pair(exitCode == 0, output.toString().trim())
-
         } catch (e: Exception) {
-            Log.e(TAG, "Errore esecuzione comando Shizuku: $command", e)
-            Pair(false, e.message ?: "Errore sconosciuto")
+            Log.e(TAG, "Errore esecuzione comando Shizuku (${e.javaClass.simpleName})")
+            Pair(false, e.javaClass.simpleName)
+        } finally {
+            try {
+                reader?.close()
+                errorReader?.close()
+                process?.destroy()
+            } catch (_: Exception) {
+            }
         }
     }
 }

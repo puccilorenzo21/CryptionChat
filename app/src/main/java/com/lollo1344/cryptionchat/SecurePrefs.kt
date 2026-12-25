@@ -6,25 +6,55 @@ import android.util.Log
 import androidx.security.crypto.EncryptedSharedPreferences
 import androidx.security.crypto.MasterKey
 import java.io.File
-import java.security.KeyStore
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArraySet
+import java.util.concurrent.atomic.AtomicBoolean
 
 object SecurePrefs {
 
+    private const val TAG = "SecurePrefs"
     private const val PREFS_FILENAME = "cryptionchat_secure_prefs"
-    private const val TINK_KEYSET_FILENAME = "__androidx_security_crypto_encrypted_shared_preferences_keyset__"
+    private val RETRY_BACKOFF_MS = longArrayOf(50L, 150L, 300L)
 
     @Volatile
     private var sharedPreferencesInstance: SharedPreferences? = null
+    private val usingInMemoryFallback = AtomicBoolean(false)
+    private val hadEncryptedFileBeforeFallback = AtomicBoolean(false)
+
+    /**
+     * Ritorna true se SecurePrefs non e' riuscito ad aprire EncryptedSharedPreferences
+     * e sta operando con il vault temporaneo solo in RAM (nessun segreto salvato su disco).
+     */
+    fun isUsingInMemoryFallback(): Boolean = usingInMemoryFallback.get()
+
+    /**
+     * Ritorna true se il fallback in RAM e' avvenuto mentre esisteva gia' un file
+     * cryptionchat_secure_prefs.xml cifrato su disco (impossibile sapere se Tor/biometria erano attivi).
+     */
+    fun isFallbackWithExistingPrefsOnDisk(): Boolean =
+        usingInMemoryFallback.get() && hadEncryptedFileBeforeFallback.get()
 
     fun get(context: Context): SharedPreferences {
-        return sharedPreferencesInstance ?: synchronized(this) {
-            sharedPreferencesInstance ?: createSecurePrefs(context.applicationContext).also {
-                sharedPreferencesInstance = it
+        val current = sharedPreferencesInstance
+        if (current != null && !usingInMemoryFallback.get()) {
+            return current
+        }
+        return synchronized(this) {
+            val existing = sharedPreferencesInstance
+            if (existing != null && !usingInMemoryFallback.get()) {
+                return@synchronized existing
             }
+            val opened = createSecurePrefs(context.applicationContext)
+            sharedPreferencesInstance = opened
+            opened
         }
     }
+
+    /**
+     * Espone il nome file delle preferenze cifrate e del keyset Tink solo per wipe esplicito (Panic).
+     */
+    internal const val SECURE_PREFS_NAME = PREFS_FILENAME
+    internal const val TINK_KEYSET_NAME = "__androidx_security_crypto_encrypted_shared_preferences_keyset__"
 
     private fun openEncryptedPrefs(context: Context): SharedPreferences {
         val masterKey = MasterKey.Builder(context)
@@ -40,102 +70,84 @@ object SecurePrefs {
         )
     }
 
+    private fun hasExistingSecurePrefsFile(context: Context): Boolean {
+        return try {
+            val prefsFile = File(context.applicationInfo.dataDir, "shared_prefs/$PREFS_FILENAME.xml")
+            prefsFile.exists() && prefsFile.length() > 0L
+        } catch (_: Exception) {
+            false
+        }
+    }
+
     @Synchronized
     private fun createSecurePrefs(context: Context): SharedPreferences {
+        var lastError: Exception? = null
         try {
-            return openEncryptedPrefs(context)
-        } catch (_: Exception) {
+            val prefs = openEncryptedPrefs(context)
+            usingInMemoryFallback.set(false)
+            hadEncryptedFileBeforeFallback.set(false)
+            return prefs
+        } catch (e: Exception) {
+            lastError = e
+        }
+
+        // Retry limitato con backoff per errori transitori Keystore/concorrenza
+        // senza distruggere mai DB SQLCipher, Tink keyset o chiavi utente.
+        for (delayMs in RETRY_BACKOFF_MS) {
             try {
-                // Retry singolo per errori transitori Keystore/concorrenza prima di eseguire il wipe
-                Thread.sleep(50)
-                return openEncryptedPrefs(context)
+                Thread.sleep(delayMs)
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+                break
+            }
+            try {
+                val prefs = openEncryptedPrefs(context)
+                usingInMemoryFallback.set(false)
+                hadEncryptedFileBeforeFallback.set(false)
+                return prefs
             } catch (e: Exception) {
-                Log.e("SecurePrefs", "Impossibile caricare le preferenze crittografate. Eseguo riparazione avanzata.", e)
-                // Prima del wipe forzato, elimina il DB locale cifrato per non lasciarlo orfano con una passphrase persa.
-                try {
-                    AppDatabase.deleteLocalDatabase(context)
-                } catch (_: Throwable) {
-                }
-
-            // Silent Bug Reporting
-            try {
-                BugReporter.sendAutoReport(
-                    context = context,
-                    errorTag = "PREFS_CORRUPTION",
-                    message = "Fallita decifratura/inizializzazione EncryptedSharedPreferences. Eseguito wipe forzato del file, della cache, del keyset Tink e della chiave nel Keystore.",
-                    throwable = e
-                )
-            } catch (ex: Exception) {
-                Log.e("SecurePrefs", "Errore durante l'invio del report automatico", ex)
+                lastError = e
             }
+        }
 
-            // 1. Svuota l'istanza in memoria del sistema e pulisce i vecchi dati
-            try {
-                context.getSharedPreferences(PREFS_FILENAME, Context.MODE_PRIVATE).edit().clear().commit()
-                context.getSharedPreferences(TINK_KEYSET_FILENAME, Context.MODE_PRIVATE).edit().clear().commit()
-                Log.i("SecurePrefs", "Cache in-memory delle SharedPreferences e del Keyset Tink pulita.")
-            } catch (ex: Exception) {
-                Log.e("SecurePrefs", "Errore durante il clear in-memory delle SharedPreferences", ex)
-            }
+        val existingFile = hasExistingSecurePrefsFile(context)
+        hadEncryptedFileBeforeFallback.set(existingFile)
+        usingInMemoryFallback.set(true)
+        Log.e(
+            TAG,
+            "Impossibile aprire EncryptedSharedPreferences (existingOnDisk=$existingFile). Fallback sicuro solo in RAM senza wipe distruttivo.",
+            lastError
+        )
+        try {
+            BugReporter.sendAutoReport(
+                context = context,
+                errorTag = "PREFS_KEYSTORE_UNAVAILABLE",
+                message = "EncryptedSharedPreferences temporaneamente non disponibile (existingOnDisk=$existingFile). Nessun wipe distruttivo eseguito.",
+                throwable = lastError
+            )
+        } catch (_: Exception) {
+        }
 
-            // 2. Eliminazione fisica e nativa del file XML delle preferenze e dei file di keyset di Tink
-            // L'uso di deleteSharedPreferences() è fondamentale per svuotare la cache statica dell'OS
-            try {
-                context.deleteSharedPreferences(PREFS_FILENAME)
-                context.deleteSharedPreferences(TINK_KEYSET_FILENAME)
-                Log.i("SecurePrefs", "File delle preferenze e file keyset di Tink rimossi nativamente con successo.")
-            } catch (ex: Exception) {
-                Log.e("SecurePrefs", "Errore nell'eliminazione nativa. Tento eliminazione manuale fallback.", ex)
-                try {
-                    val prefsFile = File(context.filesDir.parent, "shared_prefs/${PREFS_FILENAME}.xml")
-                    if (prefsFile.exists()) prefsFile.delete()
-                    val backupFile = File(context.filesDir.parent, "shared_prefs/${PREFS_FILENAME}.bak")
-                    if (backupFile.exists()) backupFile.delete()
+        val existing = sharedPreferencesInstance
+        return if (existing is InMemorySharedPreferences) existing else InMemorySharedPreferences()
+    }
 
-                    val keysetFile = File(context.filesDir.parent, "shared_prefs/${TINK_KEYSET_FILENAME}.xml")
-                    if (keysetFile.exists()) keysetFile.delete()
-                    val keysetBackupFile = File(context.filesDir.parent, "shared_prefs/${TINK_KEYSET_FILENAME}.bak")
-                    if (keysetBackupFile.exists()) keysetBackupFile.delete()
-                } catch (folderEx: Exception) {
-                    Log.e("SecurePrefs", "Fallito anche il recupero manuale dei file XML", folderEx)
-                }
-            }
-
-            // 3. Rimozione totale dei possibili alias della MasterKey dal Keystore di Android
-            try {
-                val keyStore = KeyStore.getInstance("AndroidKeyStore")
-                keyStore.load(null)
-
-                val aliasesToDelete = listOf(
-                    MasterKey.DEFAULT_MASTER_KEY_ALIAS,
-                    "_androidx_security_master_key_" // Alias statico di fallback
-                )
-
-                for (alias in aliasesToDelete) {
-                    if (keyStore.containsAlias(alias)) {
-                        keyStore.deleteEntry(alias)
-                        Log.i("SecurePrefs", "Alias '$alias' rimosso con successo dal Keystore.")
-                    }
-                }
-            } catch (ke: Exception) {
-                Log.e("SecurePrefs", "Errore durante l'eliminazione della MasterKey dal Keystore", ke)
-            }
-
-            // 4. Secondo tentativo di generazione con nuove preferenze e chiavi vergini
-            return try {
-                openEncryptedPrefs(context)
-            } catch (ex2: Exception) {
-                Log.e("SecurePrefs", "Fallito anche il secondo tentativo di EncryptedSharedPreferences. Utilizzo vault solo in RAM per evitare scrittura in chiaro su disco.", ex2)
-                // 5. Fallback sicuro solo in memoria RAM: nessun segreto viene mai persistito in chiaro su XML
-                InMemorySharedPreferences()
-            }
-            }
+    internal fun resetInstanceForPanic() {
+        synchronized(this) {
+            (sharedPreferencesInstance as? InMemorySharedPreferences)?.clearImmediate()
+            sharedPreferencesInstance = null
+            usingInMemoryFallback.set(false)
+            hadEncryptedFileBeforeFallback.set(false)
         }
     }
 
     private class InMemorySharedPreferences : SharedPreferences {
         private val data = ConcurrentHashMap<String, Any?>()
         private val listeners = CopyOnWriteArraySet<SharedPreferences.OnSharedPreferenceChangeListener>()
+
+        fun clearImmediate() {
+            data.clear()
+        }
 
         override fun getAll(): MutableMap<String, *> = HashMap(data)
         override fun getString(key: String?, defValue: String?): String? = (data[key] as? String) ?: defValue

@@ -89,7 +89,7 @@
             android:textColor="@android:color/white"
             android:textSize="32sp"
             android:textStyle="bold"
-            tools:text="Lollo" />
+            tools:text="Username" />
 
         <!-- LAYOUT STATO (Squillando...) -->
         <TextView

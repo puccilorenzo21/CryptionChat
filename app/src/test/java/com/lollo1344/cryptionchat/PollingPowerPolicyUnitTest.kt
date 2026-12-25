@@ -1,5 +1,7 @@
 package com.lollo1344.cryptionchat
 
+import okhttp3.FormBody
+import okhttp3.Request
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -9,7 +11,22 @@ class PollingPowerPolicyUnitTest {
 
     @Test
     fun activeCall_alwaysUsesFastPollWithoutWakeAlarm() {
-        val plan = PollingPowerPolicy.computeNextWait(
+        val healthyPlan = PollingPowerPolicy.computeNextWait(
+            hasActiveCall = true,
+            isScreenInteractive = false,
+            isAppInForeground = false,
+            isMeteredOrCellular = true,
+            isPowerSaveMode = true,
+            isDozeWhitelisted = true,
+            msSinceLastActivity = 60 * 60 * 1000L,
+            msSinceScreenOff = 60 * 60 * 1000L,
+            consecutiveErrors = 0
+        )
+        assertEquals(PollingPowerPolicy.CALL_POLL_DELAY_MS, healthyPlan.delayMs)
+        assertEquals(0L, healthyPlan.delayMs)
+        assertFalse(healthyPlan.useWakeAlarm)
+
+        val errorPlan = PollingPowerPolicy.computeNextWait(
             hasActiveCall = true,
             isScreenInteractive = false,
             isAppInForeground = false,
@@ -20,8 +37,9 @@ class PollingPowerPolicyUnitTest {
             msSinceScreenOff = 60 * 60 * 1000L,
             consecutiveErrors = 5
         )
-        assertEquals(PollingPowerPolicy.CALL_POLL_DELAY_MS, plan.delayMs)
-        assertFalse(plan.useWakeAlarm)
+        assertEquals(PollingPowerPolicy.CALL_POLL_ERROR_DELAY_MS, errorPlan.delayMs)
+        assertEquals(1_000L, errorPlan.delayMs)
+        assertFalse(errorPlan.useWakeAlarm)
     }
 
     @Test
@@ -208,5 +226,29 @@ class PollingPowerPolicyUnitTest {
         assertTrue(PollingPowerPolicy.shouldCheckUpdatesInBackground(61 * 60 * 1000L, 1000L, true))
         assertFalse(PollingPowerPolicy.shouldCheckUpdatesInBackground(120 * 60 * 1000L, 1000L, false))
         assertTrue(PollingPowerPolicy.shouldCheckUpdatesInBackground(181 * 60 * 1000L, 1000L, false))
+    }
+
+    @Test
+    fun longPollTimeout_exceedsServerHoldAndMatchesOnlyUnifiedPoll() {
+        assertTrue(ApiClient.resolveLongPollReadTimeoutMs(useProxy = false) > 25_000)
+        assertEquals(35_000, ApiClient.resolveLongPollReadTimeoutMs(useProxy = false))
+        assertEquals(50_000, ApiClient.resolveLongPollReadTimeoutMs(useProxy = true))
+
+        val pollReq = Request.Builder()
+            .url("https://example.invalid/api.php")
+            .post(FormBody.Builder().add("action", "unified_poll").build())
+            .build()
+        val signalReq = Request.Builder()
+            .url("https://example.invalid/api.php")
+            .post(FormBody.Builder().add("action", "send_signal").build())
+            .build()
+        val getReq = Request.Builder()
+            .url("https://example.invalid/api.php")
+            .get()
+            .build()
+
+        assertTrue(ApiClient.isLongPollRequest(pollReq))
+        assertFalse(ApiClient.isLongPollRequest(signalReq))
+        assertFalse(ApiClient.isLongPollRequest(getReq))
     }
 }

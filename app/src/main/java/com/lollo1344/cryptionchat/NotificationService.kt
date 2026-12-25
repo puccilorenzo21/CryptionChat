@@ -35,6 +35,7 @@ import com.google.gson.Gson
 import kotlinx.coroutines.*
 import kotlinx.coroutines.channels.Channel
 import java.io.IOException
+import java.lang.ref.WeakReference
 
 class NotificationService : Service() {
 
@@ -63,25 +64,33 @@ class NotificationService : Service() {
 
     private var currentRingingCallId: Int = -1
     private var lastDistSyncTimeMs: Long = 0L
+    private var distNoProgressCount: Int = 0
+    private var nextAllowedDistSyncMs: Long = 0L
     private var lastBgUpdateCheckAttemptMs: Long = 0L
     private var currentCallUsername: String? = null
     private var cachedDeviceId: String = ""
     @Volatile private var cachedLastTimestamp: String = DEFAULT_TIMESTAMP
     @Volatile private var cachedLastMessageId: Int = 0
+    @Volatile private var cachedLastDistId: Long = 0L
     @Volatile private var cursorsLoaded: Boolean = false
 
     @Volatile private var isScreenInteractive: Boolean = true
     @Volatile private var screenOffSinceMs: Long = 0L
     @Volatile private var lastActivityEventMs: Long = 0L
     @Volatile private var isNetworkConnected: Boolean = true
+    @Volatile private var hasValidatedNetwork: Boolean = false
     @Volatile private var isCurrentNetworkMeteredOrCellular: Boolean = false
     @Volatile private var isIdlePollAlarmScheduled: Boolean = false
     private var idlePollPendingIntent: PendingIntent? = null
     private var consecutiveErrors: Int = 0
 
+    @Volatile private var inFlightPoll: retrofit2.Call<ApiResponse<UnifiedPollData>>? = null
+    @Volatile private var inFlightPollCallId: Int = 0
+
     private enum class PollOutcome {
         EVENT_RECEIVED,
         EMPTY_TIMEOUT,
+        RESTARTED,
         ERROR,
         STOP_SERVICE
     }
@@ -161,7 +170,17 @@ class NotificationService : Service() {
         const val FOREGROUND_NOTIFICATION_ID = 1
 
         @Volatile
+        private var instanceRef: WeakReference<NotificationService>? = null
+
+        @Volatile
         var activeCallIdForPolling: Int = 0
+            set(value) {
+                val changed = field != value
+                field = value
+                if (changed) {
+                    instanceRef?.get()?.restartPollForCallChange()
+                }
+            }
 
         @Volatile
         var isServiceRunning: Boolean = false
@@ -170,9 +189,16 @@ class NotificationService : Service() {
     override fun onCreate() {
         super.onCreate()
         isServiceRunning = true
+        instanceRef = WeakReference(this)
         IdentityKeyManager.init(applicationContext)
         X3dhHelper.init(applicationContext)
         SenderKeyHelper.init(applicationContext)
+        serviceScope.launch {
+            try {
+                PendingMessageManager.init(applicationContext)
+            } catch (_: Exception) {
+            }
+        }
         cachedDeviceId = DeviceUtils.getDeviceId(applicationContext)
         createNotificationChannels()
 
@@ -244,10 +270,24 @@ class NotificationService : Service() {
             capabilities.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) ||
                 !capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)
             )
-        if (!wasConnected && hasInternet) {
+        val hadValidated = this.hasValidatedNetwork
+        val isValidatedNow = capabilities != null &&
+            capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+        this.hasValidatedNetwork = isValidatedNow
+
+        if ((!wasConnected && hasInternet) || (!hadValidated && isValidatedNow)) {
             consecutiveErrors = 0
             cancelIdlePollAlarm()
             wakeupSignal.trySend(Unit)
+            // Drena subito a eventi eventuali messaggi/allegati messi in coda mentre si era offline
+            if (PendingMessageManager.hasUnsentMessages()) {
+                PendingMessageManager.flushFromBackground(applicationContext) { sentAny ->
+                    if (sentAny) {
+                        LocalBroadcastManager.getInstance(this@NotificationService)
+                            .sendBroadcast(Intent(ACTION_NEW_MESSAGE_RECEIVED))
+                    }
+                }
+            }
         } else if (!hasInternet) {
             cancelIdlePollAlarm()
         }
@@ -333,6 +373,14 @@ class NotificationService : Service() {
                 .setContentText(callUsername ?: getString(R.string.unknown_user))
                 .setSmallIcon(R.drawable.ic_call)
                 .setPriority(NotificationCompat.PRIORITY_LOW)
+                .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
+                .setPublicVersion(
+                    NotificationCompat.Builder(this, ONGOING_CALL_CHANNEL_ID)
+                        .setSmallIcon(R.drawable.ic_call)
+                        .setContentTitle(getString(R.string.notif_ongoing_call_title))
+                        .setContentText(getString(R.string.app_name))
+                        .build()
+                )
                 .setOngoing(true)
                 .setContentIntent(pendingIntent)
                 .setUsesChronometer(true)
@@ -437,12 +485,14 @@ class NotificationService : Service() {
         val prefs = SecurePrefs.get(this)
         cachedLastTimestamp = prefs.getString(LAST_TIMESTAMP_KEY, DEFAULT_TIMESTAMP) ?: DEFAULT_TIMESTAMP
         cachedLastMessageId = prefs.getInt(LAST_MESSAGE_ID_KEY, 0)
+        cachedLastDistId = if (userId > 0) E2eeSessionOrchestrator.getLastDistId(this, userId) else 0L
         cursorsLoaded = true
     }
 
     private fun startLongPollingLoop(): Job {
         return serviceScope.launch {
             Log.i(TAG, "Polling loop avviato per utente $userId")
+            PendingMessageManager.init(applicationContext)
             loadCachedPollCursorsIfNeeded()
             while (isActive) {
                 if (!isNetworkConnected) {
@@ -451,6 +501,10 @@ class NotificationService : Service() {
                     Log.d(TAG, "Rete assente: polling sospeso fino al ripristino della connettività.")
                     wakeupSignal.receive()
                     continue
+                }
+
+                if (PendingMessageManager.hasUnsentMessages() && !PendingMessageManager.isActivelySending()) {
+                    PendingMessageManager.flushFromBackground(applicationContext)
                 }
 
                 // Rilascia eventuale breve wakeLock di dispatch prima dell'attesa passiva di 25s sul socket:
@@ -470,6 +524,10 @@ class NotificationService : Service() {
                 if (outcome == PollOutcome.STOP_SERVICE) {
                     break
                 }
+                if (outcome == PollOutcome.RESTARTED) {
+                    consecutiveErrors = 0
+                    continue
+                }
 
                 val nowWallMs = System.currentTimeMillis()
                 val nowElapsedMs = SystemClock.elapsedRealtime()
@@ -483,6 +541,9 @@ class NotificationService : Service() {
                     }
                     PollOutcome.ERROR -> {
                         consecutiveErrors = (consecutiveErrors + 1).coerceAtMost(8)
+                    }
+                    PollOutcome.RESTARTED -> {
+                        consecutiveErrors = 0
                     }
                     PollOutcome.STOP_SERVICE -> break
                 }
@@ -573,21 +634,33 @@ class NotificationService : Service() {
         }
     }
 
-    private fun decryptNotificationPayload(msg: NewMessageNotification): String? {
+    private fun decryptNotificationPayload(msg: NewMessageNotification, allowDistSync: Boolean = false): String? {
         val raw = msg.encryptedMessage
         if (raw.startsWith(SenderKeyHelper.SK_PREFIX)) {
             SenderKeyHelper.decryptGroupMessage(raw)?.let { return it }
-            E2eeSessionOrchestrator.syncDistributions(applicationContext, userId, msg.groupId)
-            return SenderKeyHelper.decryptGroupMessage(raw)
+            if (allowDistSync) {
+                E2eeSessionOrchestrator.syncDistributionsDetailed(applicationContext, userId, msg.groupId)
+                return SenderKeyHelper.decryptGroupMessage(raw)
+            }
+            return null
         }
         if (raw.startsWith(DoubleRatchetHelper.DR_PREFIX)) {
             val peerId = if (msg.isPrivateChat) resolvePeerIdForPrivateChat(msg.groupId) else -1
             if (peerId > 0) {
-                E2eeSessionOrchestrator.decryptPairwiseMessage(applicationContext, userId, peerId, raw)?.let { return it }
+                E2eeSessionOrchestrator.decryptPairwiseMessage(
+                    context = applicationContext,
+                    myUserId = userId,
+                    peerUserId = peerId,
+                    drPayload = raw,
+                    messageId = msg.id
+                )?.let { return it }
             }
-            val zkKey = SecurePrefs.get(this).getString("zk_key_${msg.groupId}", null)
-            if (!zkKey.isNullOrBlank()) {
-                DoubleRatchetHelper.decryptMessage(zkKey, raw)?.let { return it }
+            val e2eeVer = SecurePrefs.get(this).getInt("e2ee_version_${msg.groupId}", 1)
+            if (e2eeVer < 2) {
+                val zkKey = SecurePrefs.get(this).getString("zk_key_${msg.groupId}", null)
+                if (!zkKey.isNullOrBlank()) {
+                    DoubleRatchetHelper.decryptMessage(zkKey, raw)?.let { return it }
+                }
             }
             return null
         }
@@ -606,6 +679,25 @@ class NotificationService : Service() {
         return null
     }
 
+    private fun restartPollForCallChange() {
+        val targetCall = inFlightPoll
+        val targetCallId = inFlightPollCallId
+        val newCallId = activeCallIdForPolling
+        if (targetCall != null && targetCallId != newCallId) {
+            serviceScope.launch(Dispatchers.IO) {
+                try {
+                    if (inFlightPoll === targetCall && inFlightPollCallId != activeCallIdForPolling) {
+                        targetCall.cancel()
+                    }
+                } catch (e: Exception) {
+                    Log.w(TAG, "Errore annullamento poll obsoleto: ${e.message}")
+                }
+            }
+        }
+        cancelIdlePollAlarm()
+        wakeupSignal.trySend(Unit)
+    }
+
     private suspend fun performUnifiedPoll(): PollOutcome {
         loadCachedPollCursorsIfNeeded()
         val lastCheckTimestamp = cachedLastTimestamp
@@ -613,15 +705,28 @@ class NotificationService : Service() {
         val callId = activeCallIdForPolling
         val deviceId = cachedDeviceId.ifEmpty { DeviceUtils.getDeviceId(this).also { cachedDeviceId = it } }
 
+        val call = ApiClient.instance.unifiedPoll(
+            userId = userId,
+            lastTimestamp = lastCheckTimestamp,
+            activeCallId = if (callId > 0) callId else null,
+            deviceId = deviceId,
+            lastMessageId = lastMsgId,
+            lastDistId = cachedLastDistId
+        )
+        inFlightPollCallId = callId
+        inFlightPoll = call
+        if (activeCallIdForPolling != callId) {
+            if (inFlightPoll === call) {
+                inFlightPoll = null
+                inFlightPollCallId = 0
+            }
+            call.cancel()
+            return PollOutcome.RESTARTED
+        }
+
         try {
             val response = withContext(Dispatchers.IO) {
-                ApiClient.instance.unifiedPoll(
-                    userId = userId,
-                    lastTimestamp = lastCheckTimestamp,
-                    activeCallId = if (callId > 0) callId else null,
-                    deviceId = deviceId,
-                    lastMessageId = lastMsgId
-                ).execute()
+                call.execute()
             }
 
             if (response.body()?.status == "banned") {
@@ -640,31 +745,61 @@ class NotificationService : Service() {
             if (response.isSuccessful && response.body()?.status == "success") {
                 val data = response.body()?.data
                 val nowMs = System.currentTimeMillis()
+                val serverLatestDistId = data?.latestDistId ?: 0L
+                val hasNewDistCursor = serverLatestDistId > cachedLastDistId
                 val hasPendingDistHint = data?.hasKeyDistributions == true
                 val hasMessages = !data?.messages.isNullOrEmpty()
                 val hasIncomingCall = data?.incomingCall != null
                 val hasSignals = !data?.signals.isNullOrEmpty()
                 val hasCallEnded = data?.callEnded == true
-                val shouldSyncDist = PollingPowerPolicy.shouldSyncKeyDistributions(
+                val policyWantsDistSync = PollingPowerPolicy.shouldSyncKeyDistributions(
                     hasPendingDistHint = hasPendingDistHint,
                     hasMessages = hasMessages,
                     nowMs = nowMs,
                     lastSyncMs = lastDistSyncTimeMs,
                     isScreenInteractive = isScreenInteractive
                 )
+                val shouldSyncDist = policyWantsDistSync && (hasMessages || hasNewDistCursor || nowMs >= nextAllowedDistSyncMs)
 
                 val hasActionableWork = hasMessages || hasIncomingCall || hasSignals || hasCallEnded || shouldSyncDist
                 if (!hasActionableWork) {
-                    return PollOutcome.EMPTY_TIMEOUT
+                    if (serverLatestDistId > cachedLastDistId) {
+                        cachedLastDistId = serverLatestDistId
+                        E2eeSessionOrchestrator.advanceLastDistId(applicationContext, userId, serverLatestDistId)
+                    }
+                    return if (callId != activeCallIdForPolling) PollOutcome.RESTARTED else PollOutcome.EMPTY_TIMEOUT
                 }
 
                 // Acquisisce un breve WakeLock SOLO per completare in sicurezza decifratura, notifiche o squillo chiamata
                 try {
                     wakeLock?.acquire(8_000L)
+                    var distMadeProgress = false
+                    var ranDistSyncThisBatch = false
 
                     if (shouldSyncDist) {
-                        E2eeSessionOrchestrator.syncDistributions(applicationContext, userId, 0)
+                        ranDistSyncThisBatch = true
+                        val distRes = E2eeSessionOrchestrator.syncDistributionsDetailed(applicationContext, userId, 0)
                         lastDistSyncTimeMs = nowMs
+                        val newestDist = maxOf(cachedLastDistId, distRes.maxSeenDistId, serverLatestDistId)
+                        if (newestDist > cachedLastDistId) {
+                            cachedLastDistId = newestDist
+                            E2eeSessionOrchestrator.advanceLastDistId(applicationContext, userId, newestDist)
+                        }
+                        if (distRes.ackedCount > 0 || distRes.appliedCount > 0) {
+                            distMadeProgress = true
+                            distNoProgressCount = 0
+                            nextAllowedDistSyncMs = 0L
+                        } else if (distRes.deferredCount > 0 || !distRes.ok) {
+                            distNoProgressCount = (distNoProgressCount + 1).coerceAtMost(8)
+                            nextAllowedDistSyncMs = nowMs + PollingPowerPolicy.computeDistBackoffMs(distNoProgressCount)
+                        } else if (hasPendingDistHint && !hasMessages) {
+                            // Server reported hint with no ACKable items -> avoid spinning
+                            distNoProgressCount = (distNoProgressCount + 1).coerceAtMost(8)
+                            nextAllowedDistSyncMs = nowMs + PollingPowerPolicy.computeDistBackoffMs(distNoProgressCount)
+                        }
+                    } else if (serverLatestDistId > cachedLastDistId) {
+                        cachedLastDistId = serverLatestDistId
+                        E2eeSessionOrchestrator.advanceLastDistId(applicationContext, userId, serverLatestDistId)
                     }
 
                     if (data == null) {
@@ -681,20 +816,30 @@ class NotificationService : Service() {
 
                     if (!data.messages.isNullOrEmpty()) {
                         val prefs = SecurePrefs.get(this@NotificationService)
+                        val myUsername = prefs.getString("username", "") ?: ""
                         val remoteKillCode = prefs.getString("remote_kill_code", null)
                         var killSwitchTriggered = false
+                        var retriedSkSyncInBatch = ranDistSyncThisBatch
 
                         data.messages.forEach { msg ->
                             if (killSwitchTriggered) return@forEach
 
                             val decrypted = if (!msg.isViewOnce && (msg.messageType == "text" || msg.encryptedMessage.startsWith(SenderKeyHelper.SK_PREFIX) || msg.encryptedMessage.startsWith(DoubleRatchetHelper.DR_PREFIX))) {
-                                decryptNotificationPayload(msg)
+                                val allowRetrySync = !retriedSkSyncInBatch && msg.encryptedMessage.startsWith(SenderKeyHelper.SK_PREFIX)
+                                val dec = decryptNotificationPayload(msg, allowDistSync = allowRetrySync)
+                                if (allowRetrySync && dec == null) {
+                                    retriedSkSyncInBatch = true
+                                }
+                                dec
                             } else null
 
                             if (!remoteKillCode.isNullOrBlank() && msg.messageType == "text" && !msg.isViewOnce) {
+                                val isSelfMsg = myUsername.isNotBlank() && msg.senderUsername.equals(myUsername, ignoreCase = true)
                                 val suffix = PanicHelper.parseRemoteKillSuffix(
                                     decryptedText = decrypted,
-                                    remoteKillCode = remoteKillCode
+                                    remoteKillCode = remoteKillCode,
+                                    senderUserId = if (isSelfMsg) userId else -1,
+                                    myUserId = userId
                                 )
                                 if (suffix != null) {
                                     killSwitchTriggered = true
@@ -776,7 +921,7 @@ class NotificationService : Service() {
                         updateForegroundState(isCallActive = false)
                     }
 
-                    return if (hasMessages || hasIncomingCall || hasSignals || hasCallEnded || hasPendingDistHint) {
+                    return if (hasMessages || hasIncomingCall || hasSignals || hasCallEnded || distMadeProgress) {
                         PollOutcome.EVENT_RECEIVED
                     } else {
                         PollOutcome.EMPTY_TIMEOUT
@@ -785,10 +930,22 @@ class NotificationService : Service() {
                     releaseNetworkWakeLockSafely()
                 }
             }
+            if (call.isCanceled) {
+                return PollOutcome.RESTARTED
+            }
             return PollOutcome.ERROR
         } catch (e: IOException) {
+            if (call.isCanceled) {
+                Log.d(TAG, "Polling riavviato per cambio stato chiamata ($callId -> $activeCallIdForPolling).")
+                return PollOutcome.RESTARTED
+            }
             Log.w(TAG, "Timeout di rete o nessuna connessione durante il polling.")
             return PollOutcome.ERROR
+        } finally {
+            if (inFlightPoll === call) {
+                inFlightPoll = null
+                inFlightPollCallId = 0
+            }
         }
     }
 
@@ -798,6 +955,9 @@ class NotificationService : Service() {
             Log.w(TAG, "Chiamata ${call.callId} ignorata: Proxy/Tor attivo.")
             return
         }
+
+        // Pre-carica i server ICE in background mentre il telefono squilla e si apre CallActivity
+        MeteredcaManager.preloadIceServers(applicationContext)
 
         val fullScreenIntent = Intent(this, CallActivity::class.java).apply {
             putExtra("CALL_ID", call.callId)
@@ -818,13 +978,21 @@ class NotificationService : Service() {
             this, call.callId + 1000, deleteIntent, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
+        val callPublicVersion = NotificationCompat.Builder(this, CALL_CHANNEL_ID)
+            .setSmallIcon(R.drawable.ic_call)
+            .setContentTitle(getString(R.string.notif_incoming_call_title))
+            .setContentText(getString(R.string.app_name))
+            .setCategory(NotificationCompat.CATEGORY_CALL)
+            .build()
+
         val notificationBuilder = NotificationCompat.Builder(this, CALL_CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_call)
             .setContentTitle(getString(R.string.notif_incoming_call_title))
             .setContentText(call.callerUsername)
             .setPriority(NotificationCompat.PRIORITY_MAX)
             .setCategory(NotificationCompat.CATEGORY_CALL)
-            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+            .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
+            .setPublicVersion(callPublicVersion)
             .setFullScreenIntent(fullScreenPendingIntent, true)
             .setDeleteIntent(deletePendingIntent)
             .setAutoCancel(true)
@@ -944,6 +1112,14 @@ class NotificationService : Service() {
             .setContentText(getString(R.string.notif_mention_text))
             .setPriority(NotificationCompat.PRIORITY_MAX)
             .setCategory(NotificationCompat.CATEGORY_ALARM)
+            .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
+            .setPublicVersion(
+                NotificationCompat.Builder(this, MENTION_CHANNEL_ID)
+                    .setSmallIcon(R.drawable.ic_notification_chat)
+                    .setContentTitle(getString(R.string.app_name))
+                    .setContentText(getString(R.string.notif_new_message_private))
+                    .build()
+            )
             .setOngoing(true)
             .setAutoCancel(true)
             .setContentIntent(stopPendingIntent)
@@ -1046,10 +1222,18 @@ class NotificationService : Service() {
             }
         }
 
+        val msgPublicVersion = NotificationCompat.Builder(this, channelId)
+            .setSmallIcon(R.drawable.ic_notification_chat)
+            .setContentTitle(getString(R.string.app_name))
+            .setContentText(getString(R.string.notif_new_message_private))
+            .build()
+
         val notificationBuilder = NotificationCompat.Builder(this, channelId)
             .setSmallIcon(R.drawable.ic_notification_chat)
             .setContentTitle(contentTitle)
             .setContentText(notificationText)
+            .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
+            .setPublicVersion(msgPublicVersion)
             .setContentIntent(pendingIntent)
             .setDeleteIntent(deletePendingIntent)
             .setAutoCancel(true)
@@ -1082,17 +1266,19 @@ class NotificationService : Service() {
                 enableVibration(true)
                 vibrationPattern = longArrayOf(0, 500, 200, 500)
                 setBypassDnd(true)
-                lockscreenVisibility = NotificationCompat.VISIBILITY_PUBLIC
+                lockscreenVisibility = NotificationCompat.VISIBILITY_PRIVATE
             }
             manager.createNotificationChannel(mentionChannel)
 
             manager.createNotificationChannel(NotificationChannel(CALL_CHANNEL_ID, getString(R.string.channel_incoming_calls), NotificationManager.IMPORTANCE_HIGH).apply {
-                lockscreenVisibility = NotificationCompat.VISIBILITY_PUBLIC
+                lockscreenVisibility = NotificationCompat.VISIBILITY_PRIVATE
                 enableVibration(true)
                 setSound(null, null)
             })
 
-            manager.createNotificationChannel(NotificationChannel(ONGOING_CALL_CHANNEL_ID, getString(R.string.channel_ongoing_call), NotificationManager.IMPORTANCE_LOW))
+            manager.createNotificationChannel(NotificationChannel(ONGOING_CALL_CHANNEL_ID, getString(R.string.channel_ongoing_call), NotificationManager.IMPORTANCE_LOW).apply {
+                lockscreenVisibility = NotificationCompat.VISIBILITY_PRIVATE
+            })
 
             val serviceChannel = NotificationChannel(
                 SERVICE_CHANNEL_ID,
@@ -1100,7 +1286,7 @@ class NotificationService : Service() {
                 NotificationManager.IMPORTANCE_MIN
             ).apply {
                 setShowBadge(false)
-                lockscreenVisibility = NotificationCompat.VISIBILITY_PUBLIC
+                lockscreenVisibility = NotificationCompat.VISIBILITY_PRIVATE
             }
             manager.createNotificationChannel(serviceChannel)
         }
@@ -1108,6 +1294,14 @@ class NotificationService : Service() {
 
     override fun onDestroy() {
         isServiceRunning = false
+        if (instanceRef?.get() === this) {
+            instanceRef = null
+        }
+        try {
+            inFlightPoll?.cancel()
+        } catch (_: Exception) {}
+        inFlightPoll = null
+        inFlightPollCallId = 0
         cancelIdlePollAlarm(releasePendingIntent = true)
         stopForcedSound()
         try {

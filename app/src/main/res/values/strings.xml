@@ -35,7 +35,11 @@
     <string name="beta_leave_positive">Return to Stable</string>
 
     <!-- Network status strings -->
-    <string name="network_status_disconnected">No network. Connect and try again.</string>
+    <string name="network_status_disconnected">Offline mode: queued messages will be sent automatically.</string>
+    <string name="pending_msg_cancel_action">Cancel queued send</string>
+    <string name="pending_msg_cancelled_toast">Queued message cancelled.</string>
+    <string name="chat_pending_prefix">⏳ You: %1$s</string>
+    <string name="chat_sent_sync_prefix">✓ You: %1$s</string>
     <string name="network_status_poor">Weak connection. The app may be slow.</string>
 
     <!-- Permission dialog strings -->
@@ -1088,4 +1092,16 @@
     <string name="update_pill_downloading_fallback_fmt">Downloading update • %1$d%%</string>
     <string name="update_pill_changelog_hint">What\'s new ›</string>
     <string name="update_pill_icon_cd">Update download</string>
+    <string name="e2ee_align_step_checking">Checking and aligning security keys...</string>
+    <string name="e2ee_align_step_renegotiating">Renegotiating E2EE session...</string>
+    <string name="e2ee_align_step_sender_key">Redistributing group Sender Key...</string>
+    <string name="e2ee_align_step_requesting_peer">Requesting fresh keys from contact...</string>
+    <string name="e2ee_align_done_ok">Security keys aligned.</string>
+    <string name="e2ee_align_recovery_requested">Realignment requested. New messages will sync automatically as soon as the contact comes online.</string>
+    <string name="e2ee_decrypt_recovery_banner">⚠️ Some messages cannot be decrypted. Tap here to realign keys.</string>
+    <string name="e2ee_server_mismatch_banner">⚠️ This device\'s keys do not match the server. Tap here to realign.</string>
+    <string name="e2ee_server_mismatch_title">Device key mismatch</string>
+    <string name="e2ee_server_mismatch_msg">The encryption identity stored on the server is different from this device (for example after reinstalling or logging in from another device/Web).\n\nDo you want to publish this device\'s keys to the server and renegotiate your chats?</string>
+    <string name="e2ee_server_mismatch_use_this_device">Use this device\'s keys</string>
+    <string name="e2ee_server_mismatch_resolved">Server updated with this device\'s keys and chat realignment started.</string>
 </resources>

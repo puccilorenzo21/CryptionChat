@@ -66,6 +66,8 @@ class AutoUpdateManager private constructor(context: Context) {
 
         const val UPDATE_FILE_NAME = "cryptionchat_update.apk"
         const val UPDATE_TMP_FILE_NAME = "update_downloading.tmp"
+        const val UPDATES_SUBDIR = "updates"
+        private const val MAX_APK_BYTES = 250L * 1024L * 1024L
 
         const val NOTIFICATION_CHANNEL_ID = "auto_update_download_channel"
         const val NOTIFICATION_ID_UPDATE_DOWNLOAD = 4040
@@ -75,6 +77,7 @@ class AutoUpdateManager private constructor(context: Context) {
         const val PREF_DOWNLOADED_APK_VC = "downloaded_apk_version_code"
         const val PREF_DOWNLOADED_APK_VN = "downloaded_apk_version_name"
         const val PREF_DOWNLOADED_APK_UPDATE_ID = "downloaded_apk_update_id"
+        const val PREF_DOWNLOADED_APK_EXPECTED_SHA256 = "downloaded_apk_expected_sha256"
         const val PREF_DOWNLOADED_APK_IS_BETA = "downloaded_apk_is_beta"
         const val PREF_DOWNLOADED_APK_IS_MANDATORY = "downloaded_apk_is_mandatory"
         const val PREF_DOWNLOADED_APK_CHANGELOG = "downloaded_apk_changelog"
@@ -92,6 +95,68 @@ class AutoUpdateManager private constructor(context: Context) {
             return instance ?: synchronized(this) {
                 instance ?: AutoUpdateManager(context.applicationContext).also { instance = it }
             }
+        }
+
+        internal fun isAllowedUpdateUrl(rawUrl: String?): Boolean {
+            return ApiClient.isBackendOriginUrl(rawUrl)
+        }
+
+        internal fun computeFileSha256Hex(file: File): String {
+            val md = java.security.MessageDigest.getInstance("SHA-256")
+            java.io.FileInputStream(file).use { fis ->
+                val buf = ByteArray(64 * 1024)
+                var read: Int
+                while (fis.read(buf).also { read = it } != -1) {
+                    md.update(buf, 0, read)
+                }
+            }
+            return md.digest().joinToString("") { "%02x".format(it) }
+        }
+
+        internal fun matchesExpectedSha256(file: File, expectedHex: String?): Boolean {
+            val cleanExpected = expectedHex?.trim()?.lowercase(Locale.ROOT).orEmpty()
+            if (cleanExpected.isEmpty()) return true
+            if (!cleanExpected.matches(Regex("^[0-9a-f]{64}$"))) return false
+            val actualHex = computeFileSha256Hex(file).lowercase(Locale.ROOT)
+            return java.security.MessageDigest.isEqual(
+                actualHex.toByteArray(Charsets.US_ASCII),
+                cleanExpected.toByteArray(Charsets.US_ASCII)
+            )
+        }
+
+        internal fun extractExpectedSha256ForAbi(rawJson: String?, abi: String?): String? {
+            if (rawJson.isNullOrBlank()) return null
+            return try {
+                val obj = com.google.gson.JsonParser.parseString(rawJson).asJsonObject
+                val candidates = mutableListOf<String>()
+                if (!abi.isNullOrBlank()) {
+                    val normalizedAbi = abi.replace('-', '_')
+                    candidates.add("expectedSha256_$abi")
+                    candidates.add("expectedSha256_$normalizedAbi")
+                    candidates.add("sha256_$abi")
+                    candidates.add("sha256_$normalizedAbi")
+                }
+                candidates.add("expectedSha256")
+                candidates.add("sha256")
+                candidates.firstNotNullOfOrNull { key ->
+                    val el = obj.get(key)
+                    if (el != null && el.isJsonPrimitive) {
+                        el.asString.trim().takeIf { it.matches(Regex("^[0-9a-fA-F]{64}$")) }
+                    } else null
+                }
+            } catch (_: Exception) {
+                null
+            }
+        }
+
+        internal fun formatChangelogForHtml(rawText: String): String {
+            val escaped = ChangelogHtmlFormatter.escapeHtml(rawText)
+            return escaped
+                .replace(Regex("(?m)^([^•\n].*?)$"), "<h4><b>$1</b></h4>")
+                .replace(Regex("(?m)^•\\s?(.*)"), "<li>$1</li>")
+                .replace(Regex("(<li>.*?</li>)"), "<ul>$1</ul>")
+                .replace("</ul>\n<ul>", "")
+                .replace("\n", "<br/>")
         }
 
         fun getAppVersionCode(context: Context): Long {
@@ -166,9 +231,9 @@ class AutoUpdateManager private constructor(context: Context) {
             0L
         }
     }
-    private val cachedDownloadDir: File? by lazy {
-        val dir = appContext.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS)
-        if (dir != null && !dir.exists()) {
+    private val cachedDownloadDir: File by lazy {
+        val dir = File(appContext.filesDir, UPDATES_SUBDIR)
+        if (!dir.exists()) {
             dir.mkdirs()
         }
         dir
@@ -191,9 +256,9 @@ class AutoUpdateManager private constructor(context: Context) {
         }
     }
 
-    fun getDownloadDir(): File? {
-        val dir = cachedDownloadDir ?: appContext.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS)
-        if (dir != null && !dir.exists()) {
+    fun getDownloadDir(): File {
+        val dir = cachedDownloadDir
+        if (!dir.exists()) {
             dir.mkdirs()
         }
         return dir
@@ -498,6 +563,7 @@ class AutoUpdateManager private constructor(context: Context) {
         editor.remove(PREF_DOWNLOADED_APK_VC)
             .remove(PREF_DOWNLOADED_APK_VN)
             .remove(PREF_DOWNLOADED_APK_UPDATE_ID)
+            .remove(PREF_DOWNLOADED_APK_EXPECTED_SHA256)
             .remove(PREF_DOWNLOADED_APK_IS_BETA)
             .remove(PREF_DOWNLOADED_APK_IS_MANDATORY)
             .remove(PREF_DOWNLOADED_APK_CHANGELOG)
@@ -652,7 +718,8 @@ class AutoUpdateManager private constructor(context: Context) {
 
             val prefix = activity.getString(R.string.update_mandatory_ready_prefix)
             val rawNotes = if (changelog.isNotBlank()) "$prefix$changelog" else prefix
-            changelogText.text = Html.fromHtml(formatChangelogForHtml(rawNotes), Html.FROM_HTML_MODE_COMPACT)
+            changelogText.text = android.text.Html.fromHtml(formatChangelogForHtml(rawNotes), android.text.Html.FROM_HTML_MODE_COMPACT)
+            changelogText.text = ChangelogHtmlFormatter.sanitizeSpannedLinks(changelogText.text as android.text.Spanned)
 
             btnPositive.text = activity.getString(R.string.update_install_now_btn)
             btnNegative.visibility = View.GONE
@@ -739,7 +806,14 @@ class AutoUpdateManager private constructor(context: Context) {
     }
 
     fun launchSystemPackageInstaller(activity: Activity, apkFile: File) {
-        if (!verifyApkSignature(activity, apkFile)) {
+        val actualApkVC = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            getCachedPackageArchiveInfo(apkFile)?.longVersionCode ?: 0L
+        } else {
+            @Suppress("DEPRECATION")
+            getCachedPackageArchiveInfo(apkFile)?.versionCode?.toLong() ?: 0L
+        }
+        val expectedSha = getPrefs().getString(PREF_DOWNLOADED_APK_EXPECTED_SHA256, null)
+        if (actualApkVC < cachedInstalledVersionCode || !matchesExpectedSha256(apkFile, expectedSha) || !verifyApkSignature(activity, apkFile)) {
             PanicHelper.secureDelete(apkFile)
             clearDownloadedMetadata(syncLastSeenId = false)
             cancelDownloadNotification()
@@ -909,11 +983,6 @@ class AutoUpdateManager private constructor(context: Context) {
                     remoteBetaId = betaInfo.updateId
                 )
 
-                Log.i(
-                    TAG,
-                    "Check BETA: installed=$installedVC/$installedVN, remote=${betaInfo.versionCode}/${betaInfo.versionName}, updateId=${betaInfo.updateId}, lastSeen=$lastSeenBetaId, available=$isUpdateAvailable"
-                )
-
                 val isMandatory = AutoUpdateEvaluator.isMandatoryUpdate(
                     betaInfo.isForced ?: false,
                     (betaInfo.minimumVersionCode ?: 0).toLong(),
@@ -936,16 +1005,20 @@ class AutoUpdateManager private constructor(context: Context) {
                     if (isInteractive) {
                         showToastOnUi(appContext.getString(R.string.update_bg_download_started_beta))
                     }
-                    downloadApkSilently(
-                        url = downloadUrl,
-                        remoteVC = betaInfo.versionCode.toLong(),
-                        remoteVN = betaInfo.versionName.orEmpty(),
-                        remoteChangelog = betaInfo.changelog,
-                        remoteUpdateId = betaInfo.updateId,
-                        isBeta = true,
-                        isMandatory = isMandatory,
-                        isInteractive = isInteractive
-                    )
+                    Thread {
+                        val expectedSha256 = fetchExpectedSha256("beta_update.json")
+                        downloadApkSilently(
+                            url = downloadUrl,
+                            remoteVC = betaInfo.versionCode.toLong(),
+                            remoteVN = betaInfo.versionName.orEmpty(),
+                            remoteChangelog = betaInfo.changelog,
+                            remoteUpdateId = betaInfo.updateId,
+                            expectedSha256 = expectedSha256,
+                            isBeta = true,
+                            isMandatory = isMandatory,
+                            isInteractive = isInteractive
+                        )
+                    }.start()
                 } else {
                     // Come in precedenza: se non c'è una beta più recente, verifica se è uscita una stabile superiore
                     checkStableChannelInBackground(isInteractive, isBetaChannelFallback = true)
@@ -989,11 +1062,6 @@ class AutoUpdateManager private constructor(context: Context) {
                     isBetaChannel = isBetaChannelFallback
                 )
 
-                Log.i(
-                    TAG,
-                    "Check STABLE (fallback=$isBetaChannelFallback): installed=$installedVC/$installedVN, remote=${updateInfo.versionCode}/${updateInfo.versionName}, available=$isUpdateAvailable"
-                )
-
                 val isMandatory = AutoUpdateEvaluator.isMandatoryUpdate(
                     updateInfo.isForced,
                     updateInfo.minimumVersionCode.toLong(),
@@ -1012,16 +1080,20 @@ class AutoUpdateManager private constructor(context: Context) {
                     if (isInteractive) {
                         showToastOnUi(appContext.getString(R.string.update_bg_download_started))
                     }
-                    downloadApkSilently(
-                        url = downloadUrl,
-                        remoteVC = updateInfo.versionCode.toLong(),
-                        remoteVN = updateInfo.versionName.orEmpty(),
-                        remoteChangelog = updateInfo.changelog,
-                        remoteUpdateId = 0L,
-                        isBeta = false,
-                        isMandatory = isMandatory,
-                        isInteractive = isInteractive
-                    )
+                    Thread {
+                        val expectedSha256 = fetchExpectedSha256("update.json")
+                        downloadApkSilently(
+                            url = downloadUrl,
+                            remoteVC = updateInfo.versionCode.toLong(),
+                            remoteVN = updateInfo.versionName.orEmpty(),
+                            remoteChangelog = updateInfo.changelog,
+                            remoteUpdateId = 0L,
+                            expectedSha256 = expectedSha256,
+                            isBeta = false,
+                            isMandatory = isMandatory,
+                            isInteractive = isInteractive
+                        )
+                    }.start()
                 } else if (isInteractive) {
                     showToastOnUi(appContext.getString(R.string.update_already_up_to_date))
                 }
@@ -1045,16 +1117,31 @@ class AutoUpdateManager private constructor(context: Context) {
         }, 5000L)
     }
 
+    private fun fetchExpectedSha256(manifestFile: String): String? {
+        return try {
+            val url = "${ApiClient.BASE_URL}$manifestFile?t=${System.currentTimeMillis()}"
+            val raw = ApiClient.fetchUrlAsString(url)
+            extractExpectedSha256ForAbi(raw, getDeviceArchitecture())
+        } catch (_: Exception) {
+            null
+        }
+    }
+
     private fun downloadApkSilently(
         url: String,
         remoteVC: Long,
         remoteVN: String,
         remoteChangelog: String,
         remoteUpdateId: Long,
+        expectedSha256: String?,
         isBeta: Boolean,
         isMandatory: Boolean,
         isInteractive: Boolean
     ) {
+        if (!isAllowedUpdateUrl(url)) {
+            Log.e(TAG, "URL aggiornamento non autorizzato.")
+            return
+        }
         if (!isDownloading.compareAndSet(false, true)) return
         hasPendingLocalApkFiles = true
         lastCleanupCheckMs = 0L
@@ -1076,8 +1163,14 @@ class AutoUpdateManager private constructor(context: Context) {
         var existingBytes = 0L
         val prevDownloadedVN = prefs.getString(PREF_DOWNLOADED_APK_VN, "").orEmpty()
         val prevDownloadedVC = prefs.getLong(PREF_DOWNLOADED_APK_VC, 0L)
+        val prevDownloadedUpdateId = prefs.getLong(PREF_DOWNLOADED_APK_UPDATE_ID, 0L)
+        val prevExpectedSha = prefs.getString(PREF_DOWNLOADED_APK_EXPECTED_SHA256, null)
         if (tmpFile.exists()) {
-            if (currentUpdateVersionName == prevDownloadedVN && remoteVC == prevDownloadedVC) {
+            val canResume = currentUpdateVersionName == prevDownloadedVN &&
+                remoteVC == prevDownloadedVC &&
+                remoteUpdateId == prevDownloadedUpdateId &&
+                expectedSha256.orEmpty() == prevExpectedSha.orEmpty()
+            if (canResume) {
                 existingBytes = tmpFile.length()
             } else {
                 tmpFile.delete()
@@ -1087,6 +1180,8 @@ class AutoUpdateManager private constructor(context: Context) {
         prefs.edit()
             .putLong(PREF_DOWNLOADED_APK_VC, remoteVC)
             .putString(PREF_DOWNLOADED_APK_VN, currentUpdateVersionName)
+            .putLong(PREF_DOWNLOADED_APK_UPDATE_ID, remoteUpdateId)
+            .putString(PREF_DOWNLOADED_APK_EXPECTED_SHA256, expectedSha256.orEmpty())
             .putString(PREF_DOWNLOADED_APK_CHANGELOG, currentUpdateChangelog)
             .putBoolean(PREF_DOWNLOADED_APK_IS_BETA, isBeta)
             .putBoolean(PREF_DOWNLOADED_APK_IS_MANDATORY, isMandatory)
@@ -1183,8 +1278,9 @@ class AutoUpdateManager private constructor(context: Context) {
 
                                     while (inputStream.read(buffer).also { read = it } != -1) {
                                         if (call.isCanceled()) throw IOException("Download cancelled")
-                                        outputStream.write(buffer, 0, read)
                                         totalRead += read
+                                        if (totalRead > MAX_APK_BYTES) throw IOException("APK size limit exceeded")
+                                        outputStream.write(buffer, 0, read)
                                         bytesSinceLastSpeed += read
 
                                         val now = System.currentTimeMillis()
@@ -1278,8 +1374,26 @@ class AutoUpdateManager private constructor(context: Context) {
                             return
                         }
 
-                        if (!verifyApkSignature(appContext, tmpFile)) {
-                            Log.e(TAG, "Verifica firma APK fallita dopo download in background. Eliminazione sicura.")
+                        val actualApkVC = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                            archiveInfo.longVersionCode
+                        } else {
+                            @Suppress("DEPRECATION")
+                            archiveInfo.versionCode.toLong()
+                        }
+                        if (actualApkVC < cachedInstalledVersionCode) {
+                            Log.e(TAG, "Tentativo di downgrade APK bloccato ($actualApkVC < $cachedInstalledVersionCode).")
+                            PanicHelper.secureDelete(tmpFile)
+                            isDownloading.set(false)
+                            currentIsIndeterminate = false
+                            currentProgressPercent = -1
+                            currentStatusLabel = ""
+                            cancelDownloadNotification()
+                            notifyProgressListeners()
+                            return
+                        }
+
+                        if (!matchesExpectedSha256(tmpFile, expectedSha256)) {
+                            Log.e(TAG, "Checksum SHA-256 dell'APK scaricato non corrispondente.")
                             PanicHelper.secureDelete(tmpFile)
                             isDownloading.set(false)
                             currentIsIndeterminate = false
@@ -1293,11 +1407,19 @@ class AutoUpdateManager private constructor(context: Context) {
                             return
                         }
 
-                        val actualApkVC = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-                            archiveInfo.longVersionCode
-                        } else {
-                            @Suppress("DEPRECATION")
-                            archiveInfo.versionCode.toLong()
+                        if (!verifyApkSignature(appContext, tmpFile)) {
+                            Log.e(TAG, "Verifica firma APK fallita dopo download in background. Eliminazione sicura.")
+                            PanicHelper.secureDelete(tmpFile)
+                            isDownloading.set(false)
+                            currentIsIndeterminate = false
+                            currentProgressPercent = -1
+                            currentStatusLabel = ""
+                            cancelDownloadNotification()
+                            notifyProgressListeners()
+                            if (isInteractive) {
+                                showToastOnUi(appContext.getString(R.string.update_sig_error_toast))
+                            }
+                            return
                         }
                         val actualApkVN = archiveInfo.versionName ?: remoteVN
 
@@ -1489,7 +1611,8 @@ class AutoUpdateManager private constructor(context: Context) {
                 if (signingInfo.hasMultipleSigners()) {
                     signingInfo.apkContentsSigners.map { it.toByteArray() }
                 } else {
-                    signingInfo.signingCertificateHistory.map { it.toByteArray() }
+                    // Confronta solo il firmatario attivo piu' recente (non vecchie chiavi ruotate/compromesse)
+                    listOfNotNull(signingInfo.signingCertificateHistory.lastOrNull()?.toByteArray())
                 }
             } else {
                 @Suppress("DEPRECATION")
@@ -1506,7 +1629,7 @@ class AutoUpdateManager private constructor(context: Context) {
                 if (signingInfo.hasMultipleSigners()) {
                     signingInfo.apkContentsSigners.map { it.toByteArray() }
                 } else {
-                    signingInfo.signingCertificateHistory.map { it.toByteArray() }
+                    listOfNotNull(signingInfo.signingCertificateHistory.lastOrNull()?.toByteArray())
                 }
             } else {
                 @Suppress("DEPRECATION")
@@ -1561,15 +1684,6 @@ class AutoUpdateManager private constructor(context: Context) {
     private fun cleanVersion(vn: String?): String {
         val t = vn?.trim().orEmpty()
         return if (t.startsWith("v", ignoreCase = true)) t.substring(1) else t
-    }
-
-    private fun formatChangelogForHtml(rawText: String): String {
-        return rawText
-            .replace(Regex("(?m)^([^•\n].*?)$"), "<h4><b>$1</b></h4>")
-            .replace(Regex("(?m)^•\\s?(.*)"), "<li>$1</li>")
-            .replace(Regex("(<li>.*?</li>)"), "<ul>$1</ul>")
-            .replace("</ul>\n<ul>", "")
-            .replace("\n", "<br/>")
     }
 
     private fun getInstalledVersionName(): String {

@@ -83,10 +83,76 @@
 -keep class androidx.security.crypto.** { *; }
 
 # ##############################################################################
-# ## 5. MODELLI DATI DELL'APP
+# ## 5. MODELLI DATI DELL'APP E SICUREZZA RELEASE
 # ##############################################################################
--keep class com.lollo1344.cryptionchat.** { *; }
 -keep public interface com.lollo1344.cryptionchat.ApiService { *; }
+-keep class com.lollo1344.cryptionchat.WhisperLib { *; }
+-keep class com.lollo1344.cryptionchat.SecureGlideModule { *; }
+-keep class com.lollo1344.cryptionchat.AppDatabase { *; }
+-keep class com.lollo1344.cryptionchat.*Entity { *; }
+-keep class com.lollo1344.cryptionchat.*Dao { *; }
+-keep class com.lollo1344.cryptionchat.*Dao_Impl { *; }
+-keep class * extends android.app.Activity
+-keep class * extends android.app.Service
+-keep class * extends android.content.BroadcastReceiver
+-keep class * extends android.app.Application
+-keep class * extends android.content.ContentProvider
+
+# Keep Gson-serialized model fields (without disabling obfuscation of helper/security classes)
+-keep class com.lollo1344.cryptionchat.DataModelsKt { *; }
+-keep class com.lollo1344.cryptionchat.FileMetadata { *; }
+-keep class com.lollo1344.cryptionchat.PendingMessage { *; }
+-keep class com.lollo1344.cryptionchat.*Response { *; }
+-keep class com.lollo1344.cryptionchat.*Data { *; }
+-keep class com.lollo1344.cryptionchat.*Payload { *; }
+-keep class com.lollo1344.cryptionchat.*Notice { *; }
+-keep class com.lollo1344.cryptionchat.*State { *; }
+-keep class com.lollo1344.cryptionchat.*Header { *; }
+-keep class com.lollo1344.cryptionchat.*Record { *; }
+-keep class com.lollo1344.cryptionchat.*Wrapper { *; }
+-keep class com.lollo1344.cryptionchat.*Item { *; }
+-keep class com.lollo1344.cryptionchat.*Info { *; }
+-keep class com.lollo1344.cryptionchat.*Meta { *; }
+-keep class com.lollo1344.cryptionchat.Message { *; }
+-keep class com.lollo1344.cryptionchat.Group { *; }
+-keep class com.lollo1344.cryptionchat.GroupMember { *; }
+-keep class com.lollo1344.cryptionchat.User { *; }
+-keep class com.lollo1344.cryptionchat.SearchUser { *; }
+-keep class com.lollo1344.cryptionchat.IncomingCall { *; }
+-keep class com.lollo1344.cryptionchat.ReadReceipt { *; }
+-keep class com.lollo1344.cryptionchat.Reaction { *; }
+-keep class com.lollo1344.cryptionchat.NewMessageNotification { *; }
+-keep class com.lollo1344.cryptionchat.IncomingCallDetails { *; }
+-keep class com.lollo1344.cryptionchat.PredefinedImage { *; }
+-keep class com.lollo1344.cryptionchat.KeyDistributionItem { *; }
+-keep class com.lollo1344.cryptionchat.PeerIdentityKeyData { *; }
+-keep class com.lollo1344.cryptionchat.PreKeyBundleData { *; }
+-keep class com.lollo1344.cryptionchat.PreKeyCountData { *; }
+-keep class com.lollo1344.cryptionchat.OneTimePreKey { *; }
+-keep class com.lollo1344.cryptionchat.LocalIdentityKeys { *; }
+-keep class com.lollo1344.cryptionchat.SignedPreKeyRecord { *; }
+-keep class com.lollo1344.cryptionchat.SpkHistoryWrapper { *; }
+-keep class com.lollo1344.cryptionchat.OpkStoreWrapper { *; }
+-keep class com.lollo1344.cryptionchat.RatchetSessionState { *; }
+-keep class com.lollo1344.cryptionchat.RatchetHeader { *; }
+-keep class com.lollo1344.cryptionchat.SenderKeyState { *; }
+-keep class com.lollo1344.cryptionchat.X3dhInitHeader { *; }
+-keep class com.lollo1344.cryptionchat.X3dhPreKeyBundle { *; }
+-keep class com.lollo1344.cryptionchat.CachedGroupMeta { *; }
+-keep class com.lollo1344.cryptionchat.CachedChatMeta { *; }
+-keep class com.lollo1344.cryptionchat.*Helper$* { <fields>; <init>(...); }
+-keep class com.lollo1344.cryptionchat.E2eeSessionOrchestrator$* { <fields>; <init>(...); }
+-keep class com.lollo1344.cryptionchat.IdentityKeyManager$* { <fields>; <init>(...); }
+-keep class com.lollo1344.cryptionchat.LocalChatMetaCache$* { <fields>; <init>(...); }
+-keep class com.lollo1344.cryptionchat.LocalGroupCache$* { <fields>; <init>(...); }
+-keep class com.lollo1344.cryptionchat.PendingMessageManager$* { <fields>; <init>(...); }
+
+# Strip verbose/debug/info logs from release builds
+-assumenosideeffects class android.util.Log {
+    public static int v(...);
+    public static int d(...);
+    public static int i(...);
+}
 
 # --- VOSK & JNA RULES ---
 -keep class com.sun.jna.** { *; }

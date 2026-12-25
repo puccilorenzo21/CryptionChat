@@ -20,7 +20,7 @@ android {
     compileSdk = 37
 
     lint {
-        checkReleaseBuilds = false
+        checkReleaseBuilds = true
         abortOnError = false
     }
 
@@ -39,8 +39,8 @@ android {
         applicationId = "com.lollo1344.cryptionchat"
         minSdk = 29
         targetSdk = 34
-        versionCode = 78
-        versionName = "78.8 (beta)"
+        versionCode = 79
+        versionName = "79.4 (beta)"
         multiDexEnabled = true
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"

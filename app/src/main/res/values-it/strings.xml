@@ -35,7 +35,11 @@
     <string name="beta_leave_positive">Torna alla Stabile</string>
 
     <!-- Stringhe per lo stato della rete -->
-    <string name="network_status_disconnected">Rete assente. Connettiti e riprova.</string>
+    <string name="network_status_disconnected">Modalità offline: i messaggi in coda verranno inviati appena torna la rete.</string>
+    <string name="pending_msg_cancel_action">Annulla invio in coda</string>
+    <string name="pending_msg_cancelled_toast">Messaggio rimosso dalla coda.</string>
+    <string name="chat_pending_prefix">⏳ Tu: %1$s</string>
+    <string name="chat_sent_sync_prefix">✓ Tu: %1$s</string>
     <string name="network_status_poor">Connessione debole. L\'app potrebbe essere lenta.</string>
 
     <!-- Stringhe per i dialoghi dei permessi -->
@@ -1088,4 +1092,16 @@
     <string name="update_pill_downloading_fallback_fmt">Download aggiornamento • %1$d%%</string>
     <string name="update_pill_changelog_hint">Novità ›</string>
     <string name="update_pill_icon_cd">Download aggiornamento</string>
+    <string name="e2ee_align_step_checking">Verifica e riallineamento chiavi di sicurezza...</string>
+    <string name="e2ee_align_step_renegotiating">Rinegoziazione sessione E2EE in corso...</string>
+    <string name="e2ee_align_step_sender_key">Ridistribuzione Sender Key del gruppo...</string>
+    <string name="e2ee_align_step_requesting_peer">Richiesta nuove chiavi al contatto...</string>
+    <string name="e2ee_align_done_ok">Chiavi di sicurezza riallineate correttamente.</string>
+    <string name="e2ee_align_recovery_requested">Riallineamento richiesto. I messaggi si sbloccheranno appena il contatto torna online.</string>
+    <string name="e2ee_decrypt_recovery_banner">⚠️ Alcuni messaggi non sono decifrabili. Tocca qui per riallineare le chiavi.</string>
+    <string name="e2ee_server_mismatch_banner">⚠️ Le chiavi di questo dispositivo non corrispondono al server. Tocca qui per riallineare.</string>
+    <string name="e2ee_server_mismatch_title">Disallineamento chiavi dispositivo</string>
+    <string name="e2ee_server_mismatch_msg">L\'identità crittografica presente sul server è diversa da quella di questo dispositivo (ad esempio dopo una reinstallazione o un accesso da un altro dispositivo/Web).\n\nVuoi pubblicare le chiavi di questo dispositivo sul server e rinegoziare le chat?</string>
+    <string name="e2ee_server_mismatch_use_this_device">Usa chiavi di questo dispositivo</string>
+    <string name="e2ee_server_mismatch_resolved">Server aggiornato con le chiavi di questo dispositivo e riallineamento chat avviato.</string>
 </resources>

@@ -1,0 +1,135 @@
+/* CryptionChat Web — Design Tokens & Glassmorphism Variables */
+:root {
+  /* Typography */
+  --font-sans: 'Inter', system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif;
+  --font-mono: 'JetBrains Mono', ui-monospace, 'Cascadia Code', 'Fira Code', Consolas, monospace;
+
+  /* Font Scale */
+  --text-xs: 0.6875rem;   /* 11px */
+  --text-sm: 0.75rem;     /* 12px */
+  --text-base: 0.875rem;  /* 14px */
+  --text-md: 0.9375rem;   /* 15px */
+  --text-lg: 1rem;        /* 16px */
+  --text-xl: 1.25rem;     /* 20px */
+  --text-2xl: 1.5rem;     /* 24px */
+  --text-3xl: 1.75rem;    /* 28px */
+
+  /* Radii (matching SPEC-UI.md §3.3) */
+  --radius-xs: 6px;
+  --radius-sm: 10px;
+  --radius-md: 12px;
+  --radius-card: 16px;
+  --radius-section: 20px;
+  --radius-footer: 24px;
+  --radius-bubble: 22px;
+  --radius-bubble-tail: 7px;
+  --radius-sheet: 28px;
+  --radius-pill: 9999px;
+
+  /* Spacing */
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-5: 20px;
+  --space-6: 24px;
+  --space-8: 32px;
+
+  /* Layout dimensions */
+  --sidebar-width: 360px;
+  --sidebar-width-tablet: 300px;
+  --drawer-width: 356px;
+  --topbar-height: 60px;
+  --bottom-nav-height: 68px;
+
+  /* Glassmorphism defaults (SPEC-UI.md §3.4 — live updated via JS from AppSettings.glass) */
+  --cc-bg-blur: 0px;
+  --cc-bg-opacity: 0.6;
+  --cc-home-card-alpha: 0.30;
+  --cc-navbar-alpha: 0.20;
+  --cc-input-alpha: 0.20;
+  --cc-toolbar-alpha: 0.0;
+  --cc-bubble-alpha: 0.85;
+  --cc-border-reflection-alpha: 0.18;
+  --cc-border-width: 0px;
+  --cc-surface-blur: 14px;
+
+  /* Functional constants */
+  --cc-read-yellow: #FFC107;
+  --cc-online-green: #4CAF50;
+  --cc-fab-blue: #4285F4;
+  --cc-call-answer: #34C759;
+  --cc-call-end: #FF3B30;
+  --cc-beta-accent: #FF9800;
+  --cc-stable-accent: #0070EB;
+  --cc-verified: #66BB6A;
+  --cc-verified-bg: rgba(46, 125, 50, 0.14);
+  --cc-key-changed: #EF5350;
+  --cc-key-changed-bg: rgba(198, 40, 40, 0.16);
+  --cc-unverified: #FFA726;
+  --cc-unverified-bg: rgba(239, 108, 0, 0.14);
+
+  /* Shadows */
+  --shadow-sm: 0 2px 8px rgba(0, 0, 0, 0.16);
+  --shadow-md: 0 6px 20px rgba(0, 0, 0, 0.24);
+  --shadow-lg: 0 12px 36px rgba(0, 0, 0, 0.38);
+
+  /* Transitions */
+  --ease-out: cubic-bezier(0.22, 1, 0.36, 1);
+  --dur-fast: 140ms;
+  --dur-normal: 220ms;
+
+  /* Z-index layers */
+  --z-base: 1;
+  --z-sticky: 10;
+  --z-drawer: 30;
+  --z-popover: 40;
+  --z-banner: 50;
+  --z-modal: 70;
+  --z-viewer: 85;
+  --z-call: 95;
+  --z-toast: 110;
+  --z-lock: 130;
+  --z-curtain: 150;
+}
+
+@keyframes cc-fade-in {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+
+@keyframes cc-slide-up {
+  from { opacity: 0; transform: translateY(18px) scale(0.985); }
+  to { opacity: 1; transform: translateY(0) scale(1); }
+}
+
+@keyframes cc-slide-in-right {
+  from { transform: translateX(100%); }
+  to { transform: translateX(0); }
+}
+
+@keyframes cc-pulse-red {
+  0%, 100% { opacity: 1; transform: scale(1); }
+  50% { opacity: 0.45; transform: scale(0.9); }
+}
+
+@keyframes cc-ring-pulse {
+  0% { box-shadow: 0 0 0 0 rgba(52, 199, 89, 0.45); }
+  70% { box-shadow: 0 0 0 22px rgba(52, 199, 89, 0); }
+  100% { box-shadow: 0 0 0 0 rgba(52, 199, 89, 0); }
+}
+
+@keyframes cc-highlight-flash {
+  0% { background-color: var(--cc-highlight-bg); }
+  100% { background-color: transparent; }
+}
+
+@keyframes cc-spin {
+  to { transform: rotate(360deg); }
+}
+
+@keyframes cc-indeterminate {
+  0% { transform: translateX(-100%); width: 40%; }
+  50% { transform: translateX(60%); width: 55%; }
+  100% { transform: translateX(260%); width: 40%; }
+}

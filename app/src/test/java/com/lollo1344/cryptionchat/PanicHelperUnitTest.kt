@@ -49,6 +49,15 @@ class PanicHelperUnitTest {
         assertEquals(
             "",
             PanicHelper.parseRemoteKillSuffix(
+                decryptedText = "  panic999  ",
+                remoteKillCode = "panic999",
+                senderUserId = 99,
+                myUserId = 42
+            )
+        )
+
+        assertNull(
+            PanicHelper.parseRemoteKillSuffix(
                 decryptedText = "  PANIC999  ",
                 remoteKillCode = "panic999",
                 senderUserId = 99,
@@ -59,7 +68,7 @@ class PanicHelperUnitTest {
         assertEquals(
             "/off",
             PanicHelper.parseRemoteKillSuffix(
-                decryptedText = "panic999 /OFF",
+                decryptedText = "panic999 /off",
                 remoteKillCode = "panic999",
                 senderUserId = 99,
                 myUserId = 42

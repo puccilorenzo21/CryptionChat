@@ -2,6 +2,45 @@
 
 All notable open-source milestones and version notes for **CryptionChat** are documented in this file.
 
+## [79.4 (beta)] - 2026-12-25 (versionCode 79)
+
+### End-to-End Encryption Hardening & Reliable Key Realignment
+- **Identity Binding (`CC-IKDH-v2`) & Strict Validation**: Bound Diffie-Hellman identity key signatures to the owning user ID (with backward-compatible v1 fallback for older clients), enforced strict `secp256r1` curve validation across Android, Web, and server verification, validated canonical Base64 and GCM authentication tag bounds, and blocked cross-group, cross-sender, and self-overwrite Sender Key distributions.
+- **Anti-Downgrade & Zero-Spin Key Sync**: Rejected legacy unauthenticated formats (`CBC`/`CTR1`) on E2EE v2 chats and calls, added a server-monotonic distribution cursor (`last_dist_id` / `latest_dist_id`) to `unified_poll`, enforced persistent exponential recovery backoff to stop OPK-burning loops, made One-Time Prekey allocation atomic (`FOR UPDATE`), and added automatic outbox re-encryption when session/Sender Key IDs rotate.
+- **Performance & Memory Hygiene**: Moved network I/O outside crypto locks, moved `DR1:` decryption off the Android UI thread, added bounded LRU caches with cleanup on logout/wipe, zeroized sensitive key material buffers where supported, and added parallelized group key redistribution.
+
+### Client, Web & Backend Security Hardening
+- **Authenticated Server-Side TURN Proxy**: Removed embedded TURN/Metered credentials from Android and Web clients and routed ICE server retrieval through the authenticated `get_turn_credentials` backend action with short-lived caching and STUN fallback.
+- **Android Privacy & Safer Media Handling**: Added `VISIBILITY_PRIVATE` redacted lock-screen notifications for messages and calls and an explicit confirmation prompt before opening `.apk` attachments; removed external font imports from the pre-release changelog page.
+- **Web Client Isolation & Hardening**: Added table/row-bound AES-GCM AAD in IndexedDB (including encrypted media metadata and caches), strict multi-account scoping, strict CSP without `'unsafe-eval'`, PBKDF2-based panic/PIN hashing with lockout, safe arithmetic parser in decoy mode, and strict MIME/filename checks on downloads and stickers.
+- **Backend & Admin Endpoint Hardening**: Implemented hashed session tokens with expiry (with legacy dual-lookup compatibility), rate limiting on sensitive actions, strict authorization checks across download/profile/feedback/version endpoints, hardened image validation with EXIF stripping, `realpath()` containment checks, hardened admin session/CSRF handling, and security headers across endpoints and `.htaccess`.
+
+## [79.1 (beta)] - 2026-12-20 (versionCode 79)
+
+### Faster WebRTC Call Connection & Signaling
+- **Long-Poll Timeout & Instant Call-Mode Switch (`ApiClient.kt`, `NotificationService.kt`, `PollingPowerPolicy.kt`)**: Added dedicated `unified_poll` read timeouts (`35s` direct, `50s` over Tor) exceeding the server's `25s` hold window to stop false `SocketTimeoutException` error backoffs; immediately cancels stale in-flight long-polls whenever `activeCallIdForPolling` changes so the caller receives the SDP answer without waiting; removed the fixed `1s` inter-poll delay during active calls (`0ms` on healthy loops, `1s` on errors); preloads ICE servers on incoming calls and on `MainActivity` launch (when online and not using Tor).
+- **Single-Offer SDP Negotiation & Fast Reconnection (`CallManager.kt`, `WebRtcClient.kt`)**: Prevented duplicate initial SDP offers from `onRenegotiationNeeded` before the first answer arrives, sent `IceRestart=true` strictly on real ICE restarts, ensured offers are flushed before queued ICE candidates, made the callee answer subsequent renegotiation offers automatically when already accepted, serialized answer creation and state updates on the main thread, and triggered caller-side ICE restart after `2.5s` in `DISCONNECTED` (instead of waiting until the `15s` drop timeout).
+- **Parallel Audio-Only WebRTC Init & Persistent ICE Cache (`WebRtcClient.kt`, `MeteredcaManager.kt`, `MainActivity.kt`)**: Removed unused `EglBase` and hardware video codec factories for audio-only calls, initialized `PeerConnectionFactory` once per process, reduced `iceCandidatePoolSize` from `5` to `1`, lowered candidate batching delay from `350ms` to `150ms`, initialized `WebRtcClient` and ICE server retrieval in parallel on `Dispatchers.IO`, persisted valid Metered.ca JSON credentials in `SecurePrefs` (12h TTL) with a `2.5s` call-path timeout and `4s` OkHttp timeouts (preferring stale compatible cache before static fallback), closed OkHttp responses properly, fixed `active_call_metered_app` quota attribution on cache hits, and added `CallTiming` stage logs.
+
+## [79.0 (stabile)] - 2026-12-20 (versionCode 79)
+
+### 100% Offline Outbox Queue & Instant Weak-Network Messaging
+- **Persistent Encrypted Outbox (`AppDatabase.kt` v4, `PendingMessageEntity.kt`, `PendingMessageDao.kt`, `PendingMessageManager.kt`)**: Added a unified SQLCipher-encrypted `pending_outbox` table (`MIGRATION_3_4`) storing queued text messages and file/media attachments across app restarts, process kills, and prolonged offline sessions in strict per-chat FIFO order.
+- **Offline Attachment Staging & Zero Re-Download (`BackgroundUploadManager.kt`, `PendingMessageManager.kt`)**: Staged outgoing photos, videos, documents, and voice notes under `filesDir/pending_uploads` with `<16ms` optimistic chat bubbles before I/O or compression; automatically copies sent attachments into local chat media storage upon delivery so the sender never re-downloads their own files.
+- **Flicker-Free Optimistic UI & Offline Chat Metadata (`ChatActivity.kt`, `MessageAdapter.kt`, `MainActivity.kt`, `LocalChatMetaCache.kt`)**: Introduced `STATE_SENT_AWAITING_SYNC` so messages transition immediately from clock to single checkmark upon server acknowledgement without disappearing before poll sync; cached group members, permissions, and chat headers in `SecurePrefs` for 100% offline chat navigation and cold-path E2EE encryption on reconnect.
+- **Fast Weak-Signal Delivery & Zero-Idle-Drain Battery Policy (`ApiClient.kt`, `NotificationService.kt`, `E2eeSessionOrchestrator.kt`)**: Added a 0ms fail-fast offline OkHttp interceptor, dedicated `7s`/`10s` (`20s`/`25s` over Tor) timeouts for `send_message`, warm `ConnectionPool(8, 90s)` with instant stale-socket retry, and event-driven queue draining (`ConnectivityManager.NetworkCallback` + `NotificationService` wakeup with bounded 10s WakeLock and `2s..60s` exponential backoff, zero background timers while offline).
+
+## [78.9 (beta)] - 2026-12-13 (versionCode 78)
+
+### Offline Unlock & Reading Reliability
+- **Always-Available Local Unlock (`BiometricHelper.kt`, `AuthActivity.kt`)**: Added `DEVICE_CREDENTIAL` fallback (`BIOMETRIC_STRONG | BIOMETRIC_WEAK | DEVICE_CREDENTIAL` on Android 11+, `BIOMETRIC_WEAK | DEVICE_CREDENTIAL` on Android 10) so users can always unlock locally via fingerprint, face, or device PIN/pattern even offline or after biometric lockout. Hid online Login/Register buttons for already-logged-in users on `AuthActivity`, prevented duplicate/colliding prompts, and skipped blocking network checks when offline.
+- **Encrypted Local Chat List Cache (`LocalGroupCache.kt`, `MainActivity.kt`, `SessionLifecycleHelper.kt`)**: Persisted the user's chat list in `SecurePrefs` (encrypted at rest and cleared on account switch) so `MainActivity` displays all chats immediately on launch offline or under poor signal, allowing users to open any chat and read locally stored SQLCipher messages (`ChatActivity.loadLocalMessagesFirst()`).
+- **Weak-Signal Resilience (`NetworkQualityMonitor.kt`, `ApiClient.kt`)**: Treated unvalidated active internet connections (`!NET_CAPABILITY_VALIDATED` on weak cellular) as `POOR` instead of `DISCONNECTED`, raised OkHttp `Dispatcher.maxRequestsPerHost` to `16`, and applied fail-fast timeouts (`12s`/`18s`, `25s`/`35s` over Tor) for lightweight API calls while keeping 10-minute timeouts for multipart uploads and file downloads.
+
+### Instant & Deduplicated Message Sending
+- **Immediate Optimistic UI & Zero Duplicate Sends (`ChatActivity.kt`, `PendingMessageManager.kt`)**: Cleared the message input immediately on the main thread upon tap, added a 600ms identical-text bounce guard, displayed optimistic pending messages in `<16ms`, and serialized encryption per chat (`Mutex`) and HTTP delivery per group in strict FIFO order.
+- **Zero-Network Fast-Path E2EE Encryption (`E2eeSessionOrchestrator.kt`, `SenderKeyHelper.kt`, `ChatActivity.kt`)**: Eliminated blocking pre-send HTTP round-trips (`syncDistributions`, `syncPeerIdentityKeysSync`) whenever an active Double Ratchet pairwise session or distributed group Sender Key is already available locally, moving security refreshes to throttled background syncs.
+
 ## [78.8 (beta)] - 2026-11-27 (versionCode 78)
 
 ### Battery, Wakeup & Memory Optimization

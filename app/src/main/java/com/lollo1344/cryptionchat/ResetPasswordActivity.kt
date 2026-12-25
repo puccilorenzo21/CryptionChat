@@ -38,8 +38,16 @@ class ResetPasswordActivity : BaseActivity() {
                 Toast.makeText(this, getString(R.string.code_must_be_6_digits), Toast.LENGTH_SHORT).show()
                 return@setOnClickListener
             }
-            if (newPassword.isEmpty()) {
-                Toast.makeText(this, getString(R.string.reset_password_empty), Toast.LENGTH_SHORT).show()
+            if (newPassword.length < 8) {
+                Toast.makeText(
+                    this,
+                    if (java.util.Locale.getDefault().language.equals("it", ignoreCase = true)) {
+                        "La password deve contenere almeno 8 caratteri"
+                    } else {
+                        "Password must be at least 8 characters"
+                    },
+                    Toast.LENGTH_SHORT
+                ).show()
                 return@setOnClickListener
             }
 

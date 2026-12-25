@@ -45,6 +45,7 @@ import com.google.android.flexbox.FlexboxLayout
 import com.google.android.gms.location.LocationServices
 import com.google.android.gms.location.Priority
 import com.google.android.material.button.MaterialButton
+import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import com.google.android.material.imageview.ShapeableImageView
 import com.google.gson.Gson
 import kotlinx.coroutines.CancellationException
@@ -94,6 +95,7 @@ interface MessageInteractionListener {
 
     fun onAcceptLocationRequest(message: Message)
     fun onDeclineLocationRequest(message: Message)
+    fun onPendingMessageLongClicked(message: Message) {}
 }
 
 object DownloadTracker {
@@ -160,38 +162,82 @@ class MessageAdapter(
     private val adapterScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     private val downloadScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val fileMetadataCache = ConcurrentHashMap<String, FileMetadata>()
+    private val uiDecryptCache = ConcurrentHashMap<String, String>()
+    private val pendingAsyncDecrypts = ConcurrentHashMap.newKeySet<String>()
+
+    private fun scheduleAsyncDecrypt(context: Context, ciphertext: String, isDr: Boolean) {
+        val cacheKey = DoubleRatchetHelper.sha256Hex(ciphertext)
+        if (!pendingAsyncDecrypts.add(cacheKey)) return
+        val appCtx = context.applicationContext
+        downloadScope.launch {
+            try {
+                val result = if (isDr) {
+                    val prefs = SecurePrefs.get(appCtx)
+                    val peerId = listOf(
+                        "private_peer_uid_$groupId",
+                        "peer_user_id_$groupId",
+                        "other_user_id_$groupId",
+                        "private_peer_$groupId"
+                    ).firstNotNullOfOrNull { prefKey ->
+                        prefs.getInt(prefKey, -1).takeIf { it > 0 }
+                    }
+                    if (peerId != null && groupId > 0) {
+                        E2eeSessionOrchestrator.decryptPairwiseMessage(
+                            context = appCtx,
+                            myUserId = currentUserId,
+                            peerUserId = peerId,
+                            drPayload = ciphertext
+                        )
+                    } else null
+                } else {
+                    SenderKeyHelper.decryptGroupMessage(ciphertext)
+                }
+                if (result != null) {
+                    if (uiDecryptCache.size > 512) uiDecryptCache.clear()
+                    uiDecryptCache[cacheKey] = result
+                    withContext(Dispatchers.Main) {
+                        notifyDataSetChanged()
+                    }
+                }
+            } finally {
+                pendingAsyncDecrypts.remove(cacheKey)
+            }
+        }
+    }
 
     private fun decryptPayload(context: Context?, ciphertext: String?): String? {
         if (ciphertext.isNullOrBlank()) return null
-        val isE2eeV2 = ciphertext.startsWith(SenderKeyHelper.SK_PREFIX) ||
-                ciphertext.startsWith(DoubleRatchetHelper.DR_PREFIX)
+        val isSk = ciphertext.startsWith(SenderKeyHelper.SK_PREFIX)
+        val isDr = ciphertext.startsWith(DoubleRatchetHelper.DR_PREFIX)
+        val isE2eeV2 = isSk || isDr
         if (!isE2eeV2 && (groupKey.isNullOrEmpty() || groupIv.isNullOrEmpty())) {
             return null
         }
-        if (ciphertext.startsWith(DoubleRatchetHelper.DR_PREFIX)) {
-            DoubleRatchetHelper.getVaultPlaintextForPayload(ciphertext)?.let { return it }
-        }
-        var decrypted = EncryptionHelper.decrypt(ciphertext, groupKey ?: "", groupIv ?: "")
-        if (decrypted == null && ciphertext.startsWith(DoubleRatchetHelper.DR_PREFIX) && context != null && groupId > 0) {
-            val prefs = SecurePrefs.get(context)
-            val peerId = listOf(
-                "private_peer_uid_$groupId",
-                "peer_user_id_$groupId",
-                "other_user_id_$groupId",
-                "private_peer_$groupId"
-            ).firstNotNullOfOrNull { prefKey ->
-                prefs.getInt(prefKey, -1).takeIf { it > 0 }
+        if (isDr) {
+            val cacheKey = DoubleRatchetHelper.sha256Hex(ciphertext)
+            uiDecryptCache[cacheKey]?.let { return it }
+            DoubleRatchetHelper.getVaultPlaintextForPayload(ciphertext)?.let {
+                if (uiDecryptCache.size > 512) uiDecryptCache.clear()
+                uiDecryptCache[cacheKey] = it
+                return it
             }
-            if (peerId != null) {
-                decrypted = E2eeSessionOrchestrator.decryptPairwiseMessage(
-                    context = context,
-                    myUserId = currentUserId,
-                    peerUserId = peerId,
-                    drPayload = ciphertext
-                )
+            // Never acquire pairwiseLock or invoke E2eeSessionOrchestrator on UI thread -> async IO!
+            if (context != null && groupId > 0) {
+                scheduleAsyncDecrypt(context, ciphertext, isDr = true)
             }
+            return null
         }
-        return decrypted
+        if (isSk) {
+            val cacheKey = DoubleRatchetHelper.sha256Hex(ciphertext)
+            uiDecryptCache[cacheKey]?.let { return it }
+            val decrypted = SenderKeyHelper.decryptGroupMessage(ciphertext)
+            if (decrypted != null) {
+                if (uiDecryptCache.size > 512) uiDecryptCache.clear()
+                uiDecryptCache[cacheKey] = decrypted
+            }
+            return decrypted
+        }
+        return EncryptionHelper.decrypt(ciphertext, groupKey ?: "", groupIv ?: "")
     }
 
     private fun parseFileMetadata(context: Context?, message: Message): FileMetadata? {
@@ -461,20 +507,28 @@ class MessageAdapter(
 
                     DownloadTracker.updateProgress(fileId, 90)
 
+                    val allowLegacyStream = !(message.message.startsWith(DoubleRatchetHelper.DR_PREFIX) ||
+                            message.message.startsWith(SenderKeyHelper.SK_PREFIX))
                     var decryptedOk = false
                     try {
                         FileInputStream(tempEncryptedFile).use { fis ->
                             FileOutputStream(finalDecryptedFile).use { fos ->
-                                EncryptionHelper.decryptStream(fis, fos, primaryKey, primaryIv ?: "")
+                                EncryptionHelper.decryptStream(
+                                    fis, fos, primaryKey, primaryIv ?: "",
+                                    allowLegacyUnauthenticated = allowLegacyStream
+                                )
                             }
                         }
                         decryptedOk = true
                     } catch (e: Exception) {
-                        if (fallbackKey != null && fallbackIv != null) {
+                        if (allowLegacyStream && fallbackKey != null && fallbackIv != null) {
                             try {
                                 FileInputStream(tempEncryptedFile).use { fis ->
                                     FileOutputStream(finalDecryptedFile).use { fos ->
-                                        EncryptionHelper.decryptStream(fis, fos, fallbackKey, fallbackIv)
+                                        EncryptionHelper.decryptStream(
+                                            fis, fos, fallbackKey, fallbackIv,
+                                            allowLegacyUnauthenticated = true
+                                        )
                                     }
                                 }
                                 decryptedOk = true
@@ -821,6 +875,13 @@ class MessageAdapter(
     private fun getDecryptedReplyContent(message: Message, context: Context? = null): String? {
         if (message.replyToIsViewOnce == true) return context?.getString(R.string.msg_ephemeral_label)
         val rawReply = message.replyToMessageContent
+        if (message.tempId != null && !rawReply.isNullOrBlank()) {
+            return when {
+                rawReply.contains("[REQ_LOC]") -> context?.getString(R.string.chat_location_request_preview)
+                rawReply.contains("https://maps.google.com/?q=") -> context?.getString(R.string.chat_location_shared_preview)
+                else -> rawReply
+            }
+        }
         if (message.replyToMessageType != "text") {
             val isEncryptedPayload = rawReply?.startsWith(SenderKeyHelper.SK_PREFIX) == true ||
                     rawReply?.startsWith(DoubleRatchetHelper.DR_PREFIX) == true
@@ -866,7 +927,14 @@ class MessageAdapter(
         @SuppressLint("ClickableViewAccessibility")
         open fun bind(message: Message) {
             if (message.tempId != null) {
-                itemView.setOnLongClickListener(null)
+                if (message.status == -1) {
+                    itemView.setOnLongClickListener {
+                        this@MessageAdapter.listener.onPendingMessageLongClicked(message)
+                        true
+                    }
+                } else {
+                    itemView.setOnLongClickListener(null)
+                }
             } else {
                 itemView.setOnLongClickListener { this@MessageAdapter.listener.onShowReactions(message); true }
             }
@@ -1088,13 +1156,30 @@ class MessageAdapter(
             (initialIcon.parent as? View)?.visibility = View.VISIBLE
 
             if (message.tempId != null) {
-                initialIcon.visibility = View.GONE
-                finishedIcon?.visibility = View.GONE
-                progressContainer.visibility = View.VISIBLE
-                progressBar.visibility = View.VISIBLE
-                progressText.visibility = View.VISIBLE
-                progressBar.isIndeterminate = true
-                progressText.text = "..."
+                val activeUpload = BackgroundUploadManager.activeUploads[message.tempId]
+                if (activeUpload != null) {
+                    initialIcon.visibility = View.GONE
+                    finishedIcon?.visibility = View.GONE
+                    progressContainer.visibility = View.VISIBLE
+                    progressBar.visibility = View.VISIBLE
+                    progressText.visibility = View.VISIBLE
+                    val prog = activeUpload.progress
+                    progressBar.isIndeterminate = (prog <= 0)
+                    if (prog > 0) progressBar.progress = prog
+                    progressText.text = if (prog > 0) "$prog%" else "..."
+                } else {
+                    // In coda offline o appena inviato: zero spinner animati (risparmio GPU/batteria), stato mostrato dall'icona orologio/spunta
+                    progressContainer.visibility = View.GONE
+                    progressBar.visibility = View.GONE
+                    progressText.visibility = View.GONE
+                    if (imageView != null) {
+                        initialIcon.visibility = View.GONE
+                        finishedIcon?.visibility = View.GONE
+                    } else {
+                        initialIcon.visibility = View.VISIBLE
+                        finishedIcon?.visibility = View.GONE
+                    }
+                }
                 return
             }
 
@@ -1312,21 +1397,42 @@ class MessageAdapter(
             try {
                 val uri = FileProvider.getUriForFile(context, "${context.packageName}.provider", file)
                 val extension = file.extension.lowercase(Locale.ROOT)
+                val extMime = android.webkit.MimeTypeMap.getSingleton().getMimeTypeFromExtension(extension)
+                val declaredMime = message.fileMimeType?.trim()?.lowercase(Locale.ROOT)
 
-                val mimeType = if (extension == "apk") {
-                    "application/vnd.android.package-archive"
+                val launchIntent: () -> Unit = {
+                    try {
+                        val mimeType = when {
+                            extension == "apk" -> "application/vnd.android.package-archive"
+                            !extMime.isNullOrBlank() && !declaredMime.isNullOrBlank() &&
+                                declaredMime != "application/octet-stream" && declaredMime != extMime -> extMime
+                            !declaredMime.isNullOrBlank() -> declaredMime
+                            !extMime.isNullOrBlank() -> extMime
+                            else -> "application/octet-stream"
+                        }
+                        val intent = Intent(Intent.ACTION_VIEW).apply {
+                            setDataAndType(uri, mimeType)
+                            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                        }
+                        context.startActivity(intent)
+                    } catch (e: ActivityNotFoundException) {
+                        Toast.makeText(context, context.getString(R.string.no_app_for_file), Toast.LENGTH_LONG).show()
+                    } catch (e: Exception) {
+                        Toast.makeText(context, context.getString(R.string.cannot_open_file_msg, e.message ?: ""), Toast.LENGTH_SHORT).show()
+                    }
+                }
+
+                if (extension == "apk" || declaredMime == "application/vnd.android.package-archive") {
+                    MaterialAlertDialogBuilder(context)
+                        .setTitle("Attenzione: installazione APK")
+                        .setMessage("Stai per aprire un pacchetto applicativo (${file.name}). Verifica di fidarti completamente del mittente prima di installarlo.")
+                        .setPositiveButton("Apri comunque") { _, _ -> launchIntent() }
+                        .setNegativeButton(R.string.call_dialog_btn_cancel, null)
+                        .show()
                 } else {
-                    message.fileMimeType ?: android.webkit.MimeTypeMap.getSingleton().getMimeTypeFromExtension(extension) ?: "application/octet-stream"
+                    launchIntent()
                 }
-
-                val intent = Intent(Intent.ACTION_VIEW).apply {
-                    setDataAndType(uri, mimeType)
-                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                }
-                context.startActivity(intent)
-            } catch (e: ActivityNotFoundException) {
-                Toast.makeText(context, context.getString(R.string.no_app_for_file), Toast.LENGTH_LONG).show()
             } catch (e: Exception) {
                 Toast.makeText(context, context.getString(R.string.cannot_open_file_msg, e.message ?: ""), Toast.LENGTH_SHORT).show()
             }
@@ -1363,6 +1469,17 @@ class MessageAdapter(
                 if (isValidContextForGlide(itemView.context)) {
                     imageView.visibility = View.VISIBLE
                     loadAnimatedImage(itemView.context, currentLocalFile, imageView)
+                }
+            } else if (message.tempId != null && !message.fileUrl.isNullOrBlank()) {
+                val rawUrl = message.fileUrl
+                val localSource: Any? = if (rawUrl.startsWith("content://") || rawUrl.startsWith("file://")) {
+                    Uri.parse(rawUrl)
+                } else {
+                    File(rawUrl).takeIf { it.exists() }
+                }
+                if (localSource != null && isValidContextForGlide(itemView.context)) {
+                    imageView.visibility = View.VISIBLE
+                    loadAnimatedImage(itemView.context, localSource, imageView)
                 }
             }
 
@@ -1441,7 +1558,14 @@ class MessageAdapter(
             }
 
             if (message.tempId != null) {
-                imageView.setOnClickListener(null)
+                val stagedFile = message.fileUrl
+                    ?.takeIf { !it.startsWith("content://") && !it.startsWith("file://") }
+                    ?.let { File(it) }
+                if (stagedFile != null && stagedFile.exists() && stagedFile.length() > 0L) {
+                    imageView.setOnClickListener { this@MessageAdapter.listener.onImageMessageClicked(message) }
+                } else {
+                    imageView.setOnClickListener(null)
+                }
                 downloadIcon.setOnClickListener(null)
             } else {
                 imageView.setOnClickListener(clickListener)
@@ -1568,11 +1692,7 @@ class MessageAdapter(
             setupFileState(message = message, initialIcon = fileIcon, finishedIcon = downloadIcon, progressContainer = progressContainer, progressBar = progressBar, progressText = progressText)
             val clickListener = createClickListenerForFileInteraction(message = message, initialIcon = fileIcon, finishedIcon = downloadIcon, progressContainer = progressContainer, progressBar = progressBar, progressText = progressText)
 
-            if (message.tempId != null) {
-                messageBubble.setOnClickListener(null)
-            } else {
-                messageBubble.setOnClickListener(clickListener)
-            }
+            messageBubble.setOnClickListener(clickListener)
         }
     }
 
@@ -1667,13 +1787,22 @@ class MessageAdapter(
 
         fun bindAudio(message: Message) {
             detachTranscriptionListener()
-            messageId = message.id
-            audioViewHolders[message.id] = this
+            val audioTrackKey = if (message.id > 0) message.id else (message.tempId?.hashCode() ?: message.id)
+            messageId = audioTrackKey
+            audioViewHolders[audioTrackKey] = this
 
             val resolvedMessage = resolveMessageWithMetadata(itemView.context, message)
-            val localFile = FileUtils.getLocalFile(itemView.context, resolvedMessage)
+            val downloadedLocalFile = FileUtils.getLocalFile(itemView.context, resolvedMessage)
+            val stagedPendingFile = if (message.tempId != null && !message.fileUrl.isNullOrBlank() && !message.fileUrl.startsWith("content://")) {
+                File(message.fileUrl).takeIf { it.exists() && it.length() > 0L }
+            } else null
+            val localFile = if (downloadedLocalFile.exists() && downloadedLocalFile.length() > 0L) {
+                downloadedLocalFile
+            } else {
+                stagedPendingFile ?: downloadedLocalFile
+            }
 
-            val isPlayingNow = (globalPlayingMessageId == message.id && globalIsPlaying)
+            val isPlayingNow = (globalPlayingMessageId == audioTrackKey && globalIsPlaying)
             playPauseButton.setIconResource(if (isPlayingNow) R.drawable.ic_pause else R.drawable.ic_play_arrow)
 
             val displayDuration = resolvedMessage.audioDuration
@@ -1717,7 +1846,7 @@ class MessageAdapter(
 
             playPauseButton.setOnClickListener {
                 if (localFile.exists() && localFile.length() > 0L) {
-                    val action = if (globalPlayingMessageId == message.id && globalIsPlaying) {
+                    val action = if (globalPlayingMessageId == audioTrackKey && globalIsPlaying) {
                         AudioPlayerService.ACTION_PAUSE
                     } else {
                         AudioPlayerService.ACTION_PLAY
@@ -1726,7 +1855,7 @@ class MessageAdapter(
                     val intent = Intent(itemView.context, AudioPlayerService::class.java).apply {
                         this.action = action
                         putExtra(AudioPlayerService.EXTRA_FILE_PATH, localFile.absolutePath)
-                        putExtra(AudioPlayerService.EXTRA_MESSAGE_ID, message.id)
+                        putExtra(AudioPlayerService.EXTRA_MESSAGE_ID, audioTrackKey)
                         putExtra(AudioPlayerService.EXTRA_USERNAME, message.username)
                     }
 
@@ -1735,7 +1864,7 @@ class MessageAdapter(
                     } else {
                         itemView.context.startService(intent)
                     }
-                } else {
+                } else if (message.tempId == null) {
                     if (localFile.exists()) {
                         localFile.delete()
                     }
@@ -1856,8 +1985,11 @@ class MessageAdapter(
             bindAudio(message)
 
             if (message.tempId != null) {
-                playPauseButton.isEnabled = false
-                playPauseButton.alpha = 0.5f
+                val hasPlayableLocal = !message.fileUrl.isNullOrBlank() &&
+                    !message.fileUrl.startsWith("content://") &&
+                    File(message.fileUrl).let { it.exists() && it.length() > 0L }
+                playPauseButton.isEnabled = hasPlayableLocal
+                playPauseButton.alpha = if (hasPlayableLocal) 1.0f else 0.5f
                 transcribeButton.isEnabled = false
                 transcribeButton.alpha = 0.5f
             } else {

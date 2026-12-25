@@ -472,7 +472,7 @@ object AIDialogHelper {
             var usageCount = 0
             var totalCost = 0.0
 
-            val client = ApiClient.okHttpClient
+            val client = ApiClient.getExternalHttpClient(context)
 
             try {
                 val profileRequest = Request.Builder()

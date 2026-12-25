@@ -91,6 +91,7 @@ import retrofit2.Callback
 import retrofit2.Response
 import java.io.File
 import java.io.FileOutputStream
+import java.util.concurrent.atomic.AtomicBoolean
 
 class MainActivity : BaseActivity() {
 
@@ -100,11 +101,22 @@ class MainActivity : BaseActivity() {
     private var username: String = ""
     private val handler = Handler(Looper.getMainLooper())
     private lateinit var groupPollingRunnable: Runnable
-    private val pollingInterval = 3500L
+    private val pollingIntervalGood = 6000L
+    private val pollingIntervalPoor = 10000L
     private val homeNewMessageReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
-            if (!isFinishing && !isDestroyed && isNetworkAvailable && userId != -1) {
-                fetchUserGroups(isInitialLoad = false)
+            if (isFinishing || isDestroyed || userId == -1) return
+            when (intent?.action) {
+                PendingMessageManager.ACTION_PENDING_QUEUE_UPDATED -> {
+                    if (lastLoadedGroups.isNotEmpty()) {
+                        renderGroups(lastLoadedGroups, isFromCache = !hasLoadedGroupsFromServer)
+                    }
+                }
+                NotificationService.ACTION_NEW_MESSAGE_RECEIVED -> {
+                    if (isNetworkAvailable) {
+                        fetchUserGroups(isInitialLoad = false)
+                    }
+                }
             }
         }
     }
@@ -119,6 +131,12 @@ class MainActivity : BaseActivity() {
     }
 
     private var isNetworkAvailable = true
+    private val isFetchingGroups = AtomicBoolean(false)
+    private var lastLoadedGroups: List<Group> = emptyList()
+    private var hasLoadedGroupsFromServer = false
+    private var lastE2eeResumeSyncMs: Long = 0L
+    private val E2EE_RESUME_SYNC_COOLDOWN_MS = 5 * 60 * 1000L
+    private val INVITE_CODE_REGEX = Regex("^[A-Za-z0-9_-]{4,32}$")
     private var permissionDialog: AlertDialog? = null
     private var waitingForOrbot = false
     private var securityDialog: Dialog? = null
@@ -224,6 +242,7 @@ class MainActivity : BaseActivity() {
 
         setupActionBarTitle()
         setupRecyclerView()
+        loadCachedGroupsFirst()
         setupBottomNavigation()
 
         updateTabVisibility(binding.bottomNavigation.selectedItemId)
@@ -231,11 +250,9 @@ class MainActivity : BaseActivity() {
         setupGroupPolling()
         // La chiamata locale a setupNetworkMonitor() è stata eliminata.
 
+        PendingMessageManager.init(applicationContext)
         setupMeTabActions()
         setupSettingsTabActions()
-
-        syncBetaStatusWithServer()
-        updateUserAppVersionOnServer()
 
         onBackPressedDispatcher.addCallback(this, backPressedCallback)
 
@@ -245,13 +262,21 @@ class MainActivity : BaseActivity() {
         }
 
         handleDeepLink(intent)
-        E2eeSessionOrchestrator.syncPreKeyBundleAsync(this, userId)
-        E2eeSessionOrchestrator.syncDistributionsAsync(this, userId) { updated ->
-            if (updated && !isFinishing && !isDestroyed) {
-                runOnUiThread { groupAdapter.notifyDataSetChanged() }
+        if (PendingMessageManager.isNetworkCurrentlyConnected(applicationContext)) {
+            if (!prefs.getBoolean("use_proxy", false)) {
+                MeteredcaManager.preloadIceServers(applicationContext)
             }
+            syncBetaStatusWithServer()
+            updateUserAppVersionOnServer()
+            lastE2eeResumeSyncMs = System.currentTimeMillis()
+            E2eeSessionOrchestrator.syncPreKeyBundleAsync(this, userId)
+            E2eeSessionOrchestrator.syncDistributionsAsync(this, userId) { updated ->
+                if (updated && !isFinishing && !isDestroyed) {
+                    runOnUiThread { groupAdapter.notifyDataSetChanged() }
+                }
+            }
+            checkForBroadcastMessage()
         }
-        checkForBroadcastMessage()
     }
 
     private fun syncBetaStatusWithServer() {
@@ -365,19 +390,10 @@ class MainActivity : BaseActivity() {
     }
 
     private fun updateSettingsTabUI() {
-        val isRooted = RootDetectionHelper.isDeviceRooted(this)
-        val isWhitelisted = false
-
         val divRoot = findViewById<View>(R.id.div_root_tools)
         val btnRoot = findViewById<View>(R.id.btn_set_root)
-
-        if (isRooted && isWhitelisted) {
-            divRoot.visibility = View.VISIBLE
-            btnRoot.visibility = View.VISIBLE
-        } else {
-            divRoot.visibility = View.GONE
-            btnRoot.visibility = View.GONE
-        }
+        divRoot.visibility = View.GONE
+        btnRoot.visibility = View.GONE
     }
 
     private fun setupAppVersionFooter() {
@@ -922,19 +938,38 @@ class MainActivity : BaseActivity() {
         }
 
         if (userId != -1) {
-            AppLifecycleManager.syncOnlineStatusNow(applicationContext)
-            E2eeSessionOrchestrator.syncPreKeyBundleAsync(this, userId)
-            E2eeSessionOrchestrator.syncDistributionsAsync(this, userId) { updated ->
-                if (updated && !isFinishing && !isDestroyed) {
-                    runOnUiThread { groupAdapter.notifyDataSetChanged() }
-                }
+            isNetworkAvailable = (getBaseNetworkStatus() != NetworkQualityMonitor.NetworkStatus.DISCONNECTED)
+            if (groupAdapter.itemCount == 0) {
+                loadCachedGroupsFirst()
+            } else if (lastLoadedGroups.isNotEmpty()) {
+                // Aggiorna subito le anteprime con eventuali messaggi accodati offline nella chat appena chiusa
+                renderGroups(lastLoadedGroups, isFromCache = !hasLoadedGroupsFromServer)
             }
-            checkForUpdates()
-            fetchUserGroups(isInitialLoad = false)
-            startGroupPolling()
+            if (isNetworkAvailable) {
+                PendingMessageManager.sendAllPendingMessages(context = applicationContext, forceRetry = false)
+                AppLifecycleManager.syncOnlineStatusNow(applicationContext)
+                val nowMs = System.currentTimeMillis()
+                if (nowMs - lastE2eeResumeSyncMs >= E2EE_RESUME_SYNC_COOLDOWN_MS) {
+                    lastE2eeResumeSyncMs = nowMs
+                    E2eeSessionOrchestrator.syncPreKeyBundleAsync(this, userId)
+                    E2eeSessionOrchestrator.syncDistributionsAsync(this, userId) { updated ->
+                        if (updated && !isFinishing && !isDestroyed) {
+                            runOnUiThread { groupAdapter.notifyDataSetChanged() }
+                        }
+                    }
+                }
+                checkForUpdates()
+                fetchUserGroups(isInitialLoad = false)
+                startGroupPolling()
+            } else {
+                stopGroupPolling()
+            }
             LocalBroadcastManager.getInstance(this).registerReceiver(
                 homeNewMessageReceiver,
-                IntentFilter(NotificationService.ACTION_NEW_MESSAGE_RECEIVED)
+                IntentFilter().apply {
+                    addAction(NotificationService.ACTION_NEW_MESSAGE_RECEIVED)
+                    addAction(PendingMessageManager.ACTION_PENDING_QUEUE_UPDATED)
+                }
             )
             checkAllMandatoryPermissions()
             checkAndRestoreService()
@@ -1282,8 +1317,7 @@ class MainActivity : BaseActivity() {
                 .setPositiveButton(getString(R.string.action_got_it), null).show()
         }
 
-        val existingRemote = prefs.getString("remote_kill_code", null)
-        if (!existingRemote.isNullOrBlank()) editRemoteKill.hint = getString(R.string.code_active_edit_hint)
+        if (PanicHelper.hasRemoteKillCode(this)) editRemoteKill.hint = getString(R.string.code_active_edit_hint)
 
         btnHelpRemoteKill.setOnClickListener {
             showRemoteKillHelpDialog()
@@ -1352,7 +1386,7 @@ class MainActivity : BaseActivity() {
             if (newPanic.isNotEmpty()) PanicHelper.setPanicCode(this, newPanic)
             val newRemote = editRemoteKill.text.toString().trim()
             if (newRemote.isNotEmpty()) {
-                editor.putString("remote_kill_code", newRemote)
+                PanicHelper.setRemoteKillCode(this, newRemote)
             }
             editor.putInt("dead_man_days", sliderDeadMan.value.toInt())
             editor.putBoolean("panic_delete_account", switchPanicDeleteAccount.isChecked)
@@ -1719,8 +1753,12 @@ class MainActivity : BaseActivity() {
         runOnUiThread {
             if (isFinishing || isDestroyed) return@runOnUiThread
             isNetworkAvailable = (status != NetworkQualityMonitor.NetworkStatus.DISCONNECTED)
-            if (status != NetworkQualityMonitor.NetworkStatus.DISCONNECTED) {
+            if (status == NetworkQualityMonitor.NetworkStatus.DISCONNECTED) {
+                stopGroupPolling()
+            } else {
+                PendingMessageManager.sendAllPendingMessages(context = applicationContext, forceRetry = true)
                 fetchUserGroups(isInitialLoad = false)
+                startGroupPolling()
             }
         }
     }
@@ -1790,9 +1828,7 @@ class MainActivity : BaseActivity() {
                     }
                 } else {
                     val httpCode = response.code()
-                    val errorBodyString = response.errorBody()?.string()
-
-                    Log.e("MainActivity", "Errore HTTP del server: $httpCode | Dettagli: $errorBodyString")
+                    Log.e("MainActivity", "Errore HTTP del server: $httpCode")
                     Toast.makeText(this@MainActivity, getString(R.string.beta_server_error_fmt, httpCode), Toast.LENGTH_LONG).show()
                 }
             }
@@ -2261,93 +2297,11 @@ class MainActivity : BaseActivity() {
 
     private fun showRootToolsDialog() {
         if (isFinishing || isDestroyed) return
-
-        val isRooted = RootDetectionHelper.isDeviceRooted(this)
-        val isWhitelisted = false
-
-        if (!isRooted || !isWhitelisted) {
-            MaterialAlertDialogBuilder(this)
-                .setTitle(getString(R.string.access_denied_title))
-                .setMessage(getString(R.string.root_menu_dev_only))
-                .setPositiveButton(getString(R.string.ok), null)
-                .show()
-            return
-        }
-
-        val dialogView = LayoutInflater.from(this).inflate(R.layout.dialog_root_tools, null)
-        val btnClearCache = dialogView.findViewById<MaterialButton>(R.id.btn_root_clear_cache)
-        val btnWipeData = dialogView.findViewById<MaterialButton>(R.id.btn_root_wipe_data)
-        val btnCorruptKeys = dialogView.findViewById<MaterialButton>(R.id.btn_root_corrupt_keys)
-        val btnForceStop = dialogView.findViewById<MaterialButton>(R.id.btn_root_force_stop)
-        val btnDumpDb = dialogView.findViewById<MaterialButton>(R.id.btn_root_dump_db)
-        val btnDumpLogs = dialogView.findViewById<MaterialButton>(R.id.btn_root_dump_logs)
-        val btnRunCustom = dialogView.findViewById<MaterialButton>(R.id.btn_run_custom_command)
-        val editCommand = dialogView.findViewById<TextInputEditText>(R.id.edit_custom_command)
-        val textOutput = dialogView.findViewById<TextView>(R.id.text_terminal_output)
-
-        val dialog = MaterialAlertDialogBuilder(this)
-            .setView(dialogView)
-            .setPositiveButton(getString(R.string.action_close), null)
+        MaterialAlertDialogBuilder(this)
+            .setTitle(getString(R.string.access_denied_title))
+            .setMessage(getString(R.string.root_menu_dev_only))
+            .setPositiveButton(getString(R.string.ok), null)
             .show()
-
-        fun runRootCommandUI(command: String) {
-            textOutput.text = getString(R.string.root_running_fmt, command)
-            lifecycleScope.launch(Dispatchers.IO) {
-                val (success, output) = RootDetectionHelper.executeCommandAsRoot(command)
-                withContext(Dispatchers.Main) {
-                    val statusText = if (success) "[SUCCESS]" else "[FAILED]"
-                    val finalOutput = if (output.isBlank()) getString(R.string.root_no_output) else output
-                    textOutput.text = "> $command\n$statusText\n\n$finalOutput"
-                }
-            }
-        }
-
-        btnClearCache.setOnClickListener {
-            runRootCommandUI("rm -rf /data/data/$packageName/cache/* && rm -rf /data/data/$packageName/code_cache/*")
-        }
-
-        btnWipeData.setOnClickListener {
-            Toast.makeText(this, getString(R.string.root_wipe_in_progress), Toast.LENGTH_SHORT).show()
-            Thread { RootDetectionHelper.executeCommandAsRoot("pm clear $packageName") }.start()
-        }
-
-        btnCorruptKeys.setOnClickListener {
-            runRootCommandUI("rm -f /data/data/$packageName/shared_prefs/cryptionchat_secure_prefs.xml")
-        }
-
-        btnForceStop.setOnClickListener {
-            Toast.makeText(this, getString(R.string.root_force_stop_toast), Toast.LENGTH_SHORT).show()
-            Thread { RootDetectionHelper.executeCommandAsRoot("am force-stop $packageName") }.start()
-        }
-
-        btnDumpDb.setOnClickListener {
-            val dumpSavedMsg = getString(R.string.root_dump_saved_msg)
-            val cmd = """
-                mkdir -p /sdcard/Download/CryptionChat_Dump
-                cp -r /data/data/$packageName/databases /sdcard/Download/CryptionChat_Dump/
-                cp -r /data/data/$packageName/shared_prefs /sdcard/Download/CryptionChat_Dump/
-                chmod -R 777 /sdcard/Download/CryptionChat_Dump
-                echo "$dumpSavedMsg"
-            """.trimIndent()
-            runRootCommandUI(cmd)
-        }
-
-        btnDumpLogs.setOnClickListener {
-            val logcatSavedMsg = getString(R.string.root_logcat_saved_msg)
-            val cmd = """
-                logcat -d > /sdcard/Download/cryptionchat_logcat.txt
-                chmod 777 /sdcard/Download/cryptionchat_logcat.txt
-                echo "$logcatSavedMsg"
-            """.trimIndent()
-            runRootCommandUI(cmd)
-        }
-
-        btnRunCustom.setOnClickListener {
-            val cmd = editCommand.text.toString().trim()
-            if (cmd.isNotEmpty()) {
-                runRootCommandUI(cmd)
-            }
-        }
     }
 
     private fun setupRecyclerView() {
@@ -2360,6 +2314,8 @@ class MainActivity : BaseActivity() {
                     putExtra("USER_ID", userId)
                     putExtra("USERNAME", username)
                     putExtra("IS_PRIVATE_CHAT", group.isPrivateChat)
+                    putExtra("E2EE_VERSION", group.e2eeVersion)
+                    putExtra("MEMBERSHIP_EPOCH", group.membershipEpoch)
                 }
                 startActivity(intent)
             },
@@ -2375,121 +2331,220 @@ class MainActivity : BaseActivity() {
     }
 
     private fun setupGroupPolling() {
-        groupPollingRunnable = Runnable { if (!isFinishing && !isDestroyed && isNetworkAvailable) fetchUserGroups(isInitialLoad = false); handler.postDelayed(groupPollingRunnable, pollingInterval) }
+        groupPollingRunnable = Runnable {
+            if (!isFinishing && !isDestroyed) {
+                val status = getBaseNetworkStatus()
+                if (status == NetworkQualityMonitor.NetworkStatus.DISCONNECTED) {
+                    return@Runnable
+                }
+                val skipForPrioritySend = status == NetworkQualityMonitor.NetworkStatus.POOR &&
+                    PendingMessageManager.isActivelySending()
+                if (!skipForPrioritySend) {
+                    fetchUserGroups(isInitialLoad = false)
+                }
+                val nextInterval = if (status == NetworkQualityMonitor.NetworkStatus.POOR) {
+                    pollingIntervalPoor
+                } else {
+                    pollingIntervalGood
+                }
+                handler.postDelayed(groupPollingRunnable, nextInterval)
+            }
+        }
     }
 
-    private fun startGroupPolling() { stopGroupPolling(); handler.postDelayed(groupPollingRunnable, pollingInterval); }
-    private fun stopGroupPolling() { handler.removeCallbacks(groupPollingRunnable); }
+    private fun startGroupPolling() {
+        stopGroupPolling()
+        val status = getBaseNetworkStatus()
+        if (status == NetworkQualityMonitor.NetworkStatus.DISCONNECTED) return
+        val interval = if (status == NetworkQualityMonitor.NetworkStatus.POOR) pollingIntervalPoor else pollingIntervalGood
+        handler.postDelayed(groupPollingRunnable, interval)
+    }
+
+    private fun stopGroupPolling() {
+        if (::groupPollingRunnable.isInitialized) {
+            handler.removeCallbacks(groupPollingRunnable)
+        }
+    }
+
+    private fun loadCachedGroupsFirst() {
+        if (userId == -1) return
+        lifecycleScope.launch(Dispatchers.IO) {
+            PendingMessageManager.init(applicationContext)
+            val cached = LocalGroupCache.loadGroups(SecurePrefs.get(this@MainActivity), userId)
+            if (cached.isNotEmpty()) {
+                withContext(Dispatchers.Main) {
+                    if (isFinishing || isDestroyed || hasLoadedGroupsFromServer) return@withContext
+                    renderGroups(cached, isFromCache = true)
+                }
+            }
+        }
+    }
+
+    private fun renderGroups(groups: List<Group>, isFromCache: Boolean) {
+        if (isFinishing || isDestroyed) return
+        lastLoadedGroups = groups
+        val prefs = SecurePrefs.get(this@MainActivity)
+
+        if (!isFromCache) {
+            var prefsEditor: android.content.SharedPreferences.Editor? = null
+            groups.forEach { g ->
+                val verKey = "e2ee_version_${g.id}"
+                val epochKey = "membership_epoch_${g.id}"
+                if (prefs.getInt(verKey, -1) != g.e2eeVersion) {
+                    (prefsEditor ?: prefs.edit().also { prefsEditor = it }).putInt(verKey, g.e2eeVersion)
+                }
+                if (prefs.getInt(epochKey, -1) != g.membershipEpoch) {
+                    (prefsEditor ?: prefs.edit().also { prefsEditor = it }).putInt(epochKey, g.membershipEpoch)
+                }
+                val existingMeta = LocalChatMetaCache.loadMeta(prefs, g.id)
+                if (existingMeta == null ||
+                    existingMeta.e2eeVersion != g.e2eeVersion ||
+                    existingMeta.membershipEpoch != g.membershipEpoch ||
+                    existingMeta.isCurrentUserAdmin != g.isAdmin
+                ) {
+                    LocalChatMetaCache.saveMeta(
+                        prefs,
+                        LocalChatMetaCache.CachedChatMeta(
+                            groupId = g.id,
+                            isCurrentUserAdmin = g.isAdmin,
+                            adminsOnlyChat = existingMeta?.adminsOnlyChat ?: false,
+                            autoDeleteMinutes = existingMeta?.autoDeleteMinutes ?: 0,
+                            groupPictureUrl = if (g.isPrivateChat) g.profilePictureUrl else g.groupPictureUrl,
+                            e2eeVersion = g.e2eeVersion,
+                            membershipEpoch = g.membershipEpoch,
+                            otherUserId = existingMeta?.otherUserId ?: -1
+                        )
+                    )
+                }
+            }
+            prefsEditor?.apply()
+        }
+
+        val displayGroups = if (isFromCache && !isNetworkAvailable) {
+            groups.map { it.copy(isOnline = false) }
+        } else {
+            groups
+        }
+
+        val totalUnread = displayGroups.sumOf { it.unreadCount }
+        updateChatsBadgeCount(totalUnread)
+        // Calcolo asincrono off-UI per sottrarre eventuali messaggi di sistema dai badge
+        val snapshotGroups = displayGroups.toList()
+        lifecycleScope.launch(Dispatchers.Default) {
+            val adjustedTotal = snapshotGroups.sumOf { group ->
+                var adjustedCount = group.unreadCount
+                if (adjustedCount > 0 && !group.lastMessage.isNullOrBlank()) {
+                    val isZk = prefs.getBoolean("is_zk_${group.id}", false)
+                    val key = if (isZk) prefs.getString("zk_key_${group.id}", null) else prefs.getString("key_${group.id}", null)
+                    val iv = if (isZk) prefs.getString("zk_iv_${group.id}", null) else prefs.getString("iv_${group.id}", null)
+                    val isE2eeV2Payload = group.lastMessage.startsWith(SenderKeyHelper.SK_PREFIX) ||
+                        group.lastMessage.startsWith(DoubleRatchetHelper.DR_PREFIX)
+                    var decrypted = if ((key != null && iv != null) && !isE2eeV2Payload) {
+                        EncryptionHelper.decrypt(group.lastMessage, key, iv)
+                    } else null
+                    if (decrypted.isNullOrBlank() && group.lastMessage.startsWith(DoubleRatchetHelper.DR_PREFIX)) {
+                        decrypted = runCatching {
+                            AppDatabase.getInstance(applicationContext).vaultDao().getPlaintextSync(
+                                java.security.MessageDigest.getInstance("SHA-256")
+                                    .digest(group.lastMessage.toByteArray(Charsets.UTF_8))
+                                    .joinToString("") { "%02x".format(it) }
+                            )
+                        }.getOrNull()
+                    }
+                    if (decrypted.isNullOrBlank() && isZk && !isE2eeV2Payload) {
+                        decrypted = EncryptionHelper.decrypt(group.lastMessage, prefs.getString("key_${group.id}", "") ?: "", prefs.getString("iv_${group.id}", "") ?: "")
+                    }
+                    val isSystemStatus = decrypted != null && (
+                        decrypted.startsWith("[ZK_ECDH]:") ||
+                            decrypted.startsWith("[ZK_EXCHANGE]:") ||
+                            decrypted.contains("ha attivato la Chat Ultra Sicura") ||
+                            decrypted.contains("Le chiavi della Chat Ultra Sicura sono state rinegoziate") ||
+                            decrypted.contains("ha rigenerato la chiave") ||
+                            decrypted.contains("ha disattivato la Chat Ultra Sicura")
+                        )
+                    if (isSystemStatus && adjustedCount > 0) adjustedCount -= 1
+                }
+                adjustedCount
+            }
+            withContext(Dispatchers.Main) {
+                if (!isFinishing && !isDestroyed) {
+                    updateChatsBadgeCount(adjustedTotal)
+                }
+            }
+        }
+
+        if (displayGroups.isEmpty()) {
+            binding.layoutEmptyGroups.visibility = View.VISIBLE
+            binding.recyclerViewGroups.visibility = View.GONE
+        } else {
+            binding.layoutEmptyGroups.visibility = View.GONE
+            binding.recyclerViewGroups.visibility = View.VISIBLE
+            val pinnedGroupIds = prefs.getStringSet("pinned_group_ids", emptySet()) ?: emptySet()
+
+            val sortedGroups = displayGroups.sortedByDescending { grp ->
+                val serverTs = grp.lastMessageTimestamp ?: ""
+                val pendingTs = PendingMessageManager.getLatestPendingPreviewForGroup(this@MainActivity, grp.id)?.timestamp ?: ""
+                if (pendingTs > serverTs) pendingTs else serverTs
+            }
+
+            val listItems = mutableListOf<GroupListItem>()
+            val pinnedList = sortedGroups.filter { it.id.toString() in pinnedGroupIds }
+            val recentList = sortedGroups.filter { it.id.toString() !in pinnedGroupIds }
+
+            if (pinnedList.isNotEmpty()) {
+                listItems.add(GroupListItem.Header(getString(R.string.section_pinned)))
+                listItems.addAll(pinnedList.map { GroupListItem.GroupData(it, true) })
+            }
+            if (recentList.isNotEmpty()) {
+                listItems.add(GroupListItem.Header(getString(R.string.section_recent)))
+                listItems.addAll(recentList.map { GroupListItem.GroupData(it, false) })
+            }
+
+            groupAdapter.updateItems(listItems, username)
+            if (!isFromCache) {
+                syncMissingKeys(groups)
+            }
+        }
+    }
 
     private fun fetchUserGroups(isInitialLoad: Boolean) {
-        if (isInitialLoad && groupAdapter.itemCount == 0) { binding.progressBar.visibility = View.VISIBLE; binding.layoutEmptyGroups.visibility = View.GONE; binding.recyclerViewGroups.visibility = View.GONE }
+        if (userId == -1) return
+        if (getBaseNetworkStatus() == NetworkQualityMonitor.NetworkStatus.DISCONNECTED) {
+            binding.progressBar.visibility = View.GONE
+            if (groupAdapter.itemCount == 0 && lastLoadedGroups.isEmpty()) {
+                loadCachedGroupsFirst()
+            }
+            return
+        }
+        if (!isFetchingGroups.compareAndSet(false, true)) return
+
+        if (isInitialLoad && groupAdapter.itemCount == 0) {
+            binding.progressBar.visibility = View.VISIBLE
+            binding.layoutEmptyGroups.visibility = View.GONE
+            binding.recyclerViewGroups.visibility = View.GONE
+        }
         ApiClient.instance.getUserGroups(userId = userId).enqueue(object : Callback<GetGroupsResponse> {
             override fun onResponse(call: Call<GetGroupsResponse>, response: Response<GetGroupsResponse>) {
+                isFetchingGroups.set(false)
                 if (isFinishing || isDestroyed) return
                 binding.progressBar.visibility = View.GONE
                 val getGroupsResponse = response.body()
                 if (response.isSuccessful && getGroupsResponse?.status == "success") {
                     val groups = getGroupsResponse.data ?: emptyList()
-
-                    // Calcolo ed allineamento locale del badge inferiore escludendo i messaggi di stato ZK
-                    val prefs = SecurePrefs.get(this@MainActivity)
-                    var prefsEditor: android.content.SharedPreferences.Editor? = null
-                    groups.forEach { g ->
-                        val verKey = "e2ee_version_${g.id}"
-                        val epochKey = "membership_epoch_${g.id}"
-                        if (prefs.getInt(verKey, -1) != g.e2eeVersion) {
-                            (prefsEditor ?: prefs.edit().also { prefsEditor = it }).putInt(verKey, g.e2eeVersion)
-                        }
-                        if (prefs.getInt(epochKey, -1) != g.membershipEpoch) {
-                            (prefsEditor ?: prefs.edit().also { prefsEditor = it }).putInt(epochKey, g.membershipEpoch)
-                        }
+                    hasLoadedGroupsFromServer = true
+                    lifecycleScope.launch(Dispatchers.IO) {
+                        LocalGroupCache.saveGroups(SecurePrefs.get(this@MainActivity), userId, groups)
                     }
-                    prefsEditor?.apply()
-
-                    val totalUnread = groups.sumOf { group ->
-                        var adjustedCount = group.unreadCount
-                        if (adjustedCount > 0 && !group.lastMessage.isNullOrBlank()) {
-                            val isZk = prefs.getBoolean("is_zk_${group.id}", false)
-                            val key = if (isZk) prefs.getString("zk_key_${group.id}", null) else prefs.getString("key_${group.id}", null)
-                            val iv = if (isZk) prefs.getString("zk_iv_${group.id}", null) else prefs.getString("iv_${group.id}", null)
-
-                            val isE2eeV2Payload = group.lastMessage.startsWith(SenderKeyHelper.SK_PREFIX) ||
-                                    group.lastMessage.startsWith(DoubleRatchetHelper.DR_PREFIX)
-
-                            var decrypted = if ((key != null && iv != null) || isE2eeV2Payload) {
-                                EncryptionHelper.decrypt(group.lastMessage, key ?: "", iv ?: "")
-                            } else null
-
-                            if (decrypted.isNullOrBlank() && group.lastMessage.startsWith(DoubleRatchetHelper.DR_PREFIX) && group.isPrivateChat) {
-                                val peerId = listOf(
-                                    "private_peer_uid_${group.id}",
-                                    "peer_user_id_${group.id}",
-                                    "other_user_id_${group.id}",
-                                    "private_peer_${group.id}"
-                                ).firstNotNullOfOrNull { prefKey ->
-                                    prefs.getInt(prefKey, -1).takeIf { it > 0 }
-                                }
-                                if (peerId != null) {
-                                    decrypted = DoubleRatchetHelper.decryptMessage(
-                                        DoubleRatchetHelper.pairwiseSessionKey(peerId),
-                                        group.lastMessage
-                                    )
-                                }
-                            }
-
-                            if (decrypted.isNullOrBlank() && isZk) {
-                                decrypted = EncryptionHelper.decrypt(group.lastMessage, prefs.getString("key_${group.id}", "") ?: "", prefs.getString("iv_${group.id}", "") ?: "")
-                            }
-
-                            val isSystemStatus = decrypted != null && (
-                                    decrypted.startsWith("[ZK_ECDH]:") ||
-                                    decrypted.startsWith("[ZK_EXCHANGE]:") ||
-                                            decrypted.contains("ha attivato la Chat Ultra Sicura") ||
-                                            decrypted.contains("Le chiavi della Chat Ultra Sicura sono state rinegoziate") ||
-                                            decrypted.contains("ha rigenerato la chiave") ||
-                                            decrypted.contains("ha disattivato la Chat Ultra Sicura")
-                                    )
-
-                            if (isSystemStatus) {
-                                if (adjustedCount == 1) {
-                                    adjustedCount = 0
-                                } else if (adjustedCount > 1) {
-                                    adjustedCount -= 1
-                                }
-                            }
-                        }
-                        adjustedCount
-                    }
-                    updateChatsBadgeCount(totalUnread)
-
-                    if (groups.isEmpty()) { binding.layoutEmptyGroups.visibility = View.VISIBLE; binding.recyclerViewGroups.visibility = View.GONE }
-                    else {
-                        binding.layoutEmptyGroups.visibility = View.GONE; binding.recyclerViewGroups.visibility = View.VISIBLE
-                        val pinnedGroupIds = prefs.getStringSet("pinned_group_ids", emptySet()) ?: emptySet()
-
-                        val sortedGroups = groups.sortedByDescending { it.lastMessageTimestamp }
-
-                        val listItems = mutableListOf<GroupListItem>()
-                        val pinnedList = sortedGroups.filter { it.id.toString() in pinnedGroupIds }
-                        val recentList = sortedGroups.filter { it.id.toString() !in pinnedGroupIds }
-
-                        if (pinnedList.isNotEmpty()) {
-                            listItems.add(GroupListItem.Header(getString(R.string.section_pinned)))
-                            listItems.addAll(pinnedList.map { GroupListItem.GroupData(it, true) })
-                        }
-                        if (recentList.isNotEmpty()) {
-                            listItems.add(GroupListItem.Header(getString(R.string.section_recent)))
-                            listItems.addAll(recentList.map { GroupListItem.GroupData(it, false) })
-                        }
-
-                        groupAdapter.updateItems(listItems, username)
-                        syncMissingKeys(groups)
-                    }
+                    renderGroups(groups, isFromCache = false)
                 } else Log.e("MainActivity", "Errore API nel recupero dei gruppi: ${getGroupsResponse?.message}")
             }
             override fun onFailure(call: Call<GetGroupsResponse>, t: Throwable) {
+                isFetchingGroups.set(false)
                 if (isFinishing || isDestroyed) return
                 binding.progressBar.visibility = View.GONE
+                if (groupAdapter.itemCount == 0 && lastLoadedGroups.isEmpty()) {
+                    loadCachedGroupsFirst()
+                }
                 Log.e("MainActivity", "Errore di rete nel recupero dei gruppi: ${t.message}")
             }
         })
@@ -2561,12 +2616,41 @@ class MainActivity : BaseActivity() {
         })
     }
 
+    internal fun isAllowedDeepLinkUri(data: Uri?): Boolean {
+        if (data == null) return false
+        if (!data.scheme.equals("https", ignoreCase = true)) return false
+        val host = data.host ?: return false
+        if (!host.equals("your-server.example.com", ignoreCase = true) &&
+            !host.equals("www.your-server.example.com", ignoreCase = true)
+        ) {
+            return false
+        }
+        return data.path?.startsWith("/CryptionChat/join.php") == true
+    }
+
+    private fun confirmAndJoinGroup(code: String) {
+        val cleanCode = code.trim()
+        if (!INVITE_CODE_REGEX.matches(cleanCode)) {
+            Toast.makeText(this, getString(R.string.qr_invalid_cryptionchat), Toast.LENGTH_LONG).show()
+            return
+        }
+        MaterialAlertDialogBuilder(this)
+            .setTitle(getString(R.string.action_join_group))
+            .setMessage(cleanCode)
+            .setPositiveButton(getString(R.string.ok)) { _, _ ->
+                joinGroup(cleanCode)
+            }
+            .setNegativeButton(getString(R.string.call_dialog_btn_cancel), null)
+            .show()
+    }
+
     private fun handleDeepLink(intent: Intent?) {
         val data: Uri? = intent?.data
-        if (data != null && data.scheme == "https" && data.host?.contains("your-server.example.com") == true) {
-            if (data.path?.startsWith("/CryptionChat/join.php") == true) {
-                val code = data.getQueryParameter("code")
-                if (!code.isNullOrBlank()) { Log.d("DeepLink", "Trovato codice dal link: $code"); Toast.makeText(this, getString(R.string.deep_link_joining_fmt, code), Toast.LENGTH_SHORT).show(); joinGroup(code); intent.data = null }
+        if (isAllowedDeepLinkUri(data)) {
+            val code = data?.getQueryParameter("code")?.trim()
+            if (!code.isNullOrBlank() && INVITE_CODE_REGEX.matches(code)) {
+                intent?.data = null
+                confirmAndJoinGroup(code)
             }
         }
     }
@@ -2584,10 +2668,20 @@ class MainActivity : BaseActivity() {
     }
 
     private fun handleScannedQrCode(scannedContent: String) {
-        val uri = Uri.parse(scannedContent)
-        val code = uri.getQueryParameter("code")
-        if (!code.isNullOrBlank()) { Toast.makeText(this, getString(R.string.qr_code_detected_joining, code), Toast.LENGTH_SHORT).show(); joinGroup(code) }
-        else { if (scannedContent.length in 4..20) joinGroup(scannedContent) else Toast.makeText(this, getString(R.string.qr_invalid_cryptionchat), Toast.LENGTH_LONG).show() }
+        val trimmed = scannedContent.trim()
+        val uri = Uri.parse(trimmed)
+        val extractedCode = if (isAllowedDeepLinkUri(uri)) {
+            uri.getQueryParameter("code")?.trim()
+        } else if (INVITE_CODE_REGEX.matches(trimmed)) {
+            trimmed
+        } else {
+            null
+        }
+        if (!extractedCode.isNullOrBlank() && INVITE_CODE_REGEX.matches(extractedCode)) {
+            confirmAndJoinGroup(extractedCode)
+        } else {
+            Toast.makeText(this, getString(R.string.qr_invalid_cryptionchat), Toast.LENGTH_LONG).show()
+        }
     }
 
     private fun checkForBroadcastMessage() {
@@ -2937,6 +3031,9 @@ class MainActivity : BaseActivity() {
         val pinnedGroupIds = prefs.getStringSet("pinned_group_ids", mutableSetOf())?.toMutableSet() ?: mutableSetOf()
         if (shouldPin) pinnedGroupIds.add(groupId.toString()) else pinnedGroupIds.remove(groupId.toString())
         prefs.edit { putStringSet("pinned_group_ids", pinnedGroupIds) }
+        if (lastLoadedGroups.isNotEmpty()) {
+            renderGroups(lastLoadedGroups, isFromCache = !hasLoadedGroupsFromServer)
+        }
         fetchUserGroups(isInitialLoad = false)
     }
 

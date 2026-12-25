@@ -1,19 +1,26 @@
 <?xml version="1.0" encoding="utf-8"?>
 <paths>
+    <files-path
+        name="apk_updates"
+        path="updates/" />
+
+    <files-path
+        name="chat_attachments"
+        path="CryptionChat_Files/" />
+
+    <files-path
+        name="stickers"
+        path="cryption_stickers/" />
+
+    <cache-path
+        name="shared_cache"
+        path="shared/" />
+
     <external-files-path
         name="update_downloads"
         path="Download/" />
 
-    <cache-path
-        name="shared_files"
-        path="." />
-
     <external-files-path
         name="my_images"
         path="Pictures/" />
-
-    <!-- RIGA OBBLIGATORIA PER EVITARE IL CRASH DEGLI STICKER -->
-    <files-path
-        name="internal_files"
-        path="." />
 </paths>

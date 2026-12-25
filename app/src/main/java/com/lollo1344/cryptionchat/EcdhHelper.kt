@@ -1,11 +1,18 @@
 package com.lollo1344.cryptionchat
 
 import android.util.Log
+import java.security.AlgorithmParameters
 import java.security.KeyFactory
 import java.security.KeyPairGenerator
 import java.security.MessageDigest
+import java.security.PrivateKey
+import java.security.PublicKey
 import java.security.Signature
+import java.security.interfaces.ECPrivateKey
+import java.security.interfaces.ECPublicKey
+import java.security.spec.ECFieldFp
 import java.security.spec.ECGenParameterSpec
+import java.security.spec.ECParameterSpec
 import java.security.spec.PKCS8EncodedKeySpec
 import java.security.spec.X509EncodedKeySpec
 import java.util.Base64
@@ -20,6 +27,59 @@ object EcdhHelper {
     private const val EC_CURVE = "secp256r1"
     private const val ECDSA_ALGORITHM = "SHA256withECDSA"
     private const val FINGERPRINT_ITERATIONS = 5200
+
+    private val P256_PARAMS: ECParameterSpec by lazy {
+        AlgorithmParameters.getInstance("EC").apply {
+            init(ECGenParameterSpec(EC_CURVE))
+        }.getParameterSpec(ECParameterSpec::class.java)
+    }
+
+    private fun matchesSecp256r1(params: ECParameterSpec?): Boolean {
+        if (params == null) return false
+        val field = params.curve.field as? ECFieldFp ?: return false
+        val ref = P256_PARAMS
+        val refField = ref.curve.field as? ECFieldFp ?: return false
+        return field.p == refField.p &&
+            params.curve.a == ref.curve.a &&
+            params.curve.b == ref.curve.b &&
+            params.order == ref.order &&
+            params.cofactor == ref.cofactor &&
+            params.generator == ref.generator
+    }
+
+    fun isSecp256r1PublicKey(pub: PublicKey): Boolean =
+        pub is ECPublicKey && matchesSecp256r1(pub.params)
+
+    fun isSecp256r1PrivateKey(priv: PrivateKey): Boolean =
+        priv is ECPrivateKey && matchesSecp256r1(priv.params)
+
+    fun isValidP256PublicKey(pubB64: String): Boolean {
+        if (pubB64.isBlank()) return false
+        return try {
+            val bytes = SafeBase64.decodeStandard(pubB64)
+            val pub = KeyFactory.getInstance("EC").generatePublic(X509EncodedKeySpec(bytes))
+            isSecp256r1PublicKey(pub)
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    fun isValidP256PrivateKey(privB64: String): Boolean {
+        if (privB64.isBlank()) return false
+        val bytes = try {
+            SafeBase64.decodeStandard(privB64)
+        } catch (_: Exception) {
+            return false
+        }
+        return try {
+            val priv = KeyFactory.getInstance("EC").generatePrivate(PKCS8EncodedKeySpec(bytes))
+            isSecp256r1PrivateKey(priv)
+        } catch (_: Exception) {
+            false
+        } finally {
+            bytes.fill(0)
+        }
+    }
 
     // Lista fissa di 64 emoji chiaramente distinguibili e universalmente supportate
     private val SAFETY_EMOJIS = arrayOf(
@@ -67,25 +127,35 @@ object EcdhHelper {
      * Calcola il segreto condiviso grezzo ECDH su secp256r1.
      */
     fun computeRawSharedSecret(myPrivateKeyBase64: String, otherPublicKeyBase64: String): ByteArray? {
+        var privateBytes: ByteArray? = null
         return try {
             val keyFactory = KeyFactory.getInstance("EC")
 
-            val privateBytes = SafeBase64.decodeStandard(myPrivateKeyBase64)
+            privateBytes = SafeBase64.decodeStandard(myPrivateKeyBase64)
             val privSpec = PKCS8EncodedKeySpec(privateBytes)
             val privateKey = keyFactory.generatePrivate(privSpec)
+            if (!isSecp256r1PrivateKey(privateKey)) return null
 
             val publicBytes = SafeBase64.decodeStandard(otherPublicKeyBase64)
             val pubSpec = X509EncodedKeySpec(publicBytes)
             val publicKey = keyFactory.generatePublic(pubSpec)
+            if (!isSecp256r1PublicKey(publicKey)) return null
 
             val keyAgreement = KeyAgreement.getInstance("ECDH")
             keyAgreement.init(privateKey)
             keyAgreement.doPhase(publicKey, true)
 
-            keyAgreement.generateSecret()
+            val secret = keyAgreement.generateSecret()
+            if (secret == null || secret.isEmpty() || secret.all { it == 0.toByte() }) {
+                secret?.fill(0)
+                return null
+            }
+            secret
         } catch (e: Exception) {
             logError("Errore nel calcolo del segreto grezzo ECDH", e)
             null
+        } finally {
+            privateBytes?.fill(0)
         }
     }
 
@@ -107,23 +177,27 @@ object EcdhHelper {
         var t = ByteArray(0)
         var offset = 0
         var counter = 1
+        try {
+            while (offset < outputLength) {
+                val expandMac = Mac.getInstance("HmacSHA256")
+                expandMac.init(SecretKeySpec(prk, "HmacSHA256"))
+                expandMac.update(t)
+                expandMac.update(info)
+                expandMac.update(counter.toByte())
+                val nextT = expandMac.doFinal()
+                t.fill(0)
+                t = nextT
 
-        while (offset < outputLength) {
-            val expandMac = Mac.getInstance("HmacSHA256")
-            expandMac.init(SecretKeySpec(prk, "HmacSHA256"))
-            expandMac.update(t)
-            expandMac.update(info)
-            expandMac.update(counter.toByte())
-            t = expandMac.doFinal()
-
-            val toCopy = minOf(t.size, outputLength - offset)
-            System.arraycopy(t, 0, result, offset, toCopy)
-            offset += toCopy
-            counter++
+                val toCopy = minOf(t.size, outputLength - offset)
+                System.arraycopy(t, 0, result, offset, toCopy)
+                offset += toCopy
+                counter++
+            }
+            return result
+        } finally {
+            t.fill(0)
+            prk.fill(0)
         }
-
-        prk.fill(0)
-        return result
     }
 
     /**
@@ -184,10 +258,12 @@ object EcdhHelper {
      */
     fun signData(privB64: String, dataBytes: ByteArray): String? {
         if (privB64.isBlank()) return null
+        var privBytes: ByteArray? = null
         return try {
             val keyFactory = KeyFactory.getInstance("EC")
-            val privBytes = SafeBase64.decodeStandard(privB64)
+            privBytes = SafeBase64.decodeStandard(privB64)
             val privateKey = keyFactory.generatePrivate(PKCS8EncodedKeySpec(privBytes))
+            if (!isSecp256r1PrivateKey(privateKey)) return null
             val sig = Signature.getInstance(ECDSA_ALGORITHM)
             sig.initSign(privateKey)
             sig.update(dataBytes)
@@ -195,6 +271,8 @@ object EcdhHelper {
         } catch (e: Exception) {
             logError("Errore nella firma ECDSA", e)
             null
+        } finally {
+            privBytes?.fill(0)
         }
     }
 
@@ -207,6 +285,7 @@ object EcdhHelper {
             val keyFactory = KeyFactory.getInstance("EC")
             val pubBytes = SafeBase64.decodeStandard(pubB64)
             val publicKey = keyFactory.generatePublic(X509EncodedKeySpec(pubBytes))
+            if (!isSecp256r1PublicKey(publicKey)) return false
             val sigBytes = SafeBase64.decodeStandard(sigB64)
             val sig = Signature.getInstance(ECDSA_ALGORITHM)
             sig.initVerify(publicKey)

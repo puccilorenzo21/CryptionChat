@@ -5,7 +5,6 @@ import android.media.MediaCodec
 import android.media.MediaExtractor
 import android.media.MediaFormat
 import android.util.Log
-import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.vosk.Model
 import org.vosk.Recognizer
@@ -18,49 +17,101 @@ import java.io.FileOutputStream
 import java.io.IOException
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.security.MessageDigest
 import java.text.DecimalFormat
-import java.util.zip.ZipInputStream
 import java.util.concurrent.CountDownLatch
+import java.util.zip.ZipInputStream
 
 object AudioTranscriber {
 
     private const val TAG = "AudioTranscriber"
+    private const val MODELS_SUBDIR = "models"
+    private const val MAX_ZIP_ENTRIES = 1_000
+    private const val MAX_ZIP_UNCOMPRESSED_BYTES = 250L * 1024L * 1024L
+    private const val MAX_DOWNLOAD_BYTES = 900L * 1024L * 1024L
 
     // --- CONFIGURAZIONE VOSK (ZIP) ---
     private const val VOSK_MODEL_URL = "https://alphacephei.com/vosk/models/vosk-model-small-it-0.22.zip"
     private const val VOSK_DIR_NAME = "vosk-model"
 
-    // --- CONFIGURAZIONE WHISPER BASE (BIN) ---
+    // --- CONFIGURAZIONE WHISPER ---
     private const val WHISPER_BASE_URL = "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base.bin"
     private const val WHISPER_BASE_FILE = "ggml-base.bin"
 
-    // --- CONFIGURAZIONE WHISPER SMALL (BIN) ---
     private const val WHISPER_SMALL_URL = "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-small.bin"
     private const val WHISPER_SMALL_FILE = "ggml-small.bin"
 
-    // --- CONFIGURAZIONE WHISPER SMALL QUANTIZED Q5 (BIN) ---
     private const val WHISPER_SMALL_Q5_URL = "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-small-q5_1.bin"
     private const val WHISPER_SMALL_Q5_FILE = "ggml-small-q5_1.bin"
 
-    // --- CONFIGURAZIONE WHISPER SMALL QUANTIZED Q8 (BIN) ---
     private const val WHISPER_SMALL_Q8_URL = "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-small-q8_0.bin"
     private const val WHISPER_SMALL_Q8_FILE = "ggml-small-q8_0.bin"
 
-    // --- CONFIGURAZIONE WHISPER LARGE-V3-TURBO (Q5_0) ---
     private const val WHISPER_TURBO_Q5_URL = "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo-q5_0.bin"
     private const val WHISPER_TURBO_Q5_FILE = "ggml-large-v3-turbo-q5_0.bin"
 
-    // Chiavi Preferenze
     private const val PREF_MODEL_TYPE = "transcription_model_type"
 
-    // Tipi di modello supportati
     const val TYPE_VOSK = "vosk"
-    const val TYPE_WHISPER_BASE = "whisper"          // Base
-    const val TYPE_WHISPER_SMALL = "whisper_small"   // Small Standard
-    const val TYPE_WHISPER_SMALL_Q5 = "whisper_small_q5" // Small 5-bit
-    const val TYPE_WHISPER_SMALL_Q8 = "whisper_small_q8" // Small 8-bit
-    const val TYPE_WHISPER_TURBO_Q5 = "whisper_turbo_q5" // Large-v3-Turbo Q5_0
-    const val TYPE_HYBRID = "hybrid"                 // Vosk + Whisper Base
+    const val TYPE_WHISPER_BASE = "whisper"
+    const val TYPE_WHISPER_SMALL = "whisper_small"
+    const val TYPE_WHISPER_SMALL_Q5 = "whisper_small_q5"
+    const val TYPE_WHISPER_SMALL_Q8 = "whisper_small_q8"
+    const val TYPE_WHISPER_TURBO_Q5 = "whisper_turbo_q5"
+    const val TYPE_HYBRID = "hybrid"
+
+    // GGML magic header ("lmgg" little-endian = 0x67676d6c)
+    private val GGML_MAGIC_BYTES = byteArrayOf(0x6c, 0x6d, 0x67, 0x67)
+    private val GGMF_MAGIC_BYTES = byteArrayOf(0x66, 0x6d, 0x67, 0x67)
+    private val GGMJT_MAGIC_BYTES = byteArrayOf(0x74, 0x6a, 0x6d, 0x67)
+
+    private fun getModelsDir(context: Context): File {
+        return File(context.filesDir, MODELS_SUBDIR).apply {
+            if (!exists()) mkdirs()
+        }
+    }
+
+    internal fun resolveSafeZipEntryFile(targetDir: File, entryName: String): File {
+        if (entryName.isBlank() || entryName.contains('\u0000') || entryName.startsWith("/") || entryName.startsWith("\\")) {
+            throw SecurityException("Percorso voce ZIP non valido.")
+        }
+        val canonicalRoot = targetDir.canonicalPath + File.separator
+        val candidate = File(targetDir, entryName)
+        val canonicalCandidate = candidate.canonicalPath
+        if (canonicalCandidate != targetDir.canonicalPath && !canonicalCandidate.startsWith(canonicalRoot)) {
+            throw SecurityException("Tentativo Zip Slip bloccato.")
+        }
+        return candidate
+    }
+
+    internal fun hasValidZipMagic(file: File): Boolean {
+        if (!file.exists() || file.length() < 4) return false
+        return try {
+            FileInputStream(file).use { fis ->
+                val h = ByteArray(4)
+                fis.read(h) == 4 && h[0] == 0x50.toByte() && h[1] == 0x4b.toByte() &&
+                    (h[2] == 0x03.toByte() || h[2] == 0x05.toByte() || h[2] == 0x07.toByte())
+            }
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    internal fun hasValidGgmlMagic(file: File): Boolean {
+        if (!file.exists() || file.length() < 16) return false
+        return try {
+            FileInputStream(file).use { fis ->
+                val h = ByteArray(4)
+                fis.read(h) == 4 && (
+                    h.contentEquals(GGML_MAGIC_BYTES) ||
+                        h.contentEquals(GGMF_MAGIC_BYTES) ||
+                        h.contentEquals(GGMJT_MAGIC_BYTES)
+                    )
+            }
+        } catch (_: Exception) {
+            false
+        }
+    }
 
     fun setModelType(context: Context, type: String) {
         SecurePrefs.get(context).edit().putString(PREF_MODEL_TYPE, type).apply()
@@ -94,36 +145,36 @@ object AudioTranscriber {
 
     fun isModelAvailable(context: Context): Boolean {
         val type = getModelType(context)
-        val filesDir = context.getExternalFilesDir(null)
+        val modelsDir = getModelsDir(context)
 
-        val hasVosk = File(filesDir, VOSK_DIR_NAME).let { it.exists() && it.isDirectory && (it.list()?.isNotEmpty() == true) }
+        val hasVosk = File(modelsDir, VOSK_DIR_NAME).let { it.exists() && it.isDirectory && (it.list()?.isNotEmpty() == true) }
 
         return when (type) {
             TYPE_VOSK -> hasVosk
             TYPE_HYBRID -> {
-                val hasWhisperBase = File(filesDir, WHISPER_BASE_FILE).let { it.exists() && it.length() > 0 }
+                val hasWhisperBase = File(modelsDir, WHISPER_BASE_FILE).let { it.exists() && hasValidGgmlMagic(it) }
                 hasVosk && hasWhisperBase
             }
             else -> {
                 val fileName = getCurrentWhisperFileName(type) ?: return false
-                File(filesDir, fileName).let { it.exists() && it.length() > 0 }
+                File(modelsDir, fileName).let { it.exists() && hasValidGgmlMagic(it) }
             }
         }
     }
 
     fun getModelSize(context: Context): String {
         val type = getModelType(context)
-        val filesDir = context.getExternalFilesDir(null)
+        val modelsDir = getModelsDir(context)
         var totalSize = 0L
 
         val whisperFile = getCurrentWhisperFileName(type)
         if (whisperFile != null) {
-            val f = File(filesDir, whisperFile)
+            val f = File(modelsDir, whisperFile)
             if (f.exists()) totalSize += f.length()
         }
 
         if (type == TYPE_VOSK || type == TYPE_HYBRID) {
-            val d = File(filesDir, VOSK_DIR_NAME)
+            val d = File(modelsDir, VOSK_DIR_NAME)
             if (d.exists()) {
                 totalSize += d.walkTopDown().filter { it.isFile }.map { it.length() }.sum()
             }
@@ -138,24 +189,22 @@ object AudioTranscriber {
 
     fun deleteModel(context: Context): Boolean {
         val type = getModelType(context)
-        val filesDir = context.getExternalFilesDir(null)
+        val modelsDir = getModelsDir(context)
         var success = true
 
         val whisperFile = getCurrentWhisperFileName(type)
         if (whisperFile != null) {
-            val f = File(filesDir, whisperFile)
+            val f = File(modelsDir, whisperFile)
             if (f.exists()) if (!f.delete()) success = false
         }
 
         if (type == TYPE_VOSK || type == TYPE_HYBRID) {
-            val d = File(filesDir, VOSK_DIR_NAME)
+            val d = File(modelsDir, VOSK_DIR_NAME)
             if (d.exists()) if (!d.deleteRecursively()) success = false
         }
 
         return success
     }
-
-    // --- LOGICA DI DOWNLOAD E INSTALLAZIONE ---
 
     fun downloadAndInstallModel(
         context: Context,
@@ -163,33 +212,53 @@ object AudioTranscriber {
         onSuccess: () -> Unit,
         onError: (String) -> Unit
     ) {
-        val type = getModelType(context)
-        val targetDir = context.getExternalFilesDir(null) ?: run { onError(context.getString(R.string.transcribe_ext_storage_error)); return }
+        val appCtx = context.applicationContext
+        val type = getModelType(appCtx)
+        val targetDir = getModelsDir(appCtx)
 
         Thread {
             try {
                 fun downloadSpecific(url: String, fileName: String?, isZip: Boolean, baseProgress: Int, maxProgress: Int) {
                     if (isZip) {
-                        val zipFile = File(context.cacheDir, "model.zip")
-                        downloadFile(url, zipFile) { p ->
-                            val mapped = baseProgress + (p * (maxProgress - baseProgress) / 100)
-                            onProgress(mapped)
+                        val zipFile = File(appCtx.cacheDir, "model_${System.currentTimeMillis()}.zip")
+                        try {
+                            downloadFile(appCtx, url, zipFile) { p ->
+                                val mapped = baseProgress + (p * (maxProgress - baseProgress) / 100)
+                                onProgress(mapped)
+                            }
+                            if (!hasValidZipMagic(zipFile)) {
+                                throw IOException("Archivio modello ZIP non valido.")
+                            }
+                            onProgress(maxProgress)
+                            unzipModel(zipFile, targetDir)
+                        } finally {
+                            if (zipFile.exists()) zipFile.delete()
                         }
-                        onProgress(maxProgress)
-                        unzipModel(zipFile, targetDir)
-                        if (zipFile.exists()) zipFile.delete()
                     } else if (fileName != null) {
+                        val tmpFile = File(targetDir, "$fileName.tmp")
                         val targetFile = File(targetDir, fileName)
-                        downloadFile(url, targetFile) { p ->
-                            val mapped = baseProgress + (p * (maxProgress - baseProgress) / 100)
-                            onProgress(mapped)
+                        try {
+                            downloadFile(appCtx, url, tmpFile) { p ->
+                                val mapped = baseProgress + (p * (maxProgress - baseProgress) / 100)
+                                onProgress(mapped)
+                            }
+                            if (!hasValidGgmlMagic(tmpFile)) {
+                                throw IOException("File modello GGML non valido o corrotto.")
+                            }
+                            if (targetFile.exists()) targetFile.delete()
+                            if (!tmpFile.renameTo(targetFile)) {
+                                throw IOException("Impossibile finalizzare il file modello.")
+                            }
+                        } catch (e: Exception) {
+                            if (tmpFile.exists()) tmpFile.delete()
+                            throw e
                         }
                     }
                 }
 
                 if (type == TYPE_HYBRID) {
                     val hasVosk = File(targetDir, VOSK_DIR_NAME).exists()
-                    val hasWhisper = File(targetDir, WHISPER_BASE_FILE).exists()
+                    val hasWhisper = File(targetDir, WHISPER_BASE_FILE).let { it.exists() && hasValidGgmlMagic(it) }
                     if (!hasVosk) downloadSpecific(VOSK_MODEL_URL, null, true, 0, 50)
                     if (!hasWhisper) downloadSpecific(WHISPER_BASE_URL, WHISPER_BASE_FILE, false, 50, 100)
                 } else if (type == TYPE_VOSK) {
@@ -197,52 +266,68 @@ object AudioTranscriber {
                 } else {
                     val url = getCurrentWhisperUrl(type)
                     val fileName = getCurrentWhisperFileName(type)
-
                     if (url != null && fileName != null) {
                         downloadSpecific(url, fileName, false, 0, 100)
                     } else {
-                        throw IOException(context.getString(R.string.transcribe_model_config_missing, type))
+                        throw IOException(appCtx.getString(R.string.transcribe_model_config_missing, type))
                     }
                 }
 
                 onSuccess()
-
             } catch (e: Exception) {
-                Log.e(TAG, "Errore durante il download/installazione", e)
-                onError(e.message ?: context.getString(R.string.transcribe_download_unknown_error))
+                Log.e(TAG, "Errore durante il download/installazione modello (${e.javaClass.simpleName})")
+                onError(e.message ?: appCtx.getString(R.string.transcribe_download_unknown_error))
             }
         }.start()
     }
 
-    private fun downloadFile(url: String, destFile: File, onProgress: (Int) -> Unit) {
-        val client = ApiClient.okHttpClient
+    private fun downloadFile(context: Context, url: String, destFile: File, onProgress: (Int) -> Unit) {
+        if (!url.startsWith("https://")) {
+            throw SecurityException("Download modello consentito solo su HTTPS.")
+        }
+        val client = ApiClient.getExternalHttpClient(context)
         val request = Request.Builder().url(url).build()
-        val response = client.newCall(request).execute()
+        client.newCall(request).execute().use { response ->
+            if (!response.isSuccessful) throw IOException("HTTP ${response.code}")
+            val body = response.body ?: throw IOException("Empty body.")
+            val contentLength = body.contentLength()
+            if (contentLength > MAX_DOWNLOAD_BYTES) {
+                throw IOException("Dimensione modello oltre il limite consentito.")
+            }
 
-        if (!response.isSuccessful) throw IOException("HTTP ${response.code}")
+            body.byteStream().use { input ->
+                FileOutputStream(destFile).use { output ->
+                    val buffer = ByteArray(8 * 1024)
+                    var bytesRead: Int
+                    var totalBytesRead: Long = 0
 
-        val body = response.body ?: throw IOException("Empty body.")
-        val contentLength = body.contentLength()
-
-        body.byteStream().use { input ->
-            FileOutputStream(destFile).use { output ->
-                val buffer = ByteArray(8 * 1024)
-                var bytesRead: Int
-                var totalBytesRead: Long = 0
-
-                while (input.read(buffer).also { bytesRead = it } != -1) {
-                    output.write(buffer, 0, bytesRead)
-                    totalBytesRead += bytesRead
-                    if (contentLength > 0) {
-                        val progress = ((totalBytesRead * 100) / contentLength).toInt()
-                        if (progress % 2 == 0) onProgress(progress)
+                    while (input.read(buffer).also { bytesRead = it } != -1) {
+                        totalBytesRead += bytesRead
+                        if (totalBytesRead > MAX_DOWNLOAD_BYTES) {
+                            throw IOException("Dimensione modello oltre il limite consentito.")
+                        }
+                        output.write(buffer, 0, bytesRead)
+                        if (contentLength > 0) {
+                            val progress = ((totalBytesRead * 100) / contentLength).toInt()
+                            if (progress % 2 == 0) onProgress(progress)
+                        }
                     }
                 }
             }
         }
     }
 
-    // --- LOGICA DI TRASCRIZIONE CON PROGRESSO IN TEMPO REALE ---
+    fun computeSha256Hex(file: File): String {
+        val md = MessageDigest.getInstance("SHA-256")
+        FileInputStream(file).use { fis ->
+            val buf = ByteArray(64 * 1024)
+            var n: Int
+            while (fis.read(buf).also { n = it } != -1) {
+                md.update(buf, 0, n)
+            }
+        }
+        return md.digest().joinToString("") { "%02x".format(it) }
+    }
 
     fun transcribe(
         context: Context,
@@ -289,7 +374,7 @@ object AudioTranscriber {
                 onError = { err -> whisperError = err; latch.countDown() }
             )
 
-            try { latch.await() } catch (e: InterruptedException) { onError(context.getString(R.string.transcribe_interrupted)); return@Thread }
+            try { latch.await() } catch (_: InterruptedException) { onError(context.getString(R.string.transcribe_interrupted)); return@Thread }
 
             onProgress(100, context.getString(R.string.transcribe_processing_done))
 
@@ -323,8 +408,8 @@ object AudioTranscriber {
             return
         }
 
-        val modelFile = File(context.getExternalFilesDir(null), fileName)
-        if (!modelFile.exists()) {
+        val modelFile = File(getModelsDir(context), fileName)
+        if (!modelFile.exists() || !hasValidGgmlMagic(modelFile)) {
             onError(context.getString(R.string.transcribe_model_not_found, fileName))
             return
         }
@@ -352,9 +437,12 @@ object AudioTranscriber {
                     return@Thread
                 }
 
-                onProgress(75, context.getString(R.string.transcribe_neural_processing))
-                val text = WhisperLib.transcribe(contextPtr, resampledFloats)
-                WhisperLib.free(contextPtr)
+                val text = try {
+                    onProgress(75, context.getString(R.string.transcribe_neural_processing))
+                    WhisperLib.transcribe(contextPtr, resampledFloats)
+                } finally {
+                    WhisperLib.free(contextPtr)
+                }
 
                 onProgress(100, context.getString(R.string.transcribe_done))
                 val cleanText = text.trim()
@@ -363,9 +451,8 @@ object AudioTranscriber {
                 } else {
                     onResult(context.getString(R.string.transcribe_no_text))
                 }
-
             } catch (e: Exception) {
-                Log.e(TAG, "Errore Whisper", e)
+                Log.e(TAG, "Errore Whisper (${e.javaClass.simpleName})")
                 onError(context.getString(R.string.transcribe_error_msg, e.message ?: ""))
             }
         }.start()
@@ -417,19 +504,15 @@ object AudioTranscriber {
 
                 onProgress(100, context.getString(R.string.transcribe_completed_short))
                 if (text.isNotBlank()) onResult(text) else onResult(context.getString(R.string.transcribe_no_speech))
-
             } catch (e: Exception) {
-                Log.e(TAG, "Errore Vosk", e)
+                Log.e(TAG, "Errore Vosk (${e.javaClass.simpleName})")
                 onError(context.getString(R.string.transcribe_vosk_error_msg, e.message ?: ""))
             } finally {
                 try { recognizer?.close() } catch (_: Exception) {}
-                // Rilascia esplicitamente il modello nativo Vosk (~45 MB Native Heap) per evitare leak ZRAM/RAM
                 try { model.close() } catch (_: Exception) {}
             }
         }.start()
     }
-
-    // --- UTILITY ---
 
     private fun resampleTo16k(input: FloatArray, sourceSampleRate: Int): FloatArray {
         if (sourceSampleRate == 16000) return input
@@ -455,37 +538,80 @@ object AudioTranscriber {
     }
 
     private fun getVoskModel(context: Context): Model? {
-        val modelPath = File(context.getExternalFilesDir(null), VOSK_DIR_NAME)
-        return if (modelPath.exists()) try { Model(modelPath.absolutePath) } catch (e: Exception) { null } else null
+        val modelPath = File(getModelsDir(context), VOSK_DIR_NAME)
+        return if (modelPath.exists()) try { Model(modelPath.absolutePath) } catch (_: Exception) { null } else null
     }
 
-    private fun unzipModel(zipFile: File, targetDir: File) {
+    internal fun unzipModel(zipFile: File, targetDir: File) {
         val destDir = File(targetDir, VOSK_DIR_NAME)
-        if (destDir.exists()) destDir.deleteRecursively()
+        val stagingDir = File(targetDir, "${VOSK_DIR_NAME}_staging_${System.currentTimeMillis()}")
+        if (stagingDir.exists()) stagingDir.deleteRecursively()
+        stagingDir.mkdirs()
+
         var extractedRootName: String? = null
-        ZipInputStream(BufferedInputStream(FileInputStream(zipFile))).use { zis ->
-            var entry = zis.nextEntry
-            while (entry != null) {
-                if (!entry.name.contains("__MACOSX")) {
-                    val newFile = File(targetDir, entry.name)
-                    if (entry.isDirectory) {
-                        newFile.mkdirs()
-                        if (extractedRootName == null) extractedRootName = entry.name.substringBefore("/")
-                    } else {
-                        newFile.parentFile?.mkdirs()
-                        BufferedOutputStream(FileOutputStream(newFile)).use { bos ->
-                            val buffer = ByteArray(4096)
-                            var len: Int
-                            while (zis.read(buffer).also { len = it } > 0) bos.write(buffer, 0, len)
+        var entryCount = 0
+        var totalUncompressedBytes = 0L
+
+        try {
+            ZipInputStream(BufferedInputStream(FileInputStream(zipFile))).use { zis ->
+                var entry = zis.nextEntry
+                while (entry != null) {
+                    val entryName = entry.name
+                    if (!entryName.contains("__MACOSX")) {
+                        entryCount++
+                        if (entryCount > MAX_ZIP_ENTRIES) {
+                            throw SecurityException("Troppi file nell'archivio ZIP.")
+                        }
+                        val newFile = resolveSafeZipEntryFile(stagingDir, entryName)
+                        if (entry.isDirectory) {
+                            newFile.mkdirs()
+                            if (extractedRootName == null) {
+                                val top = entryName.substringBefore("/").substringBefore("\\")
+                                if (top.isNotBlank() && top != "." && top != "..") {
+                                    extractedRootName = top
+                                }
+                            }
+                        } else {
+                            newFile.parentFile?.mkdirs()
+                            BufferedOutputStream(FileOutputStream(newFile)).use { bos ->
+                                val buffer = ByteArray(4096)
+                                var len: Int
+                                while (zis.read(buffer).also { len = it } > 0) {
+                                    totalUncompressedBytes += len
+                                    if (totalUncompressedBytes > MAX_ZIP_UNCOMPRESSED_BYTES) {
+                                        throw SecurityException("Dimensione decompressa archivio ZIP oltre il limite.")
+                                    }
+                                    bos.write(buffer, 0, len)
+                                }
+                            }
                         }
                     }
+                    zis.closeEntry()
+                    entry = zis.nextEntry
                 }
-                entry = zis.nextEntry
             }
-        }
-        if (extractedRootName != null) {
-            val extractedDir = File(targetDir, extractedRootName!!.removeSuffix("/"))
-            if (extractedDir.exists() && extractedDir.name != VOSK_DIR_NAME) extractedDir.renameTo(destDir)
+
+            val sourceToMove = if (extractedRootName != null) {
+                val candidate = resolveSafeZipEntryFile(stagingDir, extractedRootName!!)
+                if (candidate.exists() && candidate.isDirectory) candidate else stagingDir
+            } else {
+                stagingDir
+            }
+
+            if (destDir.exists()) destDir.deleteRecursively()
+            if (sourceToMove == stagingDir) {
+                if (!stagingDir.renameTo(destDir)) {
+                    throw IOException("Impossibile installare il modello Vosk.")
+                }
+            } else {
+                if (!sourceToMove.renameTo(destDir)) {
+                    throw IOException("Impossibile installare il modello Vosk.")
+                }
+                stagingDir.deleteRecursively()
+            }
+        } catch (e: Exception) {
+            stagingDir.deleteRecursively()
+            throw e
         }
     }
 
@@ -493,14 +619,16 @@ object AudioTranscriber {
         return try {
             val regex = "\"text\"\\s*:\\s*\"(.*?)\"".toRegex()
             regex.find(json)?.groupValues?.get(1) ?: ""
-        } catch (e: Exception) { json }
+        } catch (_: Exception) {
+            ""
+        }
     }
 
     private fun decodeAudioToPCM(inputFile: File): Pair<ByteArray, Int>? {
         val extractor = MediaExtractor()
         var decoder: MediaCodec? = null
         try {
-            try { extractor.setDataSource(inputFile.absolutePath) } catch (e: IOException) { return null }
+            try { extractor.setDataSource(inputFile.absolutePath) } catch (_: IOException) { return null }
             var format: MediaFormat? = null
             var mime = ""
             var sampleRate = 44100

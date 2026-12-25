@@ -28,14 +28,31 @@ object SessionLifecycleHelper {
         "membership_epoch_",
         "private_peer_uid_",
         "last_processed_sys_msg_id_",
-        "session_postponed_"
+        "session_postponed_",
+        "cached_groups_v1_",
+        "cached_members_v1_",
+        "chat_meta_v1_",
+        "draft_group_",
+        "dr_session_",
+        "sk_state_",
+        "sk_members_",
+        "sk_epoch_",
+        "sk_dist_",
+        "e2ee_",
+        "ikm_",
+        "ice_cache_",
+        "active_call_metered_app"
     )
 
     private val ACCOUNT_SCOPED_EXACT_KEYS = listOf(
         "local_db_passphrase",
         "last_notification_timestamp",
         "last_seen_broadcast_id",
-        "last_beta_update_id"
+        "last_beta_update_id",
+        "active_call_metered_app",
+        "remote_kill_code",
+        "remote_kill_code_hash",
+        "user_panic_code_hash"
     )
 
     internal fun isValidHexPassphrase(passHex: String?): Boolean {
@@ -98,6 +115,11 @@ object SessionLifecycleHelper {
         }
 
         if (previousUserId > 0 && newUserId > 0 && previousUserId != newUserId) {
+            PendingMessageManager.clearAllInMemoryAndCancel()
+            try {
+                E2eeSessionOrchestrator.clearAllRuntimeCaches()
+            } catch (_: Throwable) {
+            }
             deleteDatabase()
             val editor = prefs.edit()
             ACCOUNT_SCOPED_EXACT_KEYS.forEach { editor.remove(it) }
@@ -121,7 +143,20 @@ object SessionLifecycleHelper {
             ServiceScheduler.stopServiceAndWatchdog(appContext)
         } catch (_: Exception) {
         }
-        AppDatabase.deleteLocalDatabase(appContext)
+        try {
+            BackgroundUploadManager.cancelAllUploads(appContext)
+            PendingMessageManager.wipeAll(appContext)
+        } catch (_: Exception) {
+        }
+        try {
+            E2eeSessionOrchestrator.clearAllRuntimeCaches()
+        } catch (_: Throwable) {
+        }
+        try {
+            MeteredcaManager.clearCache()
+        } catch (_: Throwable) {
+        }
+        AppDatabase.closeIfOpenAndDelete(appContext)
         try {
             SecurePrefs.get(appContext).edit().clear().commit()
         } catch (_: Exception) {

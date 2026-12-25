@@ -10,7 +10,10 @@ package com.lollo1344.cryptionchat
  */
 object PollingPowerPolicy {
 
-    const val CALL_POLL_DELAY_MS = 1_000L
+    // In chiamata il server fa long-poll (sleep 50ms) e risponde appena arriva un segnale:
+    // nessuna attesa lato client, solo un breve respiro in caso di errore.
+    const val CALL_POLL_DELAY_MS = 0L
+    const val CALL_POLL_ERROR_DELAY_MS = 1_000L
     const val FOREGROUND_POLL_DELAY_MS = 2_500L
     const val SCREEN_ON_BG_POLL_DELAY_MS = 4_000L
     const val SCREEN_OFF_REARM_DELAY_MS = 250L
@@ -53,7 +56,8 @@ object PollingPowerPolicy {
         isDeviceIdleMode: Boolean = false
     ): WaitPlan {
         if (hasActiveCall) {
-            return WaitPlan(delayMs = CALL_POLL_DELAY_MS, useWakeAlarm = false)
+            val delay = if (consecutiveErrors > 0) CALL_POLL_ERROR_DELAY_MS else CALL_POLL_DELAY_MS
+            return WaitPlan(delayMs = delay, useWakeAlarm = false)
         }
 
         if (consecutiveErrors > 0) {
@@ -97,6 +101,20 @@ object PollingPowerPolicy {
         }
 
         return WaitPlan(delayMs = SCREEN_OFF_REARM_DELAY_MS, useWakeAlarm = false)
+    }
+
+    // Backoff esponenziale per retry distribuzioni E2EE bloccate (15s -> 60s -> 5m -> 15m max)
+    const val DIST_BACKOFF_INITIAL_MS = 15_000L
+    const val DIST_BACKOFF_MAX_MS = 15 * 60 * 1000L
+
+    fun computeDistBackoffMs(consecutiveNoProgress: Int): Long {
+        return when {
+            consecutiveNoProgress <= 0 -> 0L
+            consecutiveNoProgress == 1 -> DIST_BACKOFF_INITIAL_MS
+            consecutiveNoProgress == 2 -> 60_000L
+            consecutiveNoProgress == 3 -> 5 * 60 * 1000L
+            else -> DIST_BACKOFF_MAX_MS
+        }
     }
 
     fun shouldSyncKeyDistributions(

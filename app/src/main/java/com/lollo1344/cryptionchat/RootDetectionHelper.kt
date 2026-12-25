@@ -5,11 +5,13 @@ import android.content.pm.PackageManager
 import android.os.Build
 import android.util.Log
 import java.io.BufferedReader
-import java.io.DataOutputStream
 import java.io.File
 import java.io.InputStreamReader
 
 object RootDetectionHelper {
+
+    private const val TAG = "RootDetectionHelper"
+    private val PACKAGE_NAME_REGEX = Regex("^[a-zA-Z0-9._]+$")
 
     fun isDeviceRooted(context: Context): Boolean {
         if (BuildConfig.DEBUG && isEmulator()) return false
@@ -33,52 +35,48 @@ object RootDetectionHelper {
     }
 
     /**
-     * Esegue un comando come SuperUser e restituisce un Pair(Successo: Boolean, Output: String)
+     * Esegue un comando allow-listato con argv esplicito tramite `su -c` senza interpolazione di stringhe arbitrarie.
      */
-    fun executeCommandAsRoot(command: String): Pair<Boolean, String> {
+    private fun executeFixedRootCommand(vararg argv: String): Pair<Boolean, String> {
+        if (argv.isEmpty()) return Pair(false, "Empty command")
         var process: Process? = null
-        var os: DataOutputStream? = null
         var reader: BufferedReader? = null
         var errorReader: BufferedReader? = null
         val output = StringBuilder()
 
-        try {
-            process = Runtime.getRuntime().exec("su")
-            os = DataOutputStream(process.outputStream)
-            os.writeBytes("$command\n")
-            os.writeBytes("exit\n")
-            os.flush()
-
+        return try {
+            process = ProcessBuilder(argv.toList()).start()
             reader = BufferedReader(InputStreamReader(process.inputStream))
             var line: String?
             while (reader.readLine().also { line = it } != null) {
                 output.append(line).append("\n")
             }
-
             errorReader = BufferedReader(InputStreamReader(process.errorStream))
             while (errorReader.readLine().also { line = it } != null) {
                 output.append(line).append("\n")
             }
-
             val exitCode = process.waitFor()
-            return Pair(exitCode == 0, output.toString().trim())
+            Pair(exitCode == 0, output.toString().trim())
         } catch (e: Exception) {
-            Log.e("RootDetectionHelper", "Errore esecuzione comando root", e)
-            return Pair(false, e.message ?: "Errore sconosciuto")
+            Log.e(TAG, "Errore esecuzione comando root (${e.javaClass.simpleName})")
+            Pair(false, e.javaClass.simpleName)
         } finally {
             try {
-                os?.close()
                 reader?.close()
                 errorReader?.close()
                 process?.destroy()
-            } catch (e: Exception) { }
+            } catch (_: Exception) {
+            }
         }
     }
 
+    /**
+     * Disinstalla il pacchetto corrente senza `-k`, cosi' nessun dato residuo dell'app rimane sul dispositivo.
+     */
     fun forceUninstall(context: Context) {
         val packageName = context.packageName
-        if (packageName.isNullOrEmpty()) return
-        executeCommandAsRoot("pm uninstall -k $packageName")
+        if (packageName.isNullOrEmpty() || !PACKAGE_NAME_REGEX.matches(packageName)) return
+        executeFixedRootCommand("su", "-c", "pm", "uninstall", packageName)
     }
 
     private fun checkRootMethod1(): Boolean {
@@ -109,12 +107,12 @@ object RootDetectionHelper {
             try {
                 pm.getPackageInfo(packageName, PackageManager.GET_ACTIVITIES)
                 return true
-            } catch (e: PackageManager.NameNotFoundException) {}
+            } catch (_: PackageManager.NameNotFoundException) {
+            }
         }
         return false
     }
 
-    // Rileva tracce di Magisk/Zygisk nei mount points
     private fun checkRootMethod4(): Boolean {
         return try {
             val lines = File("/proc/mounts").readLines()
@@ -124,7 +122,7 @@ object RootDetectionHelper {
                 }
             }
             false
-        } catch (e: Exception) {
+        } catch (_: Exception) {
             false
         }
     }

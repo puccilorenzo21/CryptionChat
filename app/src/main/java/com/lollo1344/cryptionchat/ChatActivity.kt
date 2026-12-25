@@ -23,6 +23,7 @@ import android.os.Bundle
 import android.os.Environment
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.provider.Settings
 import android.text.Editable
 import android.widget.ScrollView
@@ -90,6 +91,8 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaTypeOrNull
 import okhttp3.MultipartBody
@@ -108,6 +111,7 @@ import java.util.Date
 import java.util.Locale
 import java.util.TimeZone
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicBoolean
 
 private const val TAG = "ChatActivity"
 private const val MIN_RECORDING_DURATION_MS = 1000
@@ -154,7 +158,8 @@ class ChatActivity : BaseActivity(), MessageInteractionListener {
 
     private val uiHandler = Handler(Looper.getMainLooper())
     private lateinit var pollingRunnable: Runnable
-    private val pollingInterval = 4000L
+    private val pollingIntervalGood = 4500L
+    private val pollingIntervalPoor = 8500L
     private var lastDistSyncInChatMs: Long = 0L
     private var lastMenuAdminState: Boolean? = null
     private var lastMenuOtherUserLoaded: Boolean? = null
@@ -162,23 +167,42 @@ class ChatActivity : BaseActivity(), MessageInteractionListener {
     private var lastKnownMessageId: Int = 0
     private var currentAutoDeleteMinutes: Int = 0
     private var lastKnownPendingCount: Int = 0
+    private val isFetchingMessages = AtomicBoolean(false)
+    private val needsFollowUpFetch = AtomicBoolean(false)
+    private var hasLoadedMessagesFromServer = false
+    private val sendMessageMutex = Mutex()
+    private var lastSubmittedText: String? = null
+    private var lastSubmittedElapsedMs: Long = 0L
 
     private val typingHandler = Handler(Looper.getMainLooper())
     private var isTyping = false
     private val TYPING_TIMEOUT = 2500L
-    private val TYPING_KEEPALIVE_MS = 3000L
+    private val TYPING_KEEPALIVE_GOOD_MS = 3500L
+    private val TYPING_KEEPALIVE_POOR_MS = 8000L
     private val stoppedTypingRunnable = Runnable {
         typingHandler.removeCallbacks(keepTypingRunnable)
         if (isTyping) {
             isTyping = false
-            sendTypingStatus(false)
+            if (getBaseNetworkStatus() == NetworkQualityMonitor.NetworkStatus.GOOD &&
+                !PendingMessageManager.isActivelySending(groupId)
+            ) {
+                sendTypingStatus(false)
+            }
         }
     }
     private val keepTypingRunnable: Runnable = object : Runnable {
         override fun run() {
-            if (isTyping && !isFinishing && !isDestroyed) {
-                sendTypingStatus(true)
-                typingHandler.postDelayed(this, TYPING_KEEPALIVE_MS)
+            val netStatus = getBaseNetworkStatus()
+            if (isTyping && !isFinishing && !isDestroyed && netStatus != NetworkQualityMonitor.NetworkStatus.DISCONNECTED) {
+                if (!PendingMessageManager.isActivelySending(groupId)) {
+                    sendTypingStatus(true)
+                }
+                val nextDelay = if (netStatus == NetworkQualityMonitor.NetworkStatus.POOR) {
+                    TYPING_KEEPALIVE_POOR_MS
+                } else {
+                    TYPING_KEEPALIVE_GOOD_MS
+                }
+                typingHandler.postDelayed(this, nextDelay)
             }
         }
     }
@@ -210,7 +234,12 @@ class ChatActivity : BaseActivity(), MessageInteractionListener {
     private var pendingVerifyPeerId: Int = -1
     private var blockedPeerIds: Set<Int> = emptySet()
     private var tofuWarningBanner: LinearLayout? = null
+    private var serverMismatchWarningBanner: LinearLayout? = null
+    private var alignStatusBanner: LinearLayout? = null
     private var hasShownDecryptErrorNotice: Boolean = false
+    private var needsInitialRealign: Boolean = true
+    private var lastAutoRealignedFailedMsgId: Int = 0
+    private var hasActiveDecryptFailure: Boolean = false
 
     private val pickChatBackgroundLauncher = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri: Uri? ->
         uri?.let {
@@ -325,7 +354,13 @@ class ChatActivity : BaseActivity(), MessageInteractionListener {
                 }
                 E2eeSessionOrchestrator.ACTION_IDENTITY_KEY_CHANGED -> {
                     Log.w(TAG, "Broadcast ricevuto: cambio Identity Key rilevato live.")
-                    refreshTofuBlockingUi()
+                    refreshSecurityBanners()
+                }
+                PendingMessageManager.ACTION_PENDING_QUEUE_UPDATED -> {
+                    val updatedGroup = intent.getIntExtra(PendingMessageManager.EXTRA_GROUP_ID, -1)
+                    if (updatedGroup == -1 || updatedGroup == groupId) {
+                        forceLocalUIUpdate()
+                    }
                 }
             }
         }
@@ -375,11 +410,39 @@ class ChatActivity : BaseActivity(), MessageInteractionListener {
         IdentityKeyManager.init(applicationContext)
         X3dhHelper.init(applicationContext)
         SenderKeyHelper.init(applicationContext)
+        PendingMessageManager.init(applicationContext)
+
+        val cachedMeta = LocalChatMetaCache.loadMeta(prefs, groupId)
+        val cachedMembers = LocalChatMetaCache.loadMembers(prefs, groupId)
+        if (cachedMembers.isNotEmpty()) {
+            groupMembers = cachedMembers
+        }
+        if (cachedMeta != null) {
+            isCurrentUserAdmin = cachedMeta.isCurrentUserAdmin
+            currentAdminsOnlyChat = cachedMeta.adminsOnlyChat
+            currentAutoDeleteMinutes = cachedMeta.autoDeleteMinutes
+            currentGroupPictureUrl = cachedMeta.groupPictureUrl
+        }
 
         lastProcessedSystemMsgId = prefs.getInt("last_processed_sys_msg_id_$groupId", -1)
-        currentE2eeVersion = prefs.getInt("e2ee_version_$groupId", 1)
-        currentMembershipEpoch = prefs.getInt("membership_epoch_$groupId", 1)
-        otherUserId = prefs.getInt("private_peer_uid_$groupId", -1)
+        val extraE2eeVersion = intent.getIntExtra("E2EE_VERSION", -1)
+        val extraEpoch = intent.getIntExtra("MEMBERSHIP_EPOCH", -1)
+        val fallbackVer = when {
+            extraE2eeVersion > 0 -> extraE2eeVersion
+            cachedMeta != null && cachedMeta.e2eeVersion > 0 -> cachedMeta.e2eeVersion
+            else -> 1
+        }
+        val fallbackEpoch = when {
+            extraEpoch > 0 -> extraEpoch
+            cachedMeta != null && cachedMeta.membershipEpoch > 0 -> cachedMeta.membershipEpoch
+            else -> 1
+        }
+        currentE2eeVersion = prefs.getInt("e2ee_version_$groupId", fallbackVer)
+        currentMembershipEpoch = prefs.getInt("membership_epoch_$groupId", fallbackEpoch)
+        otherUserId = prefs.getInt("private_peer_uid_$groupId", cachedMeta?.otherUserId ?: -1)
+        if (isPrivateChat && otherUserId <= 0) {
+            otherUserId = groupMembers.firstOrNull { it.userId != userId }?.userId ?: -1
+        }
 
         val isZkActive = prefs.getBoolean("is_zk_$groupId", false)
         if (currentE2eeVersion >= 2) {
@@ -399,6 +462,7 @@ class ChatActivity : BaseActivity(), MessageInteractionListener {
         setupToolbar()
         setupRecyclerView()
         setupInputListeners()
+        updateChatInputState()
 
         // --- CARICAMENTO ISTANTANEO MESSAGGI SALVATI IN LOCALE ---
         loadLocalMessagesFirst()
@@ -409,12 +473,10 @@ class ChatActivity : BaseActivity(), MessageInteractionListener {
             binding.editTextMessage.setSelection(draftText.length)
         }
 
-        if (currentE2eeVersion >= 2 || (currentGroupKey != null && currentGroupIv != null)) {
-            setChatInputEnabled(true)
-            forceLocalUIUpdate()
-        } else {
-            setChatInputEnabled(false, getString(R.string.chat_loading))
-        }
+        // 100% OFFLINE-FIRST: l'input di scrittura è sempre subito attivo (anche offline prima del primo fetch);
+        // se le chiavi non sono ancora in cache, il messaggio viene messo in coda cifrata su SQLCipher e cifrato E2EE alla prima connessione.
+        setChatInputEnabled(true)
+        forceLocalUIUpdate()
 
         binding.closeReplyButton.setOnClickListener { clearReplyState() }
         binding.buttonAttach.setOnClickListener { showAttachmentOptions() }
@@ -450,10 +512,25 @@ class ChatActivity : BaseActivity(), MessageInteractionListener {
                 // --- LOG DI VERIFICA ---
                 Log.d("LocalDB_Check", "📦 DB LOCALE: Trovati ${localMessages.size} messaggi salvati sul telefono per il gruppo $groupId")
 
-                if (localMessages.isNotEmpty()) {
-                    lastServerMessages = localMessages
-                    val items = processMessagesWithDateHeaders(localMessages)
+                if (isPrivateChat && otherUserId <= 0) {
+                    val inferredPeer = localMessages.firstOrNull { it.userId > 0 && it.userId != userId }?.userId ?: -1
+                    if (inferredPeer > 0) {
+                        otherUserId = inferredPeer
+                        if (currentE2eeVersion >= 2) {
+                            currentGroupKey = DoubleRatchetHelper.pairwiseSessionKey(inferredPeer)
+                            currentGroupIv = ""
+                        }
+                    }
+                }
+
+                val pendingMessages = PendingMessageManager.getPendingMessagesAsMessages(groupId)
+                val combined = localMessages + pendingMessages
+                if (combined.isNotEmpty()) {
+                    val items = processMessagesWithDateHeaders(combined)
                     withContext(Dispatchers.Main) {
+                        if (isFinishing || isDestroyed || hasLoadedMessagesFromServer) return@withContext
+                        lastServerMessages = localMessages
+                        messageAdapter.updateEncryptionKeys(currentGroupKey, currentGroupIv)
                         messageAdapter.updateItems(items)
                         binding.recyclerViewMessages.scrollToPosition(items.size - 1)
                     }
@@ -482,29 +559,37 @@ class ChatActivity : BaseActivity(), MessageInteractionListener {
         applyGlassmorphismSettings()
         ChatStatusHolder.currentlyVisibleGroupId = groupId
         messageAdapter.registerReceiver(this)
-        fetchMessages(isTriggeredByBroadcast = false)
-        fetchGroupMembersForMentions()
-        startPolling()
+        val isOnlineNow = getBaseNetworkStatus() != NetworkQualityMonitor.NetworkStatus.DISCONNECTED
         dismissNotification()
-        markAllMessagesAsRead()
+        if (isOnlineNow) {
+            triggerMessageSending(forceAttempt = false)
+            fetchMessages(isTriggeredByBroadcast = false)
+            fetchGroupMembersForMentions()
+            startPolling()
+            markAllMessagesAsRead()
+        } else {
+            stopPolling()
+            forceLocalUIUpdate()
+        }
 
         LocalBroadcastManager.getInstance(this).registerReceiver(
             newMessageReceiver,
             IntentFilter().apply {
                 addAction(NotificationService.ACTION_NEW_MESSAGE_RECEIVED)
                 addAction(E2eeSessionOrchestrator.ACTION_IDENTITY_KEY_CHANGED)
+                addAction(PendingMessageManager.ACTION_PENDING_QUEUE_UPDATED)
             }
         )
 
-        val updateHandler = UpdateHandler(this, installPermissionLauncher)
-        updateHandler.checkForUpdates()
+        if (isOnlineNow) {
+            val updateHandler = UpdateHandler(this, installPermissionLauncher)
+            updateHandler.checkForUpdates()
+        }
 
         isScreenshotWarningSent = false
         ScreenshotDestroyer.startWatching(this) {
             sendScreenshotWarningMessage()
         }
-
-        var currentUploadTempId: String? = null
 
         BackgroundUploadManager.setProgressListener { tempId, text, progress ->
             runOnUiThread {
@@ -512,21 +597,21 @@ class ChatActivity : BaseActivity(), MessageInteractionListener {
                 if (isFinishing || isDestroyed) return@runOnUiThread
 
                 if (progress >= 0) {
-                    currentUploadTempId = tempId
+                    this.currentUploadTempId = tempId
                     binding.uploadProgressLayout.visibility = View.VISIBLE
                     binding.uploadProgressText.text = text
                     binding.uploadProgressBar.isIndeterminate = (progress == 0 && (text.contains("Compressione") || text.contains("Preparazione")))
                     binding.uploadProgressBar.progress = progress
                     binding.uploadPercentageText.text = "$progress%"
                 } else {
-                    currentUploadTempId = null
+                    this.currentUploadTempId = null
                     binding.uploadProgressLayout.visibility = View.GONE
                 }
             }
         }
 
         binding.buttonCancelUpload.setOnClickListener {
-            currentUploadTempId?.let { tempId ->
+            this.currentUploadTempId?.let { tempId ->
                 BackgroundUploadManager.cancelUpload(this, tempId)
                 Toast.makeText(this, getString(R.string.chat_upload_cancelled), Toast.LENGTH_SHORT).show()
             }
@@ -635,8 +720,15 @@ class ChatActivity : BaseActivity(), MessageInteractionListener {
     }
 
     override fun onNetworkStatusChanged(status: NetworkQualityMonitor.NetworkStatus) {
-        if (status != NetworkQualityMonitor.NetworkStatus.DISCONNECTED) {
-            triggerMessageSending()
+        if (status == NetworkQualityMonitor.NetworkStatus.DISCONNECTED) {
+            stopPolling()
+        } else {
+            triggerMessageSending(forceAttempt = true)
+            fetchMessages(isTriggeredByBroadcast = false)
+            if (groupMembers.isEmpty()) {
+                fetchGroupMembersForMentions()
+            }
+            startPolling()
         }
     }
 
@@ -675,7 +767,11 @@ class ChatActivity : BaseActivity(), MessageInteractionListener {
         typingHandler.removeCallbacks(stoppedTypingRunnable)
         typingHandler.removeCallbacks(keepTypingRunnable)
         if (isTyping) {
-            sendTypingStatus(false)
+            if (getBaseNetworkStatus() == NetworkQualityMonitor.NetworkStatus.GOOD &&
+                !PendingMessageManager.isActivelySending(groupId)
+            ) {
+                sendTypingStatus(false)
+            }
             isTyping = false
         }
         LocalBroadcastManager.getInstance(this).unregisterReceiver(newMessageReceiver)
@@ -746,13 +842,22 @@ class ChatActivity : BaseActivity(), MessageInteractionListener {
     ): String? {
         val raw = message.message
         if (raw.startsWith(DoubleRatchetHelper.DR_PREFIX)) {
+            DoubleRatchetHelper.getVaultPlaintextForPayload(raw)?.let { return it }
             val peerId = if (message.userId == userId) otherUserId else message.userId
             if (peerId > 0) {
-                E2eeSessionOrchestrator.decryptPairwiseMessage(applicationContext, userId, peerId, raw)?.let { return it }
+                E2eeSessionOrchestrator.decryptPairwiseMessage(
+                    context = applicationContext,
+                    myUserId = userId,
+                    peerUserId = peerId,
+                    drPayload = raw,
+                    messageId = message.id
+                )?.let { return it }
             }
-            val legacyZkKey = SecurePrefs.get(this).getString("zk_key_$groupId", null)
-            if (!legacyZkKey.isNullOrBlank()) {
-                DoubleRatchetHelper.decryptMessage(legacyZkKey, raw)?.let { return it }
+            if (currentE2eeVersion < 2) {
+                val legacyZkKey = SecurePrefs.get(this).getString("zk_key_$groupId", null)
+                if (!legacyZkKey.isNullOrBlank()) {
+                    DoubleRatchetHelper.decryptMessage(legacyZkKey, raw)?.let { return it }
+                }
             }
             return null
         }
@@ -797,12 +902,12 @@ class ChatActivity : BaseActivity(), MessageInteractionListener {
         }.distinct()
     }
 
-    private fun ensureTofuBannerView(): LinearLayout {
-        tofuWarningBanner?.let { return it }
+    private fun ensureBannerView(existing: LinearLayout?, bgColorHex: String): LinearLayout {
+        if (existing != null) return existing
         val banner = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = android.view.Gravity.CENTER_VERTICAL
-            setBackgroundColor(Color.parseColor("#B71C1C"))
+            setBackgroundColor(Color.parseColor(bgColorHex))
             val padH = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, 14f, resources.displayMetrics).toInt()
             val padV = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, 10f, resources.displayMetrics).toInt()
             setPadding(padH, padV, padH, padV)
@@ -823,17 +928,180 @@ class ChatActivity : BaseActivity(), MessageInteractionListener {
             addView(tv)
         }
         binding.appBarLayout.addView(banner)
+        return banner
+    }
+
+    private fun ensureTofuBannerView(): LinearLayout {
+        val banner = ensureBannerView(tofuWarningBanner, "#B71C1C")
         tofuWarningBanner = banner
         return banner
+    }
+
+    private fun ensureServerMismatchBannerView(): LinearLayout {
+        val banner = ensureBannerView(serverMismatchWarningBanner, "#E65100")
+        serverMismatchWarningBanner = banner
+        return banner
+    }
+
+    private fun ensureAlignStatusBannerView(): LinearLayout {
+        val banner = ensureBannerView(alignStatusBanner, "#1565C0")
+        alignStatusBanner = banner
+        return banner
+    }
+
+    private fun showAlignProgressStep(step: E2eeSessionOrchestrator.RealignStep) {
+        val msgRes = when (step) {
+            E2eeSessionOrchestrator.RealignStep.RENEGOTIATING_SESSION -> R.string.e2ee_align_step_renegotiating
+            E2eeSessionOrchestrator.RealignStep.DISTRIBUTING_SENDER_KEY -> R.string.e2ee_align_step_sender_key
+            E2eeSessionOrchestrator.RealignStep.REQUESTING_PEER_KEYS -> R.string.e2ee_align_step_requesting_peer
+            E2eeSessionOrchestrator.RealignStep.CHECKING_LOCAL_KEYS,
+            E2eeSessionOrchestrator.RealignStep.CHECKING_SERVER_BUNDLE,
+            E2eeSessionOrchestrator.RealignStep.SYNCING_DISTRIBUTIONS,
+            E2eeSessionOrchestrator.RealignStep.CHECKING_PEER_IDENTITY -> R.string.e2ee_align_step_checking
+            else -> null
+        } ?: return
+        runOnUiThread {
+            if (isFinishing || isDestroyed) return@runOnUiThread
+            val banner = ensureAlignStatusBannerView()
+            banner.setBackgroundColor(Color.parseColor("#1565C0"))
+            banner.findViewById<TextView>(android.R.id.text1)?.text = getString(msgRes)
+            banner.setOnClickListener(null)
+            banner.isClickable = false
+            banner.visibility = View.VISIBLE
+            binding.appBarLayout.requestLayout()
+        }
+    }
+
+    private fun refreshSecurityBanners(
+        changedPeers: List<Int> = checkTofuKeyChangedPeers(),
+        showDecryptRecovery: Boolean = hasActiveDecryptFailure
+    ) {
+        refreshTofuBlockingUi(changedPeers)
+        val hasServerMismatch = currentE2eeVersion >= 2 && E2eeSessionOrchestrator.hasServerIdentityMismatch(applicationContext, userId)
+
+        if (hasServerMismatch) {
+            val banner = ensureServerMismatchBannerView()
+            banner.findViewById<TextView>(android.R.id.text1)?.text = getString(R.string.e2ee_server_mismatch_banner)
+            banner.setOnClickListener { showServerIdentityMismatchDialog() }
+            banner.visibility = View.VISIBLE
+            binding.appBarLayout.requestLayout()
+        } else {
+            serverMismatchWarningBanner?.visibility = View.GONE
+        }
+
+        if (showDecryptRecovery && changedPeers.isEmpty() && !hasServerMismatch && currentE2eeVersion >= 2) {
+            val banner = ensureAlignStatusBannerView()
+            banner.setBackgroundColor(Color.parseColor("#4E342E"))
+            banner.findViewById<TextView>(android.R.id.text1)?.text = getString(R.string.e2ee_decrypt_recovery_banner)
+            banner.isClickable = true
+            banner.setOnClickListener { triggerManualRealign() }
+            banner.visibility = View.VISIBLE
+            binding.appBarLayout.requestLayout()
+        } else {
+            alignStatusBanner?.visibility = View.GONE
+        }
+    }
+
+    private fun showServerIdentityMismatchDialog() {
+        if (isFinishing || isDestroyed) return
+        MaterialAlertDialogBuilder(this)
+            .setTitle(getString(R.string.e2ee_server_mismatch_title))
+            .setMessage(getString(R.string.e2ee_server_mismatch_msg))
+            .setPositiveButton(getString(R.string.e2ee_server_mismatch_use_this_device)) { _, _ ->
+                showAlignProgressStep(E2eeSessionOrchestrator.RealignStep.CHECKING_SERVER_BUNDLE)
+                lifecycleScope.launch(Dispatchers.IO) {
+                    val uploaded = E2eeSessionOrchestrator.forceUploadLocalBundleAndBroadcastSync(applicationContext, userId)
+                    val res = if (uploaded) {
+                        E2eeSessionOrchestrator.realignChatKeysSync(
+                            context = applicationContext,
+                            myUserId = userId,
+                            groupId = groupId,
+                            isPrivateChat = isPrivateChat,
+                            peerId = otherUserId,
+                            members = groupMembers,
+                            membershipEpoch = currentMembershipEpoch,
+                            messages = lastServerMessages,
+                            forceRenegotiate = true,
+                            onStep = { step ->
+                                if (step == E2eeSessionOrchestrator.RealignStep.RENEGOTIATING_SESSION ||
+                                    step == E2eeSessionOrchestrator.RealignStep.DISTRIBUTING_SENDER_KEY ||
+                                    step == E2eeSessionOrchestrator.RealignStep.REQUESTING_PEER_KEYS
+                                ) {
+                                    showAlignProgressStep(step)
+                                }
+                            }
+                        )
+                    } else null
+                    withContext(Dispatchers.Main) {
+                        if (isFinishing || isDestroyed) return@withContext
+                        alignStatusBanner?.visibility = View.GONE
+                        val msgRes = if (uploaded && res != null) {
+                            R.string.e2ee_server_mismatch_resolved
+                        } else {
+                            R.string.rekey_upload_failed
+                        }
+                        Toast.makeText(this@ChatActivity, getString(msgRes), Toast.LENGTH_LONG).show()
+                        lastAutoRealignedFailedMsgId = 0
+                        needsInitialRealign = false
+                        refreshSecurityBanners(showDecryptRecovery = false)
+                        fetchMessages(true)
+                    }
+                }
+            }
+            .setNegativeButton(getString(R.string.call_dialog_btn_cancel), null)
+            .show()
+    }
+
+    private fun triggerManualRealign() {
+        if (isFinishing || isDestroyed || currentE2eeVersion < 2) return
+        showAlignProgressStep(E2eeSessionOrchestrator.RealignStep.CHECKING_LOCAL_KEYS)
+        lifecycleScope.launch(Dispatchers.IO) {
+            for (peerId in resolveCandidatePeerIds()) {
+                E2eeSessionOrchestrator.clearRecoveryStateForPeer(applicationContext, peerId, groupId)
+            }
+            val result = E2eeSessionOrchestrator.realignChatKeysSync(
+                context = applicationContext,
+                myUserId = userId,
+                groupId = groupId,
+                isPrivateChat = isPrivateChat,
+                peerId = otherUserId,
+                members = groupMembers,
+                membershipEpoch = currentMembershipEpoch,
+                messages = lastServerMessages,
+                failedMessageIds = lastServerMessages
+                    .filter { !it.isViewOnce && (it.message.startsWith(DoubleRatchetHelper.DR_PREFIX) || it.message.startsWith(SenderKeyHelper.SK_PREFIX)) && DoubleRatchetHelper.getVaultPlaintextForPayload(it.message) == null }
+                    .map { it.id }
+                    .toSet(),
+                forceRenegotiate = true,
+                onStep = { step -> showAlignProgressStep(step) }
+            )
+            withContext(Dispatchers.Main) {
+                if (isFinishing || isDestroyed) return@withContext
+                alignStatusBanner?.visibility = View.GONE
+                val toastText = when (result.status) {
+                    E2eeSessionOrchestrator.RealignStatus.ALIGNED,
+                    E2eeSessionOrchestrator.RealignStatus.AUTO_REPAIRED -> getString(R.string.e2ee_align_done_ok)
+                    E2eeSessionOrchestrator.RealignStatus.RECOVERY_REQUESTED -> getString(R.string.e2ee_align_recovery_requested)
+                    E2eeSessionOrchestrator.RealignStatus.BLOCKED_PEER_KEY_CHANGED -> getString(R.string.rekey_identity_changed_verify)
+                    E2eeSessionOrchestrator.RealignStatus.BLOCKED_SERVER_MISMATCH -> getString(R.string.e2ee_server_mismatch_banner)
+                    E2eeSessionOrchestrator.RealignStatus.PEER_BUNDLE_MISSING -> getString(R.string.safety_peer_key_unavailable)
+                    E2eeSessionOrchestrator.RealignStatus.NETWORK_ERROR -> getString(R.string.rekey_upload_failed)
+                }
+                Toast.makeText(this@ChatActivity, toastText, Toast.LENGTH_LONG).show()
+                refreshSecurityBanners(
+                    changedPeers = if (result.blockedPeerIds.isNotEmpty()) result.blockedPeerIds else checkTofuKeyChangedPeers(),
+                    showDecryptRecovery = (result.status == E2eeSessionOrchestrator.RealignStatus.NETWORK_ERROR)
+                )
+                fetchMessages(true)
+            }
+        }
     }
 
     private fun refreshTofuBlockingUi(changedPeers: List<Int> = checkTofuKeyChangedPeers()) {
         blockedPeerIds = changedPeers.toSet()
         if (changedPeers.isEmpty()) {
             tofuWarningBanner?.visibility = View.GONE
-            if (currentE2eeVersion >= 2 || (currentGroupKey != null && currentGroupIv != null)) {
-                setChatInputEnabled(true)
-            }
+            setChatInputEnabled(true)
             return
         }
 
@@ -859,17 +1127,30 @@ class ChatActivity : BaseActivity(), MessageInteractionListener {
     private fun fetchMessages(isTriggeredByBroadcast: Boolean = false) {
         if (getBaseNetworkStatus() == NetworkQualityMonitor.NetworkStatus.DISCONNECTED) {
             setChatInputEnabled(blockedPeerIds.isEmpty())
-            forceLocalUIUpdate()
+            return
+        }
+        if (!isFetchingMessages.compareAndSet(false, true)) {
+            if (isTriggeredByBroadcast) {
+                needsFollowUpFetch.set(true)
+            }
             return
         }
 
+        val fetchStartedMono = PendingMessageManager.nowMonotonicMs()
         val cacheBuster = System.currentTimeMillis()
         ApiClient.instance.getMessages(groupId = groupId, userId = userId, cacheBuster = cacheBuster).enqueue(object : Callback<ApiResponse<GetMessagesData>> {
             override fun onResponse(call: Call<ApiResponse<GetMessagesData>>, response: Response<ApiResponse<GetMessagesData>>) {
-                if (isFinishing || isDestroyed) return
+                if (isFinishing || isDestroyed) {
+                    isFetchingMessages.set(false)
+                    return
+                }
 
                 if (response.isSuccessful && response.body()?.status == "success") {
-                    val data = response.body()?.data ?: return
+                    val data = response.body()?.data
+                    if (data == null) {
+                        isFetchingMessages.set(false)
+                        return
+                    }
 
                     val prevEpoch = currentMembershipEpoch
                     currentE2eeVersion = data.e2eeVersion
@@ -893,6 +1174,7 @@ class ChatActivity : BaseActivity(), MessageInteractionListener {
                     }
 
                     lifecycleScope.launch(Dispatchers.IO) {
+                        try {
                         val prefs = SecurePrefs.get(this@ChatActivity)
                         var pendingEditor: android.content.SharedPreferences.Editor? = null
                         fun editPrefs(): android.content.SharedPreferences.Editor {
@@ -920,14 +1202,18 @@ class ChatActivity : BaseActivity(), MessageInteractionListener {
                         var activeKey: String?
                         var activeIv: String?
 
+                        var ranRealignThisFetch = false
+                        var realignResult: E2eeSessionOrchestrator.ChatRealignResult? = null
+
                         if (currentE2eeVersion >= 2) {
                             val nowSyncMs = System.currentTimeMillis()
+                            val distIntervalMs = if (hasActiveDecryptFailure) 15_000L else 60_000L
                             if (isTriggeredByBroadcast ||
                                 prevEpoch != currentMembershipEpoch ||
                                 lastDistSyncInChatMs == 0L ||
-                                (nowSyncMs - lastDistSyncInChatMs) >= 30_000L
+                                (nowSyncMs - lastDistSyncInChatMs) >= distIntervalMs
                             ) {
-                                E2eeSessionOrchestrator.syncDistributions(applicationContext, userId, 0)
+                                E2eeSessionOrchestrator.syncDistributionsDetailed(applicationContext, userId, 0)
                                 lastDistSyncInChatMs = nowSyncMs
                             }
 
@@ -935,7 +1221,10 @@ class ChatActivity : BaseActivity(), MessageInteractionListener {
                                 try {
                                     val membersResp = ApiClient.instance.getGroupMembers(groupId = groupId).execute()
                                     if (membersResp.isSuccessful) {
-                                        membersResp.body()?.data?.let { groupMembers = it }
+                                        membersResp.body()?.data?.let {
+                                            groupMembers = it
+                                            LocalChatMetaCache.saveMembers(prefs, groupId, it)
+                                        }
                                     }
                                 } catch (_: Exception) {}
                             }
@@ -950,20 +1239,42 @@ class ChatActivity : BaseActivity(), MessageInteractionListener {
                                         editPrefs().putInt("private_peer_uid_$groupId", resolvedPeer)
                                     }
 
-                                    // Accetta eventuale X3dhInitHeader dall'ultimo messaggio DR1: ricevuto prima di ensurePairwiseSessionSync
+                                    // Accetta eventuale X3dhInitHeader dall'ultimo messaggio DR1: NON view-once
                                     val latestPeerDrMsg = data.messages.lastOrNull {
-                                        it.userId == resolvedPeer && it.message.startsWith(DoubleRatchetHelper.DR_PREFIX)
+                                        !it.isViewOnce && it.userId == resolvedPeer && it.message.startsWith(DoubleRatchetHelper.DR_PREFIX)
                                     }
                                     if (latestPeerDrMsg != null) {
-                                        E2eeSessionOrchestrator.decryptPairwiseMessage(
-                                            applicationContext,
-                                            userId,
-                                            resolvedPeer,
-                                            latestPeerDrMsg.message
+                                        val dec = E2eeSessionOrchestrator.decryptPairwiseMessage(
+                                            context = applicationContext,
+                                            myUserId = userId,
+                                            peerUserId = resolvedPeer,
+                                            drPayload = latestPeerDrMsg.message,
+                                            messageId = latestPeerDrMsg.id
                                         )
+                                        if (dec == null &&
+                                            !DoubleRatchetHelper.hasPairwiseSession(resolvedPeer)
+                                        ) {
+                                            val latestPeerX3dhMsg = data.messages.lastOrNull {
+                                                !it.isViewOnce &&
+                                                    it.userId == resolvedPeer &&
+                                                    it.message.startsWith(DoubleRatchetHelper.DR_PREFIX) &&
+                                                    DoubleRatchetHelper.extractX3dhInitHeader(it.message) != null
+                                            }
+                                            if (latestPeerX3dhMsg != null && latestPeerX3dhMsg.id != latestPeerDrMsg.id) {
+                                                E2eeSessionOrchestrator.decryptPairwiseMessage(
+                                                    context = applicationContext,
+                                                    myUserId = userId,
+                                                    peerUserId = resolvedPeer,
+                                                    drPayload = latestPeerX3dhMsg.message,
+                                                    messageId = latestPeerX3dhMsg.id
+                                                )
+                                            }
+                                        }
                                     }
 
-                                    E2eeSessionOrchestrator.ensurePairwiseSessionSync(applicationContext, userId, resolvedPeer)
+                                    if (!needsInitialRealign) {
+                                        E2eeSessionOrchestrator.ensurePairwiseSessionSync(applicationContext, userId, resolvedPeer)
+                                    }
                                     activeKey = DoubleRatchetHelper.pairwiseSessionKey(resolvedPeer)
                                     activeIv = ""
                                 } else {
@@ -971,23 +1282,27 @@ class ChatActivity : BaseActivity(), MessageInteractionListener {
                                     activeIv = ""
                                 }
                             } else {
-                                E2eeSessionOrchestrator.ensureGroupSenderKeyDistributedSync(
-                                    context = applicationContext,
-                                    myUserId = userId,
-                                    groupId = groupId,
-                                    members = groupMembers,
-                                    membershipEpoch = currentMembershipEpoch
-                                )
+                                if (!needsInitialRealign && groupMembers.isNotEmpty()) {
+                                    E2eeSessionOrchestrator.ensureGroupSenderKeyDistributedSync(
+                                        context = applicationContext,
+                                        myUserId = userId,
+                                        groupId = groupId,
+                                        members = groupMembers,
+                                        membershipEpoch = currentMembershipEpoch
+                                    )
+                                }
                                 activeKey = ""
                                 activeIv = ""
                             }
 
-                            E2eeSessionOrchestrator.syncPeerIdentityKeysSync(
-                                context = applicationContext,
-                                myUserId = userId,
-                                peerIds = resolveCandidatePeerIds(),
-                                minIntervalMs = 5_000L
-                            )
+                            if (!needsInitialRealign) {
+                                E2eeSessionOrchestrator.syncPeerIdentityKeysSync(
+                                    context = applicationContext,
+                                    myUserId = userId,
+                                    peerIds = resolveCandidatePeerIds(),
+                                    minIntervalMs = 60_000L
+                                )
+                            }
                         } else {
                             var isZkActive = prefs.getBoolean("is_zk_$groupId", false)
                             activeKey = if (isZkActive) prefs.getString("zk_key_$groupId", null) else serverKey
@@ -1008,6 +1323,20 @@ class ChatActivity : BaseActivity(), MessageInteractionListener {
 
                         pendingEditor?.apply()
                         pendingEditor = null
+
+                        LocalChatMetaCache.saveMeta(
+                            prefs,
+                            LocalChatMetaCache.CachedChatMeta(
+                                groupId = groupId,
+                                isCurrentUserAdmin = isCurrentUserAdmin,
+                                adminsOnlyChat = currentAdminsOnlyChat,
+                                autoDeleteMinutes = currentAutoDeleteMinutes,
+                                groupPictureUrl = currentGroupPictureUrl,
+                                e2eeVersion = currentE2eeVersion,
+                                membershipEpoch = currentMembershipEpoch,
+                                otherUserId = otherUserId
+                            )
+                        )
 
                         currentGroupKey = activeKey
                         currentGroupIv = activeIv
@@ -1085,8 +1414,81 @@ class ChatActivity : BaseActivity(), MessageInteractionListener {
                         }
 
                         LocalMessageManager.saveMessages(this@ChatActivity, groupId, validMessagesForUi)
+                        PendingMessageManager.reconcileWithServerMessages(
+                            context = applicationContext,
+                            groupId = groupId,
+                            serverMessages = validMessagesForUi,
+                            fetchStartedMonotonicMs = fetchStartedMono
+                        )
                         val changedPeers = checkTofuKeyChangedPeers()
-                        if (failedMessageIds.isNotEmpty() && currentE2eeVersion >= 2) {
+                        val latestFailedId = failedMessageIds.maxOrNull() ?: 0
+                        val hasPeersReady = if (isPrivateChat) otherUserId > 0 else groupMembers.isNotEmpty()
+                        val shouldRunSingleRealign = currentE2eeVersion >= 2 && changedPeers.isEmpty() && hasPeersReady && (
+                            needsInitialRealign || (failedMessageIds.isNotEmpty() && latestFailedId > lastAutoRealignedFailedMsgId)
+                        )
+                        if (shouldRunSingleRealign && !ranRealignThisFetch) {
+                            ranRealignThisFetch = true
+                            val postDecryptRealign = E2eeSessionOrchestrator.realignChatKeysSync(
+                                context = applicationContext,
+                                myUserId = userId,
+                                groupId = groupId,
+                                isPrivateChat = isPrivateChat,
+                                peerId = otherUserId,
+                                members = groupMembers,
+                                membershipEpoch = currentMembershipEpoch,
+                                messages = data.messages,
+                                failedMessageIds = failedMessageIds,
+                                forceRenegotiate = false,
+                                onStep = { step ->
+                                    if (step == E2eeSessionOrchestrator.RealignStep.RENEGOTIATING_SESSION ||
+                                        step == E2eeSessionOrchestrator.RealignStep.DISTRIBUTING_SENDER_KEY ||
+                                        step == E2eeSessionOrchestrator.RealignStep.REQUESTING_PEER_KEYS
+                                    ) {
+                                        showAlignProgressStep(step)
+                                    }
+                                }
+                            )
+                            realignResult = postDecryptRealign
+                            // Commit flags ONLY after non-network-error completion
+                            if (postDecryptRealign.status != E2eeSessionOrchestrator.RealignStatus.NETWORK_ERROR) {
+                                needsInitialRealign = false
+                                if (latestFailedId > lastAutoRealignedFailedMsgId) {
+                                    lastAutoRealignedFailedMsgId = latestFailedId
+                                }
+                            }
+                            if (failedMessageIds.isNotEmpty()) {
+                                // Se il riallineamento ha accettato un nuovo handshake o distribuzioni, ri-decifra subito
+                                var recoveredAny = false
+                                for (idx in validMessagesForUi.indices) {
+                                    val orig = data.messages[idx]
+                                    if (!failedMessageIds.contains(orig.id)) continue
+                                    val retryDec = decryptMessageText(orig, serverKey, serverIv)
+                                    if (retryDec != null) {
+                                        recoveredAny = true
+                                        failedMessageIds.remove(orig.id)
+                                        if (orig.fileId != null) {
+                                            try {
+                                                val meta = Gson().fromJson(retryDec, FileMetadata::class.java)
+                                                validMessagesForUi[idx] = orig.copy(
+                                                    fileName = meta.name,
+                                                    fileMimeType = meta.mime,
+                                                    fileSize = meta.size,
+                                                    audioDuration = meta.duration,
+                                                    messageType = meta.msgType ?: orig.messageType
+                                                )
+                                            } catch (_: Exception) {}
+                                        }
+                                    }
+                                }
+                                if (recoveredAny) {
+                                    LocalMessageManager.saveMessages(this@ChatActivity, groupId, validMessagesForUi)
+                                    hasDecryptFailure = failedMessageIds.isNotEmpty()
+                                }
+                            }
+                        } else if (failedMessageIds.isNotEmpty() && currentE2eeVersion >= 2 && changedPeers.isEmpty() &&
+                            realignResult?.status != E2eeSessionOrchestrator.RealignStatus.RECOVERY_REQUESTED &&
+                            realignResult?.status != E2eeSessionOrchestrator.RealignStatus.BLOCKED_SERVER_MISMATCH
+                        ) {
                             E2eeSessionOrchestrator.healUndecryptableMessagesAsync(
                                 context = applicationContext,
                                 myUserId = userId,
@@ -1097,8 +1499,12 @@ class ChatActivity : BaseActivity(), MessageInteractionListener {
                             )
                         }
 
+                        hasActiveDecryptFailure = hasDecryptFailure
+                        val finalChangedPeers = checkTofuKeyChangedPeers()
+
                         withContext(Dispatchers.Main) {
                             if (isFinishing || isDestroyed) return@withContext
+                            hasLoadedMessagesFromServer = true
                             messageAdapter.updateEncryptionKeys(currentGroupKey, currentGroupIv)
                             updateToolbarUI()
 
@@ -1124,7 +1530,7 @@ class ChatActivity : BaseActivity(), MessageInteractionListener {
                                 messageAdapter.updateItems(emptyList())
                             }
 
-                            refreshTofuBlockingUi(changedPeers)
+                            refreshSecurityBanners(finalChangedPeers, showDecryptRecovery = hasDecryptFailure)
                             if (hasDecryptFailure && currentE2eeVersion >= 2 && !hasShownDecryptErrorNotice) {
                                 hasShownDecryptErrorNotice = true
                                 Toast.makeText(
@@ -1134,16 +1540,31 @@ class ChatActivity : BaseActivity(), MessageInteractionListener {
                                 ).show()
                             }
                         }
+                        } finally {
+                            isFetchingMessages.set(false)
+                            if (needsFollowUpFetch.compareAndSet(true, false)) {
+                                uiHandler.post {
+                                    if (!isFinishing && !isDestroyed) {
+                                        fetchMessages(isTriggeredByBroadcast = true)
+                                    }
+                                }
+                            }
+                        }
                     }
-                } else if (!isTriggeredByBroadcast) {
-                    Toast.makeText(this@ChatActivity, getString(R.string.chat_load_error, response.body()?.message ?: ""), Toast.LENGTH_SHORT).show()
+                } else {
+                    isFetchingMessages.set(false)
+                    if (!isTriggeredByBroadcast && lastServerMessages.isEmpty()) {
+                        Toast.makeText(this@ChatActivity, getString(R.string.chat_load_error, response.body()?.message ?: ""), Toast.LENGTH_SHORT).show()
+                    }
                 }
             }
 
             override fun onFailure(call: Call<ApiResponse<GetMessagesData>>, t: Throwable) {
+                isFetchingMessages.set(false)
                 Log.d(TAG, "FetchMessages non completato (offline): ${t.message}")
                 if (!isTriggeredByBroadcast) {
                     runOnUiThread {
+                        if (isFinishing || isDestroyed) return@runOnUiThread
                         refreshTofuBlockingUi()
                         forceLocalUIUpdate()
                     }
@@ -1168,10 +1589,22 @@ class ChatActivity : BaseActivity(), MessageInteractionListener {
             } else {
                 lastKnownPendingCount = pendingCount
             }
+        } else {
+            lastKnownPendingCount = 0
+            messageAdapter.updateItems(emptyList())
         }
     }
 
     private fun sendMessage(messageText: String) {
+        val trimmedText = messageText.trim()
+        if (trimmedText.isEmpty()) return
+
+        // Protezione anti-doppio tap ravvicinato (bounce / tap multipli mentre parte la coroutine)
+        val nowElapsed = SystemClock.elapsedRealtime()
+        if (trimmedText == lastSubmittedText && (nowElapsed - lastSubmittedElapsedMs) < 600L) {
+            return
+        }
+
         val blocked = checkTofuKeyChangedPeers()
         if (blocked.isNotEmpty()) {
             refreshTofuBlockingUi(blocked)
@@ -1179,17 +1612,29 @@ class ChatActivity : BaseActivity(), MessageInteractionListener {
             return
         }
 
+        lastSubmittedText = trimmedText
+        lastSubmittedElapsedMs = nowElapsed
+
         typingHandler.removeCallbacks(stoppedTypingRunnable)
         typingHandler.removeCallbacks(keepTypingRunnable)
         if (isTyping) {
             isTyping = false
-            sendTypingStatus(false)
+            // Su rete debole o assente evitiamo di saturare l'uplink con update_typing_status(false)
+            // proprio nell'istante in cui deve partire prioritariamente send_message.
+            if (getBaseNetworkStatus() == NetworkQualityMonitor.NetworkStatus.GOOD) {
+                sendTypingStatus(false)
+            }
         }
 
-        val replyToId = replyingToMessage?.id
+        val replySnapshot = replyingToMessage
+        val replyToId = replySnapshot?.id?.takeIf { it > 0 }
+        val replyToUsername = replySnapshot?.username
+        val replyToContent = replySnapshot?.let {
+            if (it.tempId != null) it.message else (decryptMessageText(it) ?: it.message)
+        }
         val isViewOnce = binding.buttonViewOnce.isChecked
 
-        val hasAtTutti = messageText.contains("@tutti", ignoreCase = true) || messageText.contains("@all", ignoreCase = true) || messageText.contains("@${getString(R.string.mention_all)}", ignoreCase = true)
+        val hasAtTutti = trimmedText.contains("@tutti", ignoreCase = true) || trimmedText.contains("@all", ignoreCase = true) || trimmedText.contains("@${getString(R.string.mention_all)}", ignoreCase = true)
         val validMentionedIds = mutableSetOf<Int>()
 
         if (hasAtTutti) {
@@ -1197,7 +1642,7 @@ class ChatActivity : BaseActivity(), MessageInteractionListener {
             validMentionedIds.addAll(validGroupMembers.map { it.userId })
         } else {
             for ((mentionText, mId) in mentionedUsersMap) {
-                if (messageText.contains(mentionText, ignoreCase = true) && mId != 0) {
+                if (trimmedText.contains(mentionText, ignoreCase = true) && mId != 0) {
                     validMentionedIds.add(mId)
                 }
             }
@@ -1208,136 +1653,98 @@ class ChatActivity : BaseActivity(), MessageInteractionListener {
         sdf.timeZone = TimeZone.getTimeZone("UTC")
         val currentUtcTimestamp = sdf.format(Date())
 
-        if (currentE2eeVersion >= 2) {
-            lifecycleScope.launch {
-                val encResult = withContext(Dispatchers.IO) {
-                    if (isPrivateChat) {
-                        var peerId = otherUserId.takeIf { it > 0 } ?: groupMembers.firstOrNull { it.userId != userId }?.userId ?: -1
-                        if (peerId <= 0) {
-                            try {
-                                val resp = ApiClient.instance.getGroupMembers(groupId = groupId).execute()
-                                if (resp.isSuccessful) {
-                                    resp.body()?.data?.let { groupMembers = it }
-                                    peerId = groupMembers.firstOrNull { it.userId != userId }?.userId ?: -1
-                                }
-                            } catch (_: Exception) {}
-                        }
-                        if (peerId <= 0) return@withContext Pair<String?, List<Int>>(null, emptyList())
-                        otherUserId = peerId
-                        SecurePrefs.get(this@ChatActivity).edit().putInt("private_peer_uid_$groupId", peerId).commit()
-
-                        E2eeSessionOrchestrator.syncDistributions(applicationContext, userId, 0)
-                        E2eeSessionOrchestrator.syncPeerIdentityKeysSync(
-                            context = applicationContext,
-                            myUserId = userId,
-                            peerIds = listOf(peerId),
-                            minIntervalMs = 2_000L
-                        )
-                        val changedNow = checkTofuKeyChangedPeers()
-                        if (changedNow.isNotEmpty()) return@withContext Pair(null, changedNow)
-                        val pwRes = E2eeSessionOrchestrator.ensurePairwiseSessionSync(applicationContext, userId, peerId)
-                        if (pwRes.keyChanged) return@withContext Pair(null, listOf(peerId))
-                        if (!pwRes.ready) return@withContext Pair(null, emptyList())
-
-                        val pwKey = DoubleRatchetHelper.pairwiseSessionKey(peerId)
-                        currentGroupKey = pwKey
-                        currentGroupIv = ""
-                        Pair(DoubleRatchetHelper.encryptMessage(pwKey, messageText), emptyList())
-                    } else {
-                        if (groupMembers.isEmpty()) {
-                            try {
-                                val resp = ApiClient.instance.getGroupMembers(groupId = groupId).execute()
-                                if (resp.isSuccessful) {
-                                    resp.body()?.data?.let { groupMembers = it }
-                                }
-                            } catch (_: Exception) {}
-                        }
-                        E2eeSessionOrchestrator.syncDistributions(applicationContext, userId, 0)
-                        E2eeSessionOrchestrator.syncPeerIdentityKeysSync(
-                            context = applicationContext,
-                            myUserId = userId,
-                            peerIds = resolveCandidatePeerIds(),
-                            minIntervalMs = 2_000L
-                        )
-                        val changedNow = checkTofuKeyChangedPeers()
-                        if (changedNow.isNotEmpty()) return@withContext Pair(null, changedNow)
-                        val grpRes = E2eeSessionOrchestrator.ensureGroupSenderKeyDistributedSync(
-                            applicationContext, userId, groupId, groupMembers, currentMembershipEpoch
-                        )
-                        if (grpRes.blockedPeers.isNotEmpty()) {
-                            return@withContext Pair(null, grpRes.blockedPeers)
-                        }
-                        Pair(SenderKeyHelper.encryptGroupMessage(groupId, userId, messageText), emptyList())
-                    }
-                }
-
-                if (isFinishing || isDestroyed) return@launch
-                if (encResult.second.isNotEmpty()) {
-                    refreshTofuBlockingUi(encResult.second)
-                    Toast.makeText(this@ChatActivity, getString(R.string.chat_send_blocked_peer), Toast.LENGTH_LONG).show()
-                    return@launch
-                }
-                val encryptedMessage = encResult.first
-                if (encryptedMessage == null) {
-                    Toast.makeText(this@ChatActivity, getString(R.string.chat_e2ee_v2_bundle_error), Toast.LENGTH_LONG).show()
-                    return@launch
-                }
-
-                messageAdapter.updateEncryptionKeys(currentGroupKey, currentGroupIv)
-                val pendingMsg = PendingMessage(
-                    tempId = UUID.randomUUID().toString(),
-                    userId = userId,
-                    groupId = groupId,
-                    encryptedMessage = encryptedMessage,
-                    replyToMessageId = replyToId,
-                    isViewOnce = isViewOnce,
-                    mentionedUsersJson = mentionedUsersJson,
-                    plainText = messageText,
-                    username = username,
-                    timestamp = currentUtcTimestamp,
-                    isTextOnly = true
-                )
-
-                PendingMessageManager.addMessage(pendingMsg)
-                binding.editTextMessage.text?.clear()
-                clearReplyState()
-                if (isViewOnce) binding.buttonViewOnce.isChecked = false
-                mentionedUsersMap.clear()
-                forceLocalUIUpdate()
-
-                triggerMessageSending()
-            }
-            return
+        // SVUOTA SUBITO L'INPUT SUL MAIN THREAD PRIMA DI QUALSIASI IO (<16ms):
+        if (binding.editTextMessage.text?.toString()?.trim() == trimmedText) {
+            binding.editTextMessage.text?.clear()
+            SecurePrefs.get(this).edit().remove("draft_group_$groupId").apply()
         }
-
-        if (currentGroupKey == null || currentGroupIv == null) {
-            Toast.makeText(this, getString(R.string.chat_keys_unavailable_error), Toast.LENGTH_LONG).show()
-            return
-        }
-        val encryptedMessage = EncryptionHelper.encrypt(messageText, currentGroupKey!!, currentGroupIv!!) ?: return
-
-        val pendingMsg = PendingMessage(
-            tempId = UUID.randomUUID().toString(),
-            userId = userId,
-            groupId = groupId,
-            encryptedMessage = encryptedMessage,
-            replyToMessageId = replyToId,
-            isViewOnce = isViewOnce,
-            mentionedUsersJson = mentionedUsersJson,
-            plainText = messageText,
-            username = username,
-            timestamp = currentUtcTimestamp,
-            isTextOnly = true
-        )
-
-        PendingMessageManager.addMessage(pendingMsg)
-        binding.editTextMessage.text?.clear()
         clearReplyState()
         if (isViewOnce) binding.buttonViewOnce.isChecked = false
         mentionedUsersMap.clear()
+
+        val tempId = UUID.randomUUID().toString()
+
+        // 1. UI OTTIMISTICA ISTANTANEA + PERSISTENZA IMMEDIATA SU SQLCIPHER (100% offline-ready)
+        val optimisticMsg = PendingMessage(
+            tempId = tempId,
+            userId = userId,
+            groupId = groupId,
+            encryptedMessage = "",
+            replyToMessageId = replyToId,
+            isViewOnce = isViewOnce,
+            mentionedUsersJson = mentionedUsersJson,
+            plainText = trimmedText,
+            username = username,
+            timestamp = currentUtcTimestamp,
+            replyToUsername = replyToUsername,
+            replyToContent = replyToContent,
+            isTextOnly = true,
+            isPrivateChat = isPrivateChat,
+            groupName = groupName,
+            e2eeVersion = currentE2eeVersion
+        )
+        PendingMessageManager.addMessage(optimisticMsg)
         forceLocalUIUpdate()
 
-        triggerMessageSending()
+        // 2. FAST-PATH CRITTOGRAFICO PURAMENTE LOCALE (zero chiamate di rete!).
+        // Se la sessione/chiave è ancora "fredda" (prima chat mai aperta online), il messaggio NON viene rimosso:
+        // resta al sicuro in `pending_outbox` e il worker FIFO di PendingMessageManager negozierà le chiavi alla prima rete utile.
+        lifecycleScope.launch {
+            sendMessageMutex.withLock {
+                withContext(Dispatchers.IO) {
+                    PendingMessageManager.withGroupCryptoLock(groupId) {
+                        if (currentE2eeVersion >= 2) {
+                            if (isPrivateChat) {
+                                val peerId = otherUserId.takeIf { it > 0 }
+                                    ?: groupMembers.firstOrNull { it.userId != userId }?.userId
+                                    ?: -1
+                                if (peerId > 0 &&
+                                    DoubleRatchetHelper.hasPairwiseSession(peerId) &&
+                                    IdentityKeyManager.isIdentityAllowedForSend(applicationContext, peerId)
+                                ) {
+                                    otherUserId = peerId
+                                    val pwKey = DoubleRatchetHelper.pairwiseSessionKey(peerId)
+                                    currentGroupKey = pwKey
+                                    currentGroupIv = ""
+                                    val encrypted = DoubleRatchetHelper.encryptMessage(pwKey, trimmedText)
+                                    if (!encrypted.isNullOrBlank()) {
+                                        PendingMessageManager.markMessageEncrypted(tempId, encrypted, e2eeVersion = 2)
+                                    }
+                                }
+                            } else {
+                                if (E2eeSessionOrchestrator.canEncryptGroupLocallyFast(
+                                        context = applicationContext,
+                                        myUserId = userId,
+                                        groupId = groupId,
+                                        members = groupMembers,
+                                        membershipEpoch = currentMembershipEpoch
+                                    )
+                                ) {
+                                    val encrypted = SenderKeyHelper.encryptGroupMessage(groupId, userId, trimmedText)
+                                    if (!encrypted.isNullOrBlank()) {
+                                        PendingMessageManager.markMessageEncrypted(tempId, encrypted, e2eeVersion = 2)
+                                    }
+                                }
+                            }
+                        } else {
+                            val key = currentGroupKey
+                            val iv = currentGroupIv
+                            if (!key.isNullOrBlank() && !iv.isNullOrBlank()) {
+                                val encrypted = EncryptionHelper.encrypt(trimmedText, key, iv)
+                                if (!encrypted.isNullOrBlank()) {
+                                    PendingMessageManager.markMessageEncrypted(tempId, encrypted, e2eeVersion = 1)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (!isFinishing && !isDestroyed) {
+                messageAdapter.updateEncryptionKeys(currentGroupKey, currentGroupIv)
+            }
+            triggerMessageSending(forceAttempt = true)
+        }
     }
 
     override fun onTranscribeAudioClicked(message: Message) {
@@ -1386,7 +1793,12 @@ class ChatActivity : BaseActivity(), MessageInteractionListener {
         val imageView = view.findViewById<PhotoView>(R.id.full_screen_image)
         val closeButton = view.findViewById<ImageButton>(R.id.close_button)
 
-        val localFile = FileUtils.getLocalFile(this, message)
+        val primaryLocalFile = FileUtils.getLocalFile(this, message)
+        val localFile = if (primaryLocalFile.exists() && primaryLocalFile.length() > 0L) {
+            primaryLocalFile
+        } else {
+            message.fileUrl?.takeIf { !it.startsWith("content://") && !it.startsWith("file://") }?.let { File(it) } ?: primaryLocalFile
+        }
 
         if (localFile.exists()) {
             Glide.with(this)
@@ -1937,7 +2349,12 @@ class ChatActivity : BaseActivity(), MessageInteractionListener {
             return
         }
 
-        val replyToId = replyingToMessage?.id
+        val replySnapshot = replyingToMessage
+        val replyToId = replySnapshot?.id?.takeIf { it > 0 }
+        val replyToUsername = replySnapshot?.username
+        val replyToContent = replySnapshot?.let {
+            if (it.tempId != null) it.message else (decryptMessageText(it) ?: it.message)
+        }
         val isViewOnce = binding.buttonViewOnce.isChecked
 
         val safeCaption = caption ?: ""
@@ -1956,120 +2373,9 @@ class ChatActivity : BaseActivity(), MessageInteractionListener {
         }
         val mentionedUsersJson = if (validMentionedIds.isNotEmpty()) Gson().toJson(validMentionedIds) else null
 
-        if (currentE2eeVersion >= 2) {
-            lifecycleScope.launch {
-                val prep = withContext(Dispatchers.IO) {
-                    if (isPrivateChat) {
-                        var peerId = otherUserId.takeIf { it > 0 } ?: groupMembers.firstOrNull { it.userId != userId }?.userId ?: -1
-                        if (peerId <= 0) {
-                            try {
-                                val resp = ApiClient.instance.getGroupMembers(groupId = groupId).execute()
-                                if (resp.isSuccessful) {
-                                    resp.body()?.data?.let { groupMembers = it }
-                                    peerId = groupMembers.firstOrNull { it.userId != userId }?.userId ?: -1
-                                }
-                            } catch (_: Exception) {}
-                        }
-                        if (peerId <= 0) return@withContext Triple<String?, List<Int>, ((String) -> String?)?>(null, emptyList(), null)
-                        otherUserId = peerId
-
-                        E2eeSessionOrchestrator.syncDistributions(applicationContext, userId, 0)
-                        E2eeSessionOrchestrator.syncPeerIdentityKeysSync(
-                            context = applicationContext,
-                            myUserId = userId,
-                            peerIds = listOf(peerId),
-                            minIntervalMs = 2_000L
-                        )
-                        val changedNow = checkTofuKeyChangedPeers()
-                        if (changedNow.isNotEmpty()) return@withContext Triple(null, changedNow, null)
-                        val pwRes = E2eeSessionOrchestrator.ensurePairwiseSessionSync(applicationContext, userId, peerId)
-                        if (pwRes.keyChanged) return@withContext Triple(null, listOf(peerId), null)
-                        if (!pwRes.ready) return@withContext Triple(null, emptyList(), null)
-
-                        val pwKey = DoubleRatchetHelper.pairwiseSessionKey(peerId)
-                        currentGroupKey = pwKey
-                        currentGroupIv = ""
-                        val encryptor: (String) -> String? = { metaJson ->
-                            DoubleRatchetHelper.encryptMessage(pwKey, metaJson)
-                        }
-                        Triple(pwKey, emptyList(), encryptor)
-                    } else {
-                        if (groupMembers.isEmpty()) {
-                            try {
-                                val resp = ApiClient.instance.getGroupMembers(groupId = groupId).execute()
-                                if (resp.isSuccessful) {
-                                    resp.body()?.data?.let { groupMembers = it }
-                                }
-                            } catch (_: Exception) {}
-                        }
-                        E2eeSessionOrchestrator.syncDistributions(applicationContext, userId, 0)
-                        E2eeSessionOrchestrator.syncPeerIdentityKeysSync(
-                            context = applicationContext,
-                            myUserId = userId,
-                            peerIds = resolveCandidatePeerIds(),
-                            minIntervalMs = 2_000L
-                        )
-                        val changedNow = checkTofuKeyChangedPeers()
-                        if (changedNow.isNotEmpty()) return@withContext Triple(null, changedNow, null)
-                        val grpRes = E2eeSessionOrchestrator.ensureGroupSenderKeyDistributedSync(
-                            applicationContext, userId, groupId, groupMembers, currentMembershipEpoch
-                        )
-                        if (grpRes.blockedPeers.isNotEmpty()) {
-                            return@withContext Triple(null, grpRes.blockedPeers, null)
-                        }
-                        val encryptor: (String) -> String? = { metaJson ->
-                            SenderKeyHelper.encryptGroupMessage(groupId, userId, metaJson)
-                        }
-                        Triple("", emptyList(), encryptor)
-                    }
-                }
-
-                if (isFinishing || isDestroyed) return@launch
-                if (prep.second.isNotEmpty()) {
-                    refreshTofuBlockingUi(prep.second)
-                    Toast.makeText(this@ChatActivity, getString(R.string.chat_file_blocked_key_changed), Toast.LENGTH_LONG).show()
-                    return@launch
-                }
-                val encKey = prep.first
-                val encryptor = prep.third
-                if (encKey == null || encryptor == null) {
-                    Toast.makeText(this@ChatActivity, getString(R.string.chat_file_e2ee_not_ready), Toast.LENGTH_LONG).show()
-                    return@launch
-                }
-
-                BackgroundUploadManager.startUpload(
-                    context = applicationContext,
-                    uri = uri,
-                    mimeType = mimeType,
-                    caption = caption,
-                    userId = userId,
-                    groupId = groupId,
-                    username = username,
-                    groupName = groupName,
-                    isPrivateChat = isPrivateChat,
-                    replyToId = replyToId,
-                    isViewOnce = isViewOnce,
-                    mentionedUsersJson = mentionedUsersJson,
-                    currentGroupKey = encKey,
-                    currentGroupIv = "",
-                    onLocalMessageCreated = {
-                        clearReplyState()
-                        if (isViewOnce) binding.buttonViewOnce.isChecked = false
-                        mentionedUsersMap.clear()
-                        forceLocalUIUpdate()
-                    },
-                    isE2eeV2 = true,
-                    metadataEncryptor = encryptor
-                )
-            }
-            return
-        }
-
-        if (currentGroupKey == null || currentGroupIv == null) {
-            Toast.makeText(this, getString(R.string.err_missing_encryption_keys), Toast.LENGTH_SHORT).show()
-            return
-        }
-
+        // NESSUNA chiamata di rete bloccante prima dell'accodamento!
+        // La bolla appare istantaneamente (<16ms), il file viene salvato in `filesDir/pending_uploads` (anche 100% offline)
+        // e PendingMessageManager lo cifra e carica in rigoroso ordine FIFO appena c'è rete.
         BackgroundUploadManager.startUpload(
             context = applicationContext,
             uri = uri,
@@ -2083,29 +2389,56 @@ class ChatActivity : BaseActivity(), MessageInteractionListener {
             replyToId = replyToId,
             isViewOnce = isViewOnce,
             mentionedUsersJson = mentionedUsersJson,
-            currentGroupKey = currentGroupKey!!,
-            currentGroupIv = currentGroupIv!!,
+            currentGroupKey = currentGroupKey ?: "",
+            currentGroupIv = currentGroupIv ?: "",
             onLocalMessageCreated = {
                 clearReplyState()
                 if (isViewOnce) binding.buttonViewOnce.isChecked = false
                 mentionedUsersMap.clear()
                 forceLocalUIUpdate()
-            }
+            },
+            isE2eeV2 = (currentE2eeVersion >= 2),
+            metadataEncryptor = null,
+            skipCompression = skipCompression,
+            replyToUsername = replyToUsername,
+            replyToContent = replyToContent
         )
     }
 
-    private fun triggerMessageSending() {
+    private fun triggerMessageSending(forceAttempt: Boolean = false) {
+        if (!PendingMessageManager.hasUnsentMessages()) return
         if (getBaseNetworkStatus() != NetworkQualityMonitor.NetworkStatus.DISCONNECTED) {
-            PendingMessageManager.sendAllPendingMessages {
-                runOnUiThread { fetchMessages(isTriggeredByBroadcast = false) }
+            PendingMessageManager.sendAllPendingMessages(
+                context = applicationContext,
+                forceRetry = forceAttempt,
+                targetGroupId = if (forceAttempt) groupId else null
+            ) { sentAny ->
+                if (sentAny && !isFinishing && !isDestroyed) {
+                    runOnUiThread {
+                        forceLocalUIUpdate()
+                        if (getBaseNetworkStatus() == NetworkQualityMonitor.NetworkStatus.GOOD) {
+                            E2eeSessionOrchestrator.refreshChatSecurityInBackgroundAsync(
+                                context = applicationContext,
+                                myUserId = userId,
+                                peerIds = resolveCandidatePeerIds()
+                            )
+                        }
+                        if (isFetchingMessages.get()) {
+                            needsFollowUpFetch.set(true)
+                        } else {
+                            fetchMessages(isTriggeredByBroadcast = true)
+                        }
+                    }
+                }
             }
         } else {
-            Log.d(TAG, "Nessuna connessione. L'invio dei messaggi è in pausa temporanea.")
+            Log.d(TAG, "Offline: messaggio salvato nella coda cifrata locale; partirà automaticamente al ritorno della rete.")
         }
     }
 
     private fun markAllMessagesAsRead() {
         if (userId == -1 || groupId == -1) return
+        if (getBaseNetworkStatus() == NetworkQualityMonitor.NetworkStatus.DISCONNECTED) return
         if (!SecurePrefs.get(this).getBoolean("send_read_receipts", true)) return
 
         ApiClient.instance.markMessagesAsRead(userId = userId, groupId = groupId).enqueue(object : Callback<BaseResponse> {
@@ -2146,22 +2479,52 @@ class ChatActivity : BaseActivity(), MessageInteractionListener {
             Toast.makeText(this, getString(R.string.chat_edit_blocked_tofu), Toast.LENGTH_SHORT).show()
             return
         }
-        val encryptedNewMessage = if (currentE2eeVersion >= 2) {
-            if (isPrivateChat) {
-                if (otherUserId <= 0) return
-                DoubleRatchetHelper.encryptMessage(DoubleRatchetHelper.pairwiseSessionKey(otherUserId), newMessage)
-            } else {
-                SenderKeyHelper.encryptGroupMessage(groupId, userId, newMessage)
+        lifecycleScope.launch(Dispatchers.IO) {
+            val encryptedNewMessage = PendingMessageManager.withGroupCryptoLock(groupId) {
+                if (currentE2eeVersion >= 2) {
+                    if (isPrivateChat) {
+                        val peerId = otherUserId.takeIf { it > 0 }
+                            ?: groupMembers.firstOrNull { it.userId != userId }?.userId
+                            ?: -1
+                        if (peerId <= 0 || !DoubleRatchetHelper.hasPairwiseSession(peerId) ||
+                            !IdentityKeyManager.isIdentityAllowedForSend(applicationContext, peerId)
+                        ) {
+                            null
+                        } else {
+                            DoubleRatchetHelper.encryptMessage(DoubleRatchetHelper.pairwiseSessionKey(peerId), newMessage)
+                        }
+                    } else {
+                        if (!E2eeSessionOrchestrator.canEncryptGroupLocallyFast(
+                                context = applicationContext,
+                                myUserId = userId,
+                                groupId = groupId,
+                                members = groupMembers,
+                                membershipEpoch = currentMembershipEpoch
+                            )
+                        ) {
+                            null
+                        } else {
+                            SenderKeyHelper.encryptGroupMessage(groupId, userId, newMessage)
+                        }
+                    }
+                } else {
+                    if (currentGroupKey == null || currentGroupIv == null) null
+                    else EncryptionHelper.encrypt(newMessage, currentGroupKey!!, currentGroupIv!!)
+                }
             }
-        } else {
-            if (currentGroupKey == null || currentGroupIv == null) return
-            EncryptionHelper.encrypt(newMessage, currentGroupKey!!, currentGroupIv!!)
-        } ?: return
-
-        ApiClient.instance.editMessage(userId = userId, messageId = messageId, encryptedNewMessage = encryptedNewMessage).enqueue(object : Callback<BaseResponse> {
-            override fun onResponse(call: Call<BaseResponse>, response: Response<BaseResponse>) { if (response.isSuccessful && response.body()?.status == "success") Toast.makeText(this@ChatActivity, getString(R.string.chat_edited_toast), Toast.LENGTH_SHORT).show() else Toast.makeText(this@ChatActivity, getString(R.string.error_word), Toast.LENGTH_SHORT).show() }
-            override fun onFailure(call: Call<BaseResponse>, t: Throwable) { Toast.makeText(this@ChatActivity, getString(R.string.error_network_short), Toast.LENGTH_SHORT).show() }
-        })
+            if (encryptedNewMessage.isNullOrBlank()) {
+                withContext(Dispatchers.Main) {
+                    if (!isFinishing && !isDestroyed) {
+                        Toast.makeText(this@ChatActivity, getString(R.string.chat_cannot_decrypt), Toast.LENGTH_SHORT).show()
+                    }
+                }
+                return@launch
+            }
+            ApiClient.instance.editMessage(userId = userId, messageId = messageId, encryptedNewMessage = encryptedNewMessage).enqueue(object : Callback<BaseResponse> {
+                override fun onResponse(call: Call<BaseResponse>, response: Response<BaseResponse>) { if (response.isSuccessful && response.body()?.status == "success") Toast.makeText(this@ChatActivity, getString(R.string.chat_edited_toast), Toast.LENGTH_SHORT).show() else Toast.makeText(this@ChatActivity, getString(R.string.error_word), Toast.LENGTH_SHORT).show() }
+                override fun onFailure(call: Call<BaseResponse>, t: Throwable) { Toast.makeText(this@ChatActivity, getString(R.string.error_network_short), Toast.LENGTH_SHORT).show() }
+            })
+        }
     }
 
     private fun deleteMessage(message: Message) {
@@ -2172,7 +2535,9 @@ class ChatActivity : BaseActivity(), MessageInteractionListener {
             }
         }
 
-        // Rimuove subito dal DB locale
+        // Rimuove subito dal DB locale e dalla cache RAM del LocalVault
+        DoubleRatchetHelper.evictVaultForPayload(message.message)
+        SenderKeyHelper.evictVaultForPayload(message.message)
         lifecycleScope.launch(Dispatchers.IO) {
             LocalMessageManager.deleteMessage(this@ChatActivity, message.id)
         }
@@ -2196,14 +2561,36 @@ class ChatActivity : BaseActivity(), MessageInteractionListener {
         if (::pollingRunnable.isInitialized) {
             uiHandler.removeCallbacks(pollingRunnable)
         }
+        if (getBaseNetworkStatus() == NetworkQualityMonitor.NetworkStatus.DISCONNECTED) {
+            return
+        }
         pollingRunnable = Runnable {
             if (!isFinishing && !isDestroyed) {
-                triggerMessageSending()
-                fetchMessages(isTriggeredByBroadcast = false)
-                uiHandler.postDelayed(pollingRunnable, pollingInterval)
+                val netStatus = getBaseNetworkStatus()
+                if (netStatus == NetworkQualityMonitor.NetworkStatus.DISCONNECTED) {
+                    return@Runnable
+                }
+                triggerMessageSending(forceAttempt = false)
+                // Su segnale debole, se c'è un invio in corso diamo priorità totale della banda a send_message/send_file
+                val skipFetchForPrioritySend = netStatus == NetworkQualityMonitor.NetworkStatus.POOR &&
+                    PendingMessageManager.isActivelySending(groupId)
+                if (!skipFetchForPrioritySend) {
+                    fetchMessages(isTriggeredByBroadcast = false)
+                }
+                val interval = if (netStatus == NetworkQualityMonitor.NetworkStatus.POOR) {
+                    pollingIntervalPoor
+                } else {
+                    pollingIntervalGood
+                }
+                uiHandler.postDelayed(pollingRunnable, interval)
             }
         }
-        uiHandler.postDelayed(pollingRunnable, pollingInterval)
+        val initialDelay = if (getBaseNetworkStatus() == NetworkQualityMonitor.NetworkStatus.POOR) {
+            pollingIntervalPoor
+        } else {
+            pollingIntervalGood
+        }
+        uiHandler.postDelayed(pollingRunnable, initialDelay)
     }
 
     private fun stopPolling() {
@@ -2522,6 +2909,8 @@ class ChatActivity : BaseActivity(), MessageInteractionListener {
 
 
     private fun clearChat() {
+        PendingMessageManager.clearMessagesForGroup(applicationContext, groupId)
+        forceLocalUIUpdate()
         lifecycleScope.launch(Dispatchers.IO) {
             deleteLocalMediaForChat(groupId)
             LocalMessageManager.deleteAllMessagesForGroup(this@ChatActivity, groupId)
@@ -2591,13 +2980,15 @@ class ChatActivity : BaseActivity(), MessageInteractionListener {
             lifecycleScope.launch(Dispatchers.IO) {
                 try {
                     val maxPeerMsgId = lastServerMessages.filter { it.userId == resolvedPeerId }.maxOfOrNull { it.id } ?: 0
-                    E2eeSessionOrchestrator.markMessagesHealedUpTo(applicationContext, groupId, resolvedPeerId, maxPeerMsgId)
                     val res = E2eeSessionOrchestrator.renegotiatePairwiseSessionSync(
                         context = applicationContext,
                         myUserId = userId,
                         peerUserId = resolvedPeerId,
                         groupId = groupId
                     )
+                    if (res.ready && maxPeerMsgId > 0) {
+                        E2eeSessionOrchestrator.markMessagesHealedUpTo(applicationContext, groupId, resolvedPeerId, maxPeerMsgId)
+                    }
                     withContext(Dispatchers.Main) {
                         if (isFinishing || isDestroyed) return@withContext
                         when {
@@ -2671,9 +3062,14 @@ class ChatActivity : BaseActivity(), MessageInteractionListener {
     }
 
     private fun fetchGroupMembersForMentions() {
+        if (getBaseNetworkStatus() == NetworkQualityMonitor.NetworkStatus.DISCONNECTED) return
         ApiClient.instance.getGroupMembers(groupId = groupId).enqueue(object : Callback<GetGroupMembersResponse> {
             override fun onResponse(call: Call<GetGroupMembersResponse>, response: Response<GetGroupMembersResponse>) {
-                groupMembers = response.body()?.data ?: emptyList()
+                val loaded = response.body()?.data ?: emptyList()
+                if (loaded.isNotEmpty()) {
+                    groupMembers = loaded
+                    LocalChatMetaCache.saveMembers(SecurePrefs.get(this@ChatActivity), groupId, loaded)
+                }
                 if (isPrivateChat) {
                     val peer = groupMembers.firstOrNull { it.userId != userId }?.userId ?: -1
                     if (peer > 0) {
@@ -2750,6 +3146,29 @@ class ChatActivity : BaseActivity(), MessageInteractionListener {
             override fun onResponse(call: Call<BaseResponse>, response: Response<BaseResponse>) {
                 if (isFinishing || isDestroyed) return
                 if (response.isSuccessful && response.body()?.status == "success") {
+                    if (currentE2eeVersion >= 2) {
+                        val remaining = groupMembers.filter { it.userId != member.userId }
+                        groupMembers = remaining
+                        lifecycleScope.launch(Dispatchers.IO) {
+                            SenderKeyHelper.removeSenderState(groupId, member.userId)
+                            E2eeSessionOrchestrator.clearGroupDistributionCache(applicationContext, groupId)
+                            SenderKeyHelper.rotateMySenderKey(groupId, userId)
+                            currentMembershipEpoch += 1
+                            SecurePrefs.get(applicationContext).edit()
+                                .putInt("membership_epoch_$groupId", currentMembershipEpoch)
+                                .commit()
+                            LocalChatMetaCache.saveMembers(SecurePrefs.get(applicationContext), groupId, remaining)
+                            if (remaining.isNotEmpty()) {
+                                E2eeSessionOrchestrator.ensureGroupSenderKeyDistributedSync(
+                                    context = applicationContext,
+                                    myUserId = userId,
+                                    groupId = groupId,
+                                    members = remaining,
+                                    membershipEpoch = currentMembershipEpoch
+                                )
+                            }
+                        }
+                    }
                     membersDialog?.dismiss()
                     fetchAndShowCustomGroupMembersDialog()
                 } else {
@@ -2769,6 +3188,29 @@ class ChatActivity : BaseActivity(), MessageInteractionListener {
             override fun onResponse(call: Call<BaseResponse>, response: Response<BaseResponse>) {
                 if (isFinishing || isDestroyed) return
                 if (response.isSuccessful && response.body()?.status == "success") {
+                    if (currentE2eeVersion >= 2) {
+                        val remaining = groupMembers.filter { it.userId != member.userId }
+                        groupMembers = remaining
+                        lifecycleScope.launch(Dispatchers.IO) {
+                            SenderKeyHelper.removeSenderState(groupId, member.userId)
+                            E2eeSessionOrchestrator.clearGroupDistributionCache(applicationContext, groupId)
+                            SenderKeyHelper.rotateMySenderKey(groupId, userId)
+                            currentMembershipEpoch += 1
+                            SecurePrefs.get(applicationContext).edit()
+                                .putInt("membership_epoch_$groupId", currentMembershipEpoch)
+                                .commit()
+                            LocalChatMetaCache.saveMembers(SecurePrefs.get(applicationContext), groupId, remaining)
+                            if (remaining.isNotEmpty()) {
+                                E2eeSessionOrchestrator.ensureGroupSenderKeyDistributedSync(
+                                    context = applicationContext,
+                                    myUserId = userId,
+                                    groupId = groupId,
+                                    members = remaining,
+                                    membershipEpoch = currentMembershipEpoch
+                                )
+                            }
+                        }
+                    }
                     membersDialog?.dismiss()
                     fetchAndShowCustomGroupMembersDialog()
                 } else {
@@ -4066,9 +4508,21 @@ class ChatActivity : BaseActivity(), MessageInteractionListener {
                     binding.buttonViewOnce.isEnabled = true
                     if (!isTyping) {
                         isTyping = true
-                        sendTypingStatus(true)
+                        val netStatus = getBaseNetworkStatus()
+                        if (netStatus != NetworkQualityMonitor.NetworkStatus.DISCONNECTED &&
+                            !PendingMessageManager.isActivelySending(groupId)
+                        ) {
+                            sendTypingStatus(true)
+                        }
                         typingHandler.removeCallbacks(keepTypingRunnable)
-                        typingHandler.postDelayed(keepTypingRunnable, TYPING_KEEPALIVE_MS)
+                        if (netStatus != NetworkQualityMonitor.NetworkStatus.DISCONNECTED) {
+                            val keepDelay = if (netStatus == NetworkQualityMonitor.NetworkStatus.POOR) {
+                                TYPING_KEEPALIVE_POOR_MS
+                            } else {
+                                TYPING_KEEPALIVE_GOOD_MS
+                            }
+                            typingHandler.postDelayed(keepTypingRunnable, keepDelay)
+                        }
                     }
                     typingHandler.removeCallbacks(stoppedTypingRunnable)
                     typingHandler.postDelayed(stoppedTypingRunnable, TYPING_TIMEOUT)
@@ -4090,7 +4544,11 @@ class ChatActivity : BaseActivity(), MessageInteractionListener {
                     typingHandler.removeCallbacks(keepTypingRunnable)
                     if (isTyping) {
                         isTyping = false
-                        sendTypingStatus(false)
+                        if (getBaseNetworkStatus() == NetworkQualityMonitor.NetworkStatus.GOOD &&
+                            !PendingMessageManager.isActivelySending(groupId)
+                        ) {
+                            sendTypingStatus(false)
+                        }
                     }
                     mentionDialog?.dismiss()
                     commandPopup?.dismiss()
@@ -4286,7 +4744,11 @@ class ChatActivity : BaseActivity(), MessageInteractionListener {
         binding.replyPreviewLayout.visibility = View.VISIBLE
         binding.replyPreviewUsername.text = message.username
 
-        val content = decryptMessageText(message, currentGroupKey, currentGroupIv)
+        val content = if (message.tempId != null) {
+            message.message
+        } else {
+            decryptMessageText(message, currentGroupKey, currentGroupIv)
+        }
 
         binding.replyPreviewMessage.text = when {
             message.isViewOnce -> getString(R.string.msg_ephemeral_label)
@@ -4343,6 +4805,7 @@ class ChatActivity : BaseActivity(), MessageInteractionListener {
     }
 
     private fun sendTypingStatus(isTyping: Boolean) {
+        if (getBaseNetworkStatus() == NetworkQualityMonitor.NetworkStatus.DISCONNECTED) return
         if (isTyping && SessionLifecycleHelper.isTypingIndicatorDisabled(SecurePrefs.get(this))) return
         ApiClient.instance.updateTypingStatus(userId = userId, groupId = groupId, isTyping = isTyping).enqueue(object : Callback<BaseResponse> { override fun onResponse(call: Call<BaseResponse>, response: Response<BaseResponse>) {}; override fun onFailure(call: Call<BaseResponse>, t: Throwable) {} })
     }
@@ -4457,7 +4920,8 @@ class ChatActivity : BaseActivity(), MessageInteractionListener {
                     context = applicationContext,
                     myUserId = userId,
                     peerIds = listOf(resolvedPeerId),
-                    minIntervalMs = 0L
+                    minIntervalMs = 0L,
+                    includeKeyChanged = true
                 )
                 val peerEntity = IdentityKeyManager.getTrustedIdentity(applicationContext, resolvedPeerId)
                     ?: E2eeSessionOrchestrator.fetchAndPinPeerIdentitySync(applicationContext, userId, resolvedPeerId)
@@ -4567,13 +5031,40 @@ class ChatActivity : BaseActivity(), MessageInteractionListener {
                     btnConfirmVerify.text = getString(R.string.safety_confirm_and_verify)
                     btnConfirmVerify.setOnClickListener {
                         sheet.dismiss()
+                        showAlignProgressStep(E2eeSessionOrchestrator.RealignStep.RENEGOTIATING_SESSION)
                         lifecycleScope.launch(Dispatchers.IO) {
-                            IdentityKeyManager.confirmVerifiedIdentity(applicationContext, resolvedPeerId)
+                            IdentityKeyManager.confirmVerifiedIdentity(
+                                applicationContext,
+                                resolvedPeerId,
+                                ikSignPubB64 = peerEntity.ikSignPubB64,
+                                ikDhPubB64 = peerEntity.ikDhPubB64
+                            )
+                            PendingMessageManager.clearTofuBackoff(groupId)
                             E2eeSessionOrchestrator.onPeerIdentityChangeResolvedSync(applicationContext, userId, resolvedPeerId, groupId)
+                            val realignRes = E2eeSessionOrchestrator.realignChatKeysSync(
+                                context = applicationContext,
+                                myUserId = userId,
+                                groupId = groupId,
+                                isPrivateChat = isPrivateChat,
+                                peerId = resolvedPeerId,
+                                members = groupMembers,
+                                membershipEpoch = currentMembershipEpoch,
+                                messages = lastServerMessages,
+                                forceRenegotiate = true,
+                                onStep = { step -> showAlignProgressStep(step) }
+                            )
                             withContext(Dispatchers.Main) {
-                                refreshTofuBlockingUi()
+                                if (isFinishing || isDestroyed) return@withContext
+                                alignStatusBanner?.visibility = View.GONE
+                                lastAutoRealignedFailedMsgId = 0
+                                refreshSecurityBanners()
                                 fetchMessages(false)
-                                Toast.makeText(this@ChatActivity, getString(R.string.safety_identity_confirmed_toast), Toast.LENGTH_SHORT).show()
+                                val toastMsg = if (realignRes.status == E2eeSessionOrchestrator.RealignStatus.RECOVERY_REQUESTED) {
+                                    getString(R.string.e2ee_align_recovery_requested)
+                                } else {
+                                    getString(R.string.safety_identity_confirmed_toast)
+                                }
+                                Toast.makeText(this@ChatActivity, toastMsg, Toast.LENGTH_LONG).show()
                             }
                         }
                     }
@@ -4581,13 +5072,40 @@ class ChatActivity : BaseActivity(), MessageInteractionListener {
                     btnAcceptChange.visibility = View.VISIBLE
                     btnAcceptChange.setOnClickListener {
                         sheet.dismiss()
+                        showAlignProgressStep(E2eeSessionOrchestrator.RealignStep.RENEGOTIATING_SESSION)
                         lifecycleScope.launch(Dispatchers.IO) {
-                            IdentityKeyManager.acceptKeyChange(applicationContext, resolvedPeerId)
+                            IdentityKeyManager.acceptKeyChange(
+                                applicationContext,
+                                resolvedPeerId,
+                                ikSignPubB64 = peerEntity.ikSignPubB64,
+                                ikDhPubB64 = peerEntity.ikDhPubB64
+                            )
+                            PendingMessageManager.clearTofuBackoff(groupId)
                             E2eeSessionOrchestrator.onPeerIdentityChangeResolvedSync(applicationContext, userId, resolvedPeerId, groupId)
+                            val realignRes = E2eeSessionOrchestrator.realignChatKeysSync(
+                                context = applicationContext,
+                                myUserId = userId,
+                                groupId = groupId,
+                                isPrivateChat = isPrivateChat,
+                                peerId = resolvedPeerId,
+                                members = groupMembers,
+                                membershipEpoch = currentMembershipEpoch,
+                                messages = lastServerMessages,
+                                forceRenegotiate = true,
+                                onStep = { step -> showAlignProgressStep(step) }
+                            )
                             withContext(Dispatchers.Main) {
-                                refreshTofuBlockingUi()
+                                if (isFinishing || isDestroyed) return@withContext
+                                alignStatusBanner?.visibility = View.GONE
+                                lastAutoRealignedFailedMsgId = 0
+                                refreshSecurityBanners()
                                 fetchMessages(false)
-                                Toast.makeText(this@ChatActivity, getString(R.string.safety_new_key_accepted_toast), Toast.LENGTH_SHORT).show()
+                                val toastMsg = if (realignRes.status == E2eeSessionOrchestrator.RealignStatus.RECOVERY_REQUESTED) {
+                                    getString(R.string.e2ee_align_recovery_requested)
+                                } else {
+                                    getString(R.string.safety_new_key_accepted_toast)
+                                }
+                                Toast.makeText(this@ChatActivity, toastMsg, Toast.LENGTH_LONG).show()
                             }
                         }
                     }
@@ -4602,9 +5120,14 @@ class ChatActivity : BaseActivity(), MessageInteractionListener {
                     btnConfirmVerify.setOnClickListener {
                         sheet.dismiss()
                         lifecycleScope.launch(Dispatchers.IO) {
-                            IdentityKeyManager.confirmVerifiedIdentity(applicationContext, resolvedPeerId)
+                            IdentityKeyManager.confirmVerifiedIdentity(
+                                applicationContext,
+                                resolvedPeerId,
+                                ikSignPubB64 = peerEntity.ikSignPubB64,
+                                ikDhPubB64 = peerEntity.ikDhPubB64
+                            )
                             withContext(Dispatchers.Main) {
-                                refreshTofuBlockingUi()
+                                refreshSecurityBanners()
                                 Toast.makeText(this@ChatActivity, getString(R.string.safety_peer_verified_toast, peerName), Toast.LENGTH_SHORT).show()
                             }
                         }
@@ -4613,14 +5136,10 @@ class ChatActivity : BaseActivity(), MessageInteractionListener {
                 }
             }
 
-            if (isPrivateChat) {
-                btnRekeyChat.visibility = View.VISIBLE
-                btnRekeyChat.setOnClickListener {
-                    sheet.dismiss()
-                    showRegenerateKeysConfirmationDialog()
-                }
-            } else {
-                btnRekeyChat.visibility = View.GONE
+            btnRekeyChat.visibility = View.VISIBLE
+            btnRekeyChat.setOnClickListener {
+                sheet.dismiss()
+                showRegenerateKeysConfirmationDialog()
             }
 
             btnScanQr.setOnClickListener {
@@ -4802,18 +5321,48 @@ class ChatActivity : BaseActivity(), MessageInteractionListener {
                 }
 
                 lifecycleScope.launch(Dispatchers.IO) {
+                    E2eeSessionOrchestrator.syncPeerIdentityKeysSync(
+                        context = applicationContext,
+                        myUserId = userId,
+                        peerIds = listOf(scannedUid),
+                        minIntervalMs = 0L,
+                        includeKeyChanged = true
+                    )
                     val peerEntity = IdentityKeyManager.getTrustedIdentity(applicationContext, scannedUid)
                         ?: E2eeSessionOrchestrator.fetchAndPinPeerIdentitySync(applicationContext, userId, scannedUid)
 
+                    val wasKeyChanged = peerEntity?.trustState == TrustedIdentityEntity.STATE_KEY_CHANGED
                     val matches = peerEntity != null && peerEntity.fingerprintHex.lowercase(Locale.US) == scannedFp
                     if (matches) {
-                        IdentityKeyManager.confirmVerifiedIdentity(applicationContext, scannedUid)
+                        IdentityKeyManager.confirmVerifiedIdentity(
+                            applicationContext,
+                            scannedUid,
+                            ikSignPubB64 = peerEntity!!.ikSignPubB64,
+                            ikDhPubB64 = peerEntity.ikDhPubB64
+                        )
+                        PendingMessageManager.clearTofuBackoff(groupId)
+                        if (wasKeyChanged) {
+                            E2eeSessionOrchestrator.onPeerIdentityChangeResolvedSync(applicationContext, userId, scannedUid, groupId)
+                            E2eeSessionOrchestrator.realignChatKeysSync(
+                                context = applicationContext,
+                                myUserId = userId,
+                                groupId = groupId,
+                                isPrivateChat = isPrivateChat,
+                                peerId = scannedUid,
+                                members = groupMembers,
+                                membershipEpoch = currentMembershipEpoch,
+                                messages = lastServerMessages,
+                                forceRenegotiate = true
+                            )
+                        }
                     }
 
                     withContext(Dispatchers.Main) {
                         if (isFinishing || isDestroyed) return@withContext
                         if (matches) {
-                            refreshTofuBlockingUi()
+                            lastAutoRealignedFailedMsgId = 0
+                            refreshSecurityBanners()
+                            if (wasKeyChanged) fetchMessages(false)
                             if (!isSilent) {
                                 Toast.makeText(this@ChatActivity, getString(R.string.qr_verify_success), Toast.LENGTH_LONG).show()
                             }
@@ -4976,6 +5525,38 @@ class ChatActivity : BaseActivity(), MessageInteractionListener {
     override fun onDeclineLocationRequest(message: Message) {
         replyingToMessage = message
         sendMessage(getString(R.string.location_declined_msg))
+    }
+
+    override fun onPendingMessageLongClicked(message: Message) {
+        if (isFinishing || isDestroyed) return
+        val tempId = message.tempId ?: return
+        val options = mutableListOf<String>()
+        val optCopy = getString(R.string.action_copy_text)
+        val optCancel = getString(R.string.pending_msg_cancel_action)
+        if (!message.isViewOnce && message.message.isNotBlank()) {
+            options.add(optCopy)
+        }
+        options.add(optCancel)
+        MaterialAlertDialogBuilder(this)
+            .setItems(options.toTypedArray()) { _, which ->
+                when (options[which]) {
+                    optCopy -> {
+                        val cm = getSystemService(Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
+                        cm.setPrimaryClip(android.content.ClipData.newPlainText(getString(R.string.clipboard_copy_label), message.message))
+                        Toast.makeText(this, getString(R.string.text_copied_toast), Toast.LENGTH_SHORT).show()
+                    }
+                    optCancel -> {
+                        if (message.messageType != "text") {
+                            BackgroundUploadManager.cancelUpload(applicationContext, tempId)
+                        } else {
+                            PendingMessageManager.removeMessage(tempId, deleteStagedFile = true)
+                        }
+                        forceLocalUIUpdate()
+                        Toast.makeText(this, getString(R.string.pending_msg_cancelled_toast), Toast.LENGTH_SHORT).show()
+                    }
+                }
+            }
+            .show()
     }
 
     private fun applyCurrentChatBackground() {

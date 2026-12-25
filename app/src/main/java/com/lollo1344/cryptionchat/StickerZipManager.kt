@@ -122,10 +122,13 @@ object StickerZipManager {
                     }
                 }
                 tempZipFile.delete()
-                Log.d(TAG, "ZIP unico creato e sovrascritto in Download: $publicUri")
                 return@withContext publicUri
             } else {
-                return@withContext Uri.fromFile(tempZipFile)
+                val sharedDir = File(context.cacheDir, "shared").apply { mkdirs() }
+                val sharedZip = File(sharedDir, FIXED_ZIP_NAME)
+                tempZipFile.copyTo(sharedZip, overwrite = true)
+                tempZipFile.delete()
+                return@withContext androidx.core.content.FileProvider.getUriForFile(context, "${context.packageName}.provider", sharedZip)
             }
         } catch (e: Exception) {
             Log.e(TAG, "Errore durante la creazione dello ZIP unico", e)
@@ -139,20 +142,50 @@ object StickerZipManager {
             val appStickerDir = File(context.filesDir, "cryption_stickers").apply { mkdirs() }
             val inputStream = context.contentResolver.openInputStream(zipUri) ?: return@withContext 0
 
+            val maxEntries = 500
+            val maxTotalBytes = 100L * 1024L * 1024L
+            val maxSingleEntryBytes = 5L * 1024L * 1024L
+            var entryCount = 0
+            var totalBytesRead = 0L
+
             ZipInputStream(BufferedInputStream(inputStream)).use { zis ->
                 var entry = zis.nextEntry
                 while (entry != null) {
+                    entryCount++
+                    if (entryCount > maxEntries) {
+                        throw SecurityException("Troppi file nello ZIP degli sticker.")
+                    }
                     val rawName = entry.name.substringAfterLast("/").substringAfterLast("\\")
                     if (!entry.isDirectory && rawName.lowercase().endsWith(".webp")) {
                         val cleanName = rawName.replace("[^a-zA-Z0-9._-]".toRegex(), "_")
                         val safeName = if (cleanName.startsWith("zip_") || cleanName.startsWith("wa_")) cleanName else "zip_$cleanName"
                         val destFile = File(appStickerDir, safeName)
 
+                        var entryBytes = 0L
+                        var oversized = false
+                        val buf = ByteArray(8192)
                         FileOutputStream(destFile).use { fos ->
-                            zis.copyTo(fos)
+                            var read: Int
+                            while (zis.read(buf).also { read = it } != -1) {
+                                entryBytes += read
+                                totalBytesRead += read
+                                if (totalBytesRead > maxTotalBytes) {
+                                    oversized = true
+                                    break
+                                }
+                                if (entryBytes > maxSingleEntryBytes) {
+                                    oversized = true
+                                    break
+                                }
+                                fos.write(buf, 0, read)
+                            }
                         }
 
-                        if (isValidWebpFile(destFile)) {
+                        if (totalBytesRead > maxTotalBytes) {
+                            destFile.delete()
+                            throw SecurityException("Dimensione totale decompressa oltre il limite.")
+                        }
+                        if (!oversized && isValidWebpFile(destFile)) {
                             destFile.setLastModified(System.currentTimeMillis())
                             importedCount++
                         } else {

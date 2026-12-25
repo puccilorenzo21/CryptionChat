@@ -5,13 +5,14 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.view.View
-import android.widget.Toast
 import com.lollo1344.cryptionchat.databinding.ActivityAuthBinding
 
 class AuthActivity : BaseActivity() {
 
     private lateinit var binding: ActivityAuthBinding
     private val uiHandler = Handler(Looper.getMainLooper())
+    private var isBiometricPromptInFlight = false
+    private var autoPromptRunnable: Runnable? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -34,7 +35,11 @@ class AuthActivity : BaseActivity() {
         }
 
         setupButtonListeners()
-        checkForMaintenanceModeOnLaunch()
+        // Controllo manutenzione asincrono e non bloccante: eseguito solo se c'è rete,
+        // così offline o con segnale debole lo sblocco locale resta sempre istantaneo.
+        if (getBaseNetworkStatus() != NetworkQualityMonitor.NetworkStatus.DISCONNECTED) {
+            checkForMaintenanceModeOnLaunch()
+        }
     }
 
     override fun onResume() {
@@ -47,28 +52,59 @@ class AuthActivity : BaseActivity() {
         val biometricEnabled = prefs.getBoolean("biometric_auth_enabled", false)
 
         if (userId != -1) {
-            if (!biometricEnabled) {
+            if (!biometricEnabled || AppLifecycleManager.isAppUnlocked) {
                 handleSuccessfulAuth()
-            } else {
-                binding.buttonBiometricLogin.visibility = View.VISIBLE
+                return
+            }
 
-                // Se l'app è già sbloccata (es. rotazione), entra
-                if (AppLifecycleManager.isAppUnlocked) {
-                    handleSuccessfulAuth()
-                } else {
-                    // TRIGGER AUTOMATICO:
-                    // Usiamo un delay di 250ms per dare tempo alla finestra di ricevere il focus dal sistema,
-                    // altrimenti il prompt biometrico fallirebbe silenziosamente.
-                    uiHandler.postDelayed({
-                        if (!isFinishing && !isDestroyed && !AppLifecycleManager.isAppUnlocked) {
-                            showBiometricPrompt()
-                        }
-                    }, 250)
+            // Utente già autenticato localmente: nascondi Accedi/Registrati (richiedono rete)
+            // e mostra solo il pulsante di sblocco locale (impronta/volto/PIN dispositivo).
+            binding.buttonGoToLogin.visibility = View.GONE
+            binding.buttonGoToRegister.visibility = View.GONE
+            binding.buttonBiometricLogin.visibility = View.VISIBLE
+
+            // Fail-closed: se il blocco biometrico e' attivo ma nessun autenticatore di sistema risponde,
+            // non sbloccare automaticamente; mostra l'accesso con credenziali.
+            if (!BiometricHelper.canAuthenticate(this)) {
+                binding.buttonBiometricLogin.visibility = View.GONE
+                binding.buttonGoToLogin.visibility = View.VISIBLE
+                binding.buttonGoToRegister.visibility = View.GONE
+                return
+            }
+
+            // TRIGGER AUTOMATICO cancellabile in onPause per evitare prompt duplicati o bloccati
+            cancelPendingAutoPrompt()
+            if (!isBiometricPromptInFlight) {
+                val runnable = Runnable {
+                    autoPromptRunnable = null
+                    if (!isFinishing && !isDestroyed && !AppLifecycleManager.isAppUnlocked && !isBiometricPromptInFlight) {
+                        showBiometricPrompt()
+                    }
                 }
+                autoPromptRunnable = runnable
+                uiHandler.postDelayed(runnable, 150)
             }
         } else {
+            binding.buttonGoToLogin.visibility = View.VISIBLE
+            binding.buttonGoToRegister.visibility = View.VISIBLE
             binding.buttonBiometricLogin.visibility = View.GONE
         }
+    }
+
+    override fun onPause() {
+        super.onPause()
+        cancelPendingAutoPrompt()
+    }
+
+    override fun onDestroy() {
+        cancelPendingAutoPrompt()
+        isBiometricPromptInFlight = false
+        super.onDestroy()
+    }
+
+    private fun cancelPendingAutoPrompt() {
+        autoPromptRunnable?.let { uiHandler.removeCallbacks(it) }
+        autoPromptRunnable = null
     }
 
     private fun setupButtonListeners() {
@@ -84,23 +120,33 @@ class AuthActivity : BaseActivity() {
     }
 
     private fun showBiometricPrompt() {
-        if (!BiometricHelper.canAuthenticate(this)) return
+        if (isFinishing || isDestroyed || AppLifecycleManager.isAppUnlocked) return
+        if (!BiometricHelper.canAuthenticate(this)) {
+            binding.buttonBiometricLogin.visibility = View.GONE
+            binding.buttonGoToLogin.visibility = View.VISIBLE
+            return
+        }
+        if (isBiometricPromptInFlight) return
+        isBiometricPromptInFlight = true
 
         BiometricHelper.showBiometricPrompt(
             activity = this,
             onSuccess = {
+                isBiometricPromptInFlight = false
                 handleSuccessfulAuth()
             },
             onFailure = {
-                // Fallimento (impronta errata), non facciamo nulla, l'utente può riprovare o usare il tasto
+                // Fallimento (impronta errata), il prompt resta aperto o l'utente può riprovare
             },
-            onError = { errorCode, _ ->
-                // Errore tecnico o annullato dall'utente
+            onError = { _, _ ->
+                isBiometricPromptInFlight = false
             }
         )
     }
 
     private fun handleSuccessfulAuth() {
+        cancelPendingAutoPrompt()
+        isBiometricPromptInFlight = false
         AppLifecycleManager.isAppUnlocked = true
 
         if (intent.getBooleanExtra("IS_FROM_NOTIFICATION", false)) {

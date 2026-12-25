@@ -6,6 +6,7 @@ import android.app.NotificationManager
 import android.app.Service
 import android.content.Context
 import android.content.Intent
+import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
 import android.util.Log
@@ -36,8 +37,12 @@ class WatchdogTriggerService : Service() {
             .setSmallIcon(R.drawable.ic_settings) // Usa un'icona generica
             .build()
 
-        // 3. Avvia il servizio in foreground
-        startForeground(NOTIFICATION_ID, notification)
+        // 3. Avvia il servizio in foreground con tipo esplicito richiesto da Android 14+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
+        } else {
+            startForeground(NOTIFICATION_ID, notification)
+        }
 
         // 4. Invia il broadcast al WatchdogReceiver dall'interno dell'app
         Log.i("WatchdogTriggerService", "Invio broadcast interno al WatchdogReceiver.")

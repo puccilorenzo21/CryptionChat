@@ -29,12 +29,20 @@ object DoubleRatchetHelper {
     private const val TAG = "DoubleRatchetHelper"
     const val DR_PREFIX = "DR1:"
     private const val MAX_SKIP = 64
+    private const val MAX_VAULT_RAM_ENTRIES = 256
+    private const val MAX_FAILED_HEADER_CACHE = 256
+    private const val MAX_PENDING_X3DH_MESSAGES = 10
     private const val GCM_IV_LENGTH = 12
     private const val GCM_TAG_LENGTH = 128
+    private const val GCM_TAG_BYTES = GCM_TAG_LENGTH / 8
 
     private val gson = Gson()
     private val secureRandom = SecureRandom()
     private val lock = Any()
+    private val failedHeaderCache = object : LinkedHashMap<String, Boolean>(MAX_FAILED_HEADER_CACHE, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Boolean>?): Boolean =
+            size > MAX_FAILED_HEADER_CACHE
+    }
 
     interface StorageBackend {
         fun loadSessionJson(keyHash: String): String?
@@ -44,8 +52,11 @@ object DoubleRatchetHelper {
 
         fun getVaultPlaintext(ciphertextHash: String): String?
         fun putVaultPlaintext(ciphertextHash: String, sessionId: String, plaintext: String)
+        fun deleteVaultEntry(ciphertextHash: String) {}
         fun deleteVaultBySession(sessionId: String)
         fun clearAllVault()
+        fun clearRuntimeCaches() {}
+        fun quarantineCorruptedSession(keyHash: String, rawJson: String) {}
     }
 
     class InMemoryStorageBackend : StorageBackend {
@@ -61,6 +72,9 @@ object DoubleRatchetHelper {
         override fun putVaultPlaintext(ciphertextHash: String, sessionId: String, plaintext: String) {
             vault[ciphertextHash] = Pair(sessionId, plaintext)
         }
+        override fun deleteVaultEntry(ciphertextHash: String) {
+            vault.remove(ciphertextHash)
+        }
         override fun deleteVaultBySession(sessionId: String) {
             vault.entries.removeIf { it.value.first == sessionId }
         }
@@ -70,9 +84,13 @@ object DoubleRatchetHelper {
     private class AndroidStorageBackend(context: Context) : StorageBackend {
         private val appContext = context.applicationContext
         private val memorySessionCache = ConcurrentHashMap<String, String>()
-        private val memoryVaultCache = ConcurrentHashMap<String, String>()
+        private val memoryVaultCache = object : LinkedHashMap<String, String>(MAX_VAULT_RAM_ENTRIES, 0.75f, true) {
+            override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, String>?): Boolean =
+                size > MAX_VAULT_RAM_ENTRIES
+        }
 
         private fun prefKey(keyHash: String) = "dr_session_$keyHash"
+        private fun quarantineKey(keyHash: String) = "dr_quarantine_${keyHash.take(16)}"
 
         override fun loadSessionJson(keyHash: String): String? {
             memorySessionCache[keyHash]?.let { return it }
@@ -104,12 +122,21 @@ object DoubleRatchetHelper {
             }
         }
 
+        override fun quarantineCorruptedSession(keyHash: String, rawJson: String) {
+            try {
+                SecurePrefs.get(appContext).edit()
+                    .putString(quarantineKey(keyHash), rawJson.take(4096))
+                    .commit()
+            } catch (_: Exception) {
+            }
+        }
+
         override fun clearAllSessions() {
             memorySessionCache.clear()
             try {
                 val prefs = SecurePrefs.get(appContext)
                 val editor = prefs.edit()
-                prefs.all.keys.filter { it.startsWith("dr_session_") }.forEach { editor.remove(it) }
+                prefs.all.keys.filter { it.startsWith("dr_session_") || it.startsWith("dr_quarantine_") }.forEach { editor.remove(it) }
                 editor.commit()
             } catch (e: Exception) {
                 logError("Errore pulizia sessioni ratchet", e)
@@ -117,10 +144,16 @@ object DoubleRatchetHelper {
         }
 
         override fun getVaultPlaintext(ciphertextHash: String): String? {
-            memoryVaultCache[ciphertextHash]?.let { return it }
+            synchronized(memoryVaultCache) {
+                memoryVaultCache[ciphertextHash]?.let { return it }
+            }
             return try {
                 val plain = AppDatabase.getInstance(appContext).vaultDao().getPlaintextSync(ciphertextHash)
-                if (plain != null) memoryVaultCache[ciphertextHash] = plain
+                if (plain != null) {
+                    synchronized(memoryVaultCache) {
+                        memoryVaultCache[ciphertextHash] = plain
+                    }
+                }
                 plain
             } catch (e: Exception) {
                 logError("Errore lettura LocalVault", e)
@@ -129,7 +162,9 @@ object DoubleRatchetHelper {
         }
 
         override fun putVaultPlaintext(ciphertextHash: String, sessionId: String, plaintext: String) {
-            memoryVaultCache[ciphertextHash] = plaintext
+            synchronized(memoryVaultCache) {
+                memoryVaultCache[ciphertextHash] = plaintext
+            }
             try {
                 AppDatabase.getInstance(appContext).vaultDao().insertEntrySync(
                     VaultEntryEntity(
@@ -144,8 +179,16 @@ object DoubleRatchetHelper {
             }
         }
 
+        override fun deleteVaultEntry(ciphertextHash: String) {
+            synchronized(memoryVaultCache) {
+                memoryVaultCache.remove(ciphertextHash)
+            }
+        }
+
         override fun deleteVaultBySession(sessionId: String) {
-            memoryVaultCache.clear()
+            synchronized(memoryVaultCache) {
+                memoryVaultCache.clear()
+            }
             try {
                 AppDatabase.getInstance(appContext).vaultDao().deleteBySessionSync(sessionId)
             } catch (e: Exception) {
@@ -154,11 +197,20 @@ object DoubleRatchetHelper {
         }
 
         override fun clearAllVault() {
-            memoryVaultCache.clear()
+            synchronized(memoryVaultCache) {
+                memoryVaultCache.clear()
+            }
             try {
                 AppDatabase.getInstance(appContext).vaultDao().clearAllSync()
             } catch (e: Exception) {
                 logError("Errore pulizia completa LocalVault", e)
+            }
+        }
+
+        override fun clearRuntimeCaches() {
+            memorySessionCache.clear()
+            synchronized(memoryVaultCache) {
+                memoryVaultCache.clear()
             }
         }
     }
@@ -212,7 +264,24 @@ object DoubleRatchetHelper {
 
     fun init(context: Context) {
         synchronized(lock) {
-            storage = AndroidStorageBackend(context.applicationContext)
+            val appCtx = context.applicationContext
+            if (storage !is AndroidStorageBackend) {
+                storage = AndroidStorageBackend(appCtx)
+            }
+        }
+    }
+
+    fun clearRuntimeCaches() {
+        synchronized(lock) {
+            storage.clearRuntimeCaches()
+            failedHeaderCache.clear()
+        }
+    }
+
+    fun evictVaultForPayload(payload: String?) {
+        if (payload.isNullOrBlank()) return
+        synchronized(lock) {
+            storage.deleteVaultEntry(sha256Hex(payload))
         }
     }
 
@@ -291,9 +360,100 @@ object DoubleRatchetHelper {
         return aad
     }
 
+    data class SessionMeta(
+        val sessionId: String,
+        val initTimestamp: Long,
+        val ns: Int,
+        val nr: Int,
+        val hasPendingX3dh: Boolean,
+        val canSend: Boolean
+    )
+
+    private fun parseValidSessionState(sessionJson: String?): RatchetSessionState? {
+        if (sessionJson.isNullOrBlank()) return null
+        val state = try {
+            gson.fromJson(sessionJson, RatchetSessionState::class.java)
+        } catch (_: Exception) {
+            return null
+        } ?: return null
+
+        return try {
+            if (state.sessionId.isBlank()) return null
+            if (state.rootKeyB64.isBlank() || decodeB64(state.rootKeyB64).size != 32) return null
+            if (!EcdhHelper.isValidP256PrivateKey(state.dhSendPrivB64)) return null
+            if (!EcdhHelper.isValidP256PublicKey(state.dhSendPubB64)) return null
+            if (state.dhRecvPubB64.isNotBlank() && !EcdhHelper.isValidP256PublicKey(state.dhRecvPubB64)) return null
+            if (!state.adB64.isNullOrBlank() && decodeB64(state.adB64).size != 32) return null
+            if (!state.sendChainKeyB64.isNullOrBlank() && decodeB64(state.sendChainKeyB64!!).size != 32) return null
+            if (!state.recvChainKeyB64.isNullOrBlank() && decodeB64(state.recvChainKeyB64!!).size != 32) return null
+            if (state.ns < 0 || state.nr < 0 || state.pn < 0) return null
+            if (state.skippedKeys.size > MAX_SKIP) return null
+            for (mk in state.skippedKeys.values) {
+                if (decodeB64(mk).size != 32) return null
+            }
+            state
+        } catch (_: Exception) {
+            null
+        }
+    }
+
     fun pairwiseSessionKey(peerUserId: Int): String = "pw_$peerUserId"
 
-    fun hasPairwiseSession(peerUserId: Int): Boolean = hasActiveSession(pairwiseSessionKey(peerUserId))
+    fun hasPairwiseSession(peerUserId: Int): Boolean = hasHealthySendSession(pairwiseSessionKey(peerUserId))
+
+    fun hasHealthySendSession(keyHex: String): Boolean {
+        if (keyHex.isBlank()) return false
+        synchronized(lock) {
+            val keyHash = sha256Hex(keyHex)
+            val raw = storage.loadSessionJson(keyHash) ?: return false
+            val parsed = parseValidSessionState(raw)
+            if (parsed == null) {
+                storage.quarantineCorruptedSession(keyHash, raw)
+                storage.deleteSessionJson(keyHash)
+                return false
+            }
+            return !parsed.sendChainKeyB64.isNullOrBlank() && parsed.dhRecvPubB64.isNotBlank()
+        }
+    }
+
+    fun hasCorruptedSession(keyHex: String): Boolean {
+        if (keyHex.isBlank()) return false
+        synchronized(lock) {
+            val raw = storage.loadSessionJson(sha256Hex(keyHex)) ?: return false
+            return parseValidSessionState(raw) == null
+        }
+    }
+
+    fun getSessionMeta(keyHex: String): SessionMeta? {
+        if (keyHex.isBlank()) return null
+        synchronized(lock) {
+            val keyHash = sha256Hex(keyHex)
+            val raw = storage.loadSessionJson(keyHash) ?: return null
+            val parsed = parseValidSessionState(raw) ?: return null
+            return SessionMeta(
+                sessionId = parsed.sessionId,
+                initTimestamp = parsed.initTimestamp,
+                ns = parsed.ns,
+                nr = parsed.nr,
+                hasPendingX3dh = !parsed.pendingX3dhInitJson.isNullOrBlank(),
+                canSend = !parsed.sendChainKeyB64.isNullOrBlank() && parsed.dhRecvPubB64.isNotBlank()
+            )
+        }
+    }
+
+    fun extractSessionId(drPayload: String): String? {
+        if (!drPayload.startsWith(DR_PREFIX)) return null
+        val body = drPayload.substring(DR_PREFIX.length)
+        val sepIdx = body.indexOf(':')
+        if (sepIdx <= 0) return null
+        return try {
+            val headerBytes = decodeUrlB64(body.substring(0, sepIdx))
+            val header = gson.fromJson(String(headerBytes, Charsets.UTF_8), RatchetHeader::class.java)
+            header?.sid?.takeIf { it.isNotBlank() }
+        } catch (_: Exception) {
+            null
+        }
+    }
 
     fun extractX3dhInitHeader(drPayload: String): String? {
         if (!drPayload.startsWith(DR_PREFIX)) return null
@@ -312,7 +472,14 @@ object DoubleRatchetHelper {
     fun hasActiveSession(keyHex: String): Boolean {
         if (keyHex.isBlank()) return false
         synchronized(lock) {
-            return storage.loadSessionJson(sha256Hex(keyHex)) != null
+            val keyHash = sha256Hex(keyHex)
+            val raw = storage.loadSessionJson(keyHash) ?: return false
+            val valid = parseValidSessionState(raw) != null
+            if (!valid) {
+                storage.quarantineCorruptedSession(keyHash, raw)
+                storage.deleteSessionJson(keyHash)
+            }
+            return valid
         }
     }
 
@@ -320,11 +487,7 @@ object DoubleRatchetHelper {
         if (keyHex.isBlank()) return 0L
         synchronized(lock) {
             val json = storage.loadSessionJson(sha256Hex(keyHex)) ?: return 0L
-            return try {
-                gson.fromJson(json, RatchetSessionState::class.java)?.initTimestamp ?: 0L
-            } catch (_: Exception) {
-                0L
-            }
+            return parseValidSessionState(json)?.initTimestamp ?: 0L
         }
     }
 
@@ -351,6 +514,7 @@ object DoubleRatchetHelper {
             } else {
                 storage.saveSessionJson(keyHash, sessionJson)
             }
+            failedHeaderCache.clear()
         }
     }
 
@@ -379,7 +543,7 @@ object DoubleRatchetHelper {
             val sessionId = computeX3dhSessionId(rootKey, adBytes)
 
             storage.loadSessionJson(keyHash)?.let { existingJson ->
-                val existing = try { gson.fromJson(existingJson, RatchetSessionState::class.java) } catch (_: Exception) { null }
+                val existing = parseValidSessionState(existingJson)
                 if (existing != null && existing.sessionId == sessionId) {
                     return true
                 }
@@ -429,6 +593,7 @@ object DoubleRatchetHelper {
             }
 
             storage.saveSessionJson(keyHash, gson.toJson(state))
+            failedHeaderCache.clear()
             return true
         }
     }
@@ -450,7 +615,7 @@ object DoubleRatchetHelper {
             val sessionId = computeSessionId(myPublicKeyBase64, otherPublicKeyBase64)
 
             storage.loadSessionJson(keyHash)?.let { existingJson ->
-                val existing = try { gson.fromJson(existingJson, RatchetSessionState::class.java) } catch (_: Exception) { null }
+                val existing = parseValidSessionState(existingJson)
                 if (existing != null && existing.sessionId == sessionId) {
                     return true
                 }
@@ -527,6 +692,7 @@ object DoubleRatchetHelper {
             }
 
             storage.saveSessionJson(keyHash, gson.toJson(state))
+            failedHeaderCache.clear()
             return true
         }
     }
@@ -536,12 +702,13 @@ object DoubleRatchetHelper {
         synchronized(lock) {
             val keyHash = sha256Hex(keyHex)
             storage.loadSessionJson(keyHash)?.let { existingJson ->
-                val existing = try { gson.fromJson(existingJson, RatchetSessionState::class.java) } catch (_: Exception) { null }
+                val existing = parseValidSessionState(existingJson)
                 if (existing != null) {
                     storage.deleteVaultBySession(existing.sessionId)
                 }
             }
             storage.deleteSessionJson(keyHash)
+            failedHeaderCache.clear()
         }
     }
 
@@ -552,12 +719,14 @@ object DoubleRatchetHelper {
         if (keyHex.isNullOrBlank()) return
         synchronized(lock) {
             storage.deleteSessionJson(sha256Hex(keyHex))
+            failedHeaderCache.clear()
         }
     }
 
     fun clearAllSessionsKeepVault() {
         synchronized(lock) {
             storage.clearAllSessions()
+            failedHeaderCache.clear()
         }
     }
 
@@ -565,6 +734,7 @@ object DoubleRatchetHelper {
         synchronized(lock) {
             storage.clearAllSessions()
             storage.clearAllVault()
+            failedHeaderCache.clear()
         }
     }
 
@@ -573,23 +743,24 @@ object DoubleRatchetHelper {
         synchronized(lock) {
             val keyHash = sha256Hex(keyHex)
             val sessionJson = storage.loadSessionJson(keyHash) ?: return null
-            val session = try {
-                gson.fromJson(sessionJson, RatchetSessionState::class.java)
-            } catch (_: Exception) {
+            val session = parseValidSessionState(sessionJson) ?: run {
+                storage.quarantineCorruptedSession(keyHash, sessionJson)
+                storage.deleteSessionJson(keyHash)
                 return null
-            } ?: return null
+            }
 
             val sendCkB64 = session.sendChainKeyB64 ?: return null
             val sendCk = decodeB64(sendCkB64)
             val (nextSendCk, messageKey) = kdfChainKey(sendCk)
             sendCk.fill(0)
 
+            val includeX3dh = session.pendingX3dhInitJson != null && session.ns < MAX_PENDING_X3DH_MESSAGES
             val header = RatchetHeader(
                 sid = session.sessionId,
                 dh = session.dhSendPubB64,
                 n = session.ns,
                 pn = session.pn,
-                x3dh = if (session.ns == 0 || session.pendingX3dhInitJson != null) session.pendingX3dhInitJson else null
+                x3dh = if (includeX3dh) session.pendingX3dhInitJson else null
             )
             val headerBytes = gson.toJson(header).toByteArray(Charsets.UTF_8)
             val headerB64 = encodeUrlB64(headerBytes)
@@ -597,9 +768,12 @@ object DoubleRatchetHelper {
 
             val iv = ByteArray(GCM_IV_LENGTH)
             secureRandom.nextBytes(iv)
+            var rawPlain: ByteArray? = null
+            var paddedPlain: ByteArray? = null
 
             return try {
-                val paddedPlain = EncryptionHelper.applyPadding(plaintext.toByteArray(Charsets.UTF_8))
+                rawPlain = plaintext.toByteArray(Charsets.UTF_8)
+                paddedPlain = EncryptionHelper.applyPadding(rawPlain)
                 val cipher = Cipher.getInstance("AES/GCM/NoPadding")
                 cipher.init(Cipher.ENCRYPT_MODE, SecretKeySpec(messageKey, "AES"), GCMParameterSpec(GCM_TAG_LENGTH, iv))
                 cipher.updateAAD(aadBytes)
@@ -624,6 +798,9 @@ object DoubleRatchetHelper {
                 logError("Errore cifratura Double Ratchet", e)
                 null
             } finally {
+                rawPlain?.fill(0)
+                paddedPlain?.fill(0)
+                aadBytes.fill(0)
                 messageKey.fill(0)
                 nextSendCk.fill(0)
             }
@@ -639,11 +816,11 @@ object DoubleRatchetHelper {
             if (keyHex.isBlank()) return null
             val keyHash = sha256Hex(keyHex)
             val sessionJson = storage.loadSessionJson(keyHash) ?: return null
-            val originalSession = try {
-                gson.fromJson(sessionJson, RatchetSessionState::class.java)
-            } catch (_: Exception) {
+            val originalSession = parseValidSessionState(sessionJson) ?: run {
+                storage.quarantineCorruptedSession(keyHash, sessionJson)
+                storage.deleteSessionJson(keyHash)
                 return null
-            } ?: return null
+            }
 
             val body = drPayload.substring(DR_PREFIX.length)
             val sepIdx = body.indexOf(':')
@@ -660,14 +837,21 @@ object DoubleRatchetHelper {
                 return null
             } ?: return null
 
-            if (header.sid != originalSession.sessionId) return null
+            if (header.sid != originalSession.sessionId || header.n < 0 || header.pn < 0) return null
 
             val combined = try {
                 decodeB64(body.substring(sepIdx + 1))
             } catch (_: Exception) {
                 return null
             }
-            if (combined.size <= GCM_IV_LENGTH) return null
+            if (combined.size < GCM_IV_LENGTH + GCM_TAG_BYTES) return null
+
+            val failedPayloadKey = "$keyHash|${originalSession.sessionId}|$payloadHash"
+            val failedAdvanceKey = "$keyHash|${originalSession.sessionId}|${originalSession.nr}|${originalSession.dhRecvPubB64}|$payloadHash"
+            if (failedHeaderCache.containsKey(failedPayloadKey) || failedHeaderCache.containsKey(failedAdvanceKey)) {
+                return null
+            }
+
             val iv = combined.copyOfRange(0, GCM_IV_LENGTH)
             val cipherText = combined.copyOfRange(GCM_IV_LENGTH, combined.size)
 
@@ -681,8 +865,11 @@ object DoubleRatchetHelper {
                     decodeB64(skippedMkB64)
                 } else {
                     if (header.dh != working.dhRecvPubB64) {
+                        if (!EcdhHelper.isValidP256PublicKey(header.dh)) return null
                         skipMessageKeys(working, header.pn)
                         performDhRatchet(working, header.dh)
+                    } else if (header.n < working.nr) {
+                        return null
                     }
                     skipMessageKeys(working, header.n)
 
@@ -696,17 +883,21 @@ object DoubleRatchetHelper {
                     mk
                 }
             } catch (e: Exception) {
+                failedHeaderCache[failedAdvanceKey] = true
                 logError("Errore avanzamento Double Ratchet", e)
                 return null
             }
 
+            var aadBytes: ByteArray? = null
+            var paddedBytes: ByteArray? = null
+            var plainBytes: ByteArray? = null
             return try {
-                val aadBytes = buildAad(headerBytes, working.adB64)
+                aadBytes = buildAad(headerBytes, working.adB64)
                 val cipher = Cipher.getInstance("AES/GCM/NoPadding")
                 cipher.init(Cipher.DECRYPT_MODE, SecretKeySpec(messageKey, "AES"), GCMParameterSpec(GCM_TAG_LENGTH, iv))
                 cipher.updateAAD(aadBytes)
-                val paddedBytes = cipher.doFinal(cipherText)
-                val plainBytes = EncryptionHelper.removePadding(paddedBytes)
+                paddedBytes = cipher.doFinal(cipherText)
+                plainBytes = EncryptionHelper.removePadding(paddedBytes, strict = false)
                 val plaintext = String(plainBytes, Charsets.UTF_8)
 
                 working.pendingX3dhInitJson = null
@@ -714,8 +905,12 @@ object DoubleRatchetHelper {
                 storage.putVaultPlaintext(payloadHash, working.sessionId, plaintext)
                 plaintext
             } catch (_: Exception) {
+                failedHeaderCache[failedPayloadKey] = true
                 null
             } finally {
+                aadBytes?.fill(0)
+                paddedBytes?.fill(0)
+                plainBytes?.fill(0)
                 messageKey.fill(0)
             }
         }

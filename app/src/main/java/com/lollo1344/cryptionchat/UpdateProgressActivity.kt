@@ -6,7 +6,6 @@ import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
-import android.os.Environment
 import android.provider.Settings
 import android.util.Log
 import android.view.View
@@ -16,8 +15,13 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.content.FileProvider
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import com.lollo1344.cryptionchat.databinding.ActivityUpdateProgressBinding
-import kotlinx.coroutines.*
-import okhttp3.OkHttpClient
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import okhttp3.Protocol
 import okhttp3.Request
 import java.io.File
@@ -30,9 +34,9 @@ class UpdateProgressActivity : BaseActivity() {
 
     private lateinit var binding: ActivityUpdateProgressBinding
     private var downloadUrl: String? = null
+    private var expectedSha256: String? = null
     private var downloadJob: Job? = null
 
-    // Client HTTP con proxy SOCKS5/Tor globale ereditato da ApiClient
     private val downloadClient by lazy {
         ApiClient.okHttpClient.newBuilder()
             .protocols(listOf(Protocol.HTTP_1_1))
@@ -44,8 +48,15 @@ class UpdateProgressActivity : BaseActivity() {
 
     companion object {
         private const val TAG = "UpdateProgressActivity"
-        private const val FINAL_APK_NAME = "cryptionchat_update.apk"
-        private const val TEMP_FILE_NAME = "update_downloading.tmp"
+        private const val FINAL_APK_NAME = AutoUpdateManager.UPDATE_FILE_NAME
+        private const val TEMP_FILE_NAME = AutoUpdateManager.UPDATE_TMP_FILE_NAME
+        private const val MAX_APK_BYTES = 250L * 1024L * 1024L
+    }
+
+    private fun getUpdatesDir(context: Context): File {
+        return File(context.filesDir, AutoUpdateManager.UPDATES_SUBDIR).apply {
+            if (!exists()) mkdirs()
+        }
     }
 
     private val installPermissionLauncher = registerForActivityResult(
@@ -67,28 +78,35 @@ class UpdateProgressActivity : BaseActivity() {
         binding = ActivityUpdateProgressBinding.inflate(layoutInflater)
         setContentView(binding.root)
 
-        // Blocco tasto indietro durante il download per evitare interruzioni accidentali
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
                 Toast.makeText(this@UpdateProgressActivity, getString(R.string.update_in_progress_wait), Toast.LENGTH_SHORT).show()
             }
         })
 
-        downloadUrl = intent.getStringExtra("DOWNLOAD_URL")
+        val candidateUrl = intent.getStringExtra("DOWNLOAD_URL")
+        expectedSha256 = intent.getStringExtra("EXPECTED_SHA256")?.trim()?.takeIf {
+            it.matches(Regex("^[0-9a-fA-F]{64}$"))
+        }
 
-        if (downloadUrl.isNullOrEmpty()) {
+        // Consenti esclusivamente download HTTPS dall'origine del backend CryptionChat
+        if (candidateUrl.isNullOrEmpty() || !AutoUpdateManager.isAllowedUpdateUrl(candidateUrl)) {
             Toast.makeText(this, getString(R.string.update_invalid_url), Toast.LENGTH_LONG).show()
             finish()
             return
         }
+        downloadUrl = candidateUrl
 
-        // Se il download è già in corso (es. rotazione schermo), non riavviarlo
         if (downloadJob?.isActive != true) {
             startDownload(downloadUrl!!)
         }
     }
 
     private fun startDownload(url: String) {
+        if (!AutoUpdateManager.isAllowedUpdateUrl(url)) {
+            updateUiForFailed(getString(R.string.update_invalid_url))
+            return
+        }
         binding.updateIcon.setImageResource(R.drawable.ic_file_download)
         binding.updateTitleText.text = getString(R.string.update_title)
         binding.updateStatusText.text = getString(R.string.update_wait_message)
@@ -98,15 +116,13 @@ class UpdateProgressActivity : BaseActivity() {
         binding.updateProgressBar.isIndeterminate = true
         binding.progressStatsText.text = getString(R.string.update_connecting_server)
 
-        val downloadsDir = getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS)
-        val finalApkFile = File(downloadsDir, FINAL_APK_NAME)
-        val tempFile = File(downloadsDir, TEMP_FILE_NAME)
+        val updatesDir = getUpdatesDir(this)
+        val finalApkFile = File(updatesDir, FINAL_APK_NAME)
+        val tempFile = File(updatesDir, TEMP_FILE_NAME)
 
-        // Pulizia preliminare
         if (finalApkFile.exists()) finalApkFile.delete()
         if (tempFile.exists()) tempFile.delete()
 
-        // Avvio download in coroutine isolata sul thread di I/O
         downloadJob = CoroutineScope(Dispatchers.IO).launch {
             var downloadedBytes = 0L
             var totalBytes = -1L
@@ -115,48 +131,64 @@ class UpdateProgressActivity : BaseActivity() {
             val maxAttempts = 3
             var lastException: Exception? = null
 
+            if (expectedSha256.isNullOrBlank()) {
+                val manifestName = if (url.contains("pre_release", ignoreCase = true)) "beta_update.json" else "update.json"
+                val rawManifest = ApiClient.fetchUrlAsString("${ApiClient.BASE_URL}$manifestName?t=${System.currentTimeMillis()}")
+                val abi = if (url.contains("armeabi-v7a")) "armeabi-v7a" else "arm64-v8a"
+                expectedSha256 = AutoUpdateManager.extractExpectedSha256ForAbi(rawManifest, abi)
+            }
+
             while (attempts < maxAttempts && !success && isActive) {
                 attempts++
                 try {
                     val request = Request.Builder()
                         .url(url)
                         .header("Connection", "close")
-                        .header("Cache-Control", "no-cache") // FIX: Evita cache lato rete del download APK
+                        .header("Cache-Control", "no-cache")
                         .build()
 
-                    val response = downloadClient.newCall(request).execute()
+                    downloadClient.newCall(request).execute().use { response ->
+                        if (!response.isSuccessful) throw IOException(getString(R.string.update_server_http_error, response.code))
 
-                    if (!response.isSuccessful) throw IOException(getString(R.string.update_server_http_error, response.code))
+                        val body = response.body ?: throw IOException(getString(R.string.update_empty_body))
+                        totalBytes = body.contentLength()
+                        if (totalBytes > MAX_APK_BYTES) {
+                            throw IOException("APK size limit exceeded")
+                        }
+                        downloadedBytes = 0
 
-                    val body = response.body ?: throw IOException(getString(R.string.update_empty_body))
-                    totalBytes = body.contentLength()
-                    downloadedBytes = 0
+                        body.byteStream().use { input ->
+                            FileOutputStream(tempFile).use { output ->
+                                val buffer = ByteArray(64 * 1024)
+                                var bytesRead = input.read(buffer)
+                                var lastUpdate = System.currentTimeMillis()
 
-                    body.byteStream().use { input ->
-                        FileOutputStream(tempFile).use { output ->
-                            val buffer = ByteArray(64 * 1024)
-                            var bytesRead = input.read(buffer)
-                            var lastUpdate = System.currentTimeMillis()
+                                while (bytesRead >= 0 && isActive) {
+                                    downloadedBytes += bytesRead
+                                    if (downloadedBytes > MAX_APK_BYTES) {
+                                        throw IOException("APK size limit exceeded")
+                                    }
+                                    output.write(buffer, 0, bytesRead)
 
-                            while (bytesRead >= 0 && isActive) {
-                                output.write(buffer, 0, bytesRead)
-                                downloadedBytes += bytesRead
-
-                                val now = System.currentTimeMillis()
-                                if (now - lastUpdate > 200 || downloadedBytes == totalBytes) {
-                                    lastUpdate = now
-                                    val d = downloadedBytes
-                                    val t = totalBytes
-                                    withContext(Dispatchers.Main) { updateProgressUI(d, t) }
+                                    val now = System.currentTimeMillis()
+                                    if (now - lastUpdate > 200 || downloadedBytes == totalBytes) {
+                                        lastUpdate = now
+                                        val d = downloadedBytes
+                                        val t = totalBytes
+                                        withContext(Dispatchers.Main) { updateProgressUI(d, t) }
+                                    }
+                                    bytesRead = input.read(buffer)
                                 }
-                                bytesRead = input.read(buffer)
                             }
                         }
                     }
 
                     if (totalBytes > 0 && downloadedBytes == totalBytes) {
-                        val renamed = tempFile.renameTo(finalApkFile)
-                        if (renamed) {
+                        if (!verifyDownloadedApkMetadataAndIntegrity(this@UpdateProgressActivity, tempFile, expectedSha256)) {
+                            PanicHelper.secureDelete(tempFile)
+                            throw SecurityException(getString(R.string.update_sig_error_status))
+                        }
+                        if (tempFile.renameTo(finalApkFile)) {
                             success = true
                         } else {
                             throw IOException(getString(R.string.update_rename_failed))
@@ -164,40 +196,34 @@ class UpdateProgressActivity : BaseActivity() {
                     } else {
                         throw IOException(getString(R.string.update_download_interrupted, downloadedBytes, totalBytes))
                     }
-
                 } catch (e: Exception) {
                     lastException = e
-                    Log.e("UpdateProgress", "Tentativo $attempts fallito: ${e.message}")
+                    Log.e(TAG, "Tentativo $attempts fallito (${e.javaClass.simpleName})")
                     if (tempFile.exists()) tempFile.delete()
 
-                    if (attempts >= maxAttempts) {
+                    if (e is SecurityException || attempts >= maxAttempts) {
                         BugReporter.sendAutoReport(
                             context = this@UpdateProgressActivity,
                             errorTag = "DOWNLOAD_APK_FAILED",
-                            message = "Fallito download APK dopo $maxAttempts tentativi. URL: $url | Scaricati: $downloadedBytes / $totalBytes",
+                            message = "Fallito download APK dopo $attempts tentativi ($downloadedBytes / $totalBytes).",
                             throwable = lastException
                         )
-
-                        withContext(Dispatchers.Main) { updateUiForFailed(e.message ?: getString(R.string.update_unstable_connection)) }
+                        withContext(Dispatchers.Main) {
+                            updateUiForFailed(e.message ?: getString(R.string.update_unstable_connection))
+                        }
                         return@launch
                     }
                     delay(1000)
                 }
             }
 
-            // SE SCARICATO CON SUCCESSO
             if (success && isActive) {
                 withContext(Dispatchers.Main) {
-
-                    // FIX: Salviamo la notifica della Beta SOLO ORA, a download effettivamente concluso e non cancellato
                     val betaUpdateId = intent.getLongExtra("BETA_UPDATE_ID", 0L)
                     if (betaUpdateId > 0L) {
                         SecurePrefs.get(this@UpdateProgressActivity).edit().putLong("last_beta_update_id", betaUpdateId).apply()
                     }
-
                     updateUiForCompleted()
-
-                    // Lancia automaticamente il popup di installazione
                     checkPermissionAndInstall()
                 }
             }
@@ -258,7 +284,7 @@ class UpdateProgressActivity : BaseActivity() {
                                 data = Uri.parse("package:$packageName")
                             }
                             installPermissionLauncher.launch(intent)
-                        } catch (e: Exception) {
+                        } catch (_: Exception) {
                             val intent = Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES)
                             installPermissionLauncher.launch(intent)
                         }
@@ -271,18 +297,42 @@ class UpdateProgressActivity : BaseActivity() {
         installApk(this)
     }
 
+    private fun verifyDownloadedApkMetadataAndIntegrity(context: Context, apkFile: File, expectedSha: String?): Boolean {
+        val pm = context.packageManager
+        val archiveInfo = pm.getPackageArchiveInfo(apkFile.absolutePath, 0) ?: return false
+        if (archiveInfo.packageName != context.packageName) {
+            Log.e(TAG, "PackageName APK non corrispondente.")
+            return false
+        }
+        val installedVC = AutoUpdateManager.getAppVersionCode(context)
+        val archiveVC = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            archiveInfo.longVersionCode
+        } else {
+            @Suppress("DEPRECATION")
+            archiveInfo.versionCode.toLong()
+        }
+        if (archiveVC < installedVC) {
+            Log.e(TAG, "Tentativo di downgrade APK bloccato ($archiveVC < $installedVC).")
+            return false
+        }
+        if (!AutoUpdateManager.matchesExpectedSha256(apkFile, expectedSha)) {
+            Log.e(TAG, "Checksum SHA-256 APK non corrispondente.")
+            return false
+        }
+        return verifyApkSignature(context, apkFile)
+    }
+
     private fun verifyApkSignature(context: Context, apkFile: File): Boolean {
         return try {
             val pm = context.packageManager
 
-            // Firme dell'app attualmente installata
             val installedSignatures = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
                 val packageInfo = pm.getPackageInfo(context.packageName, PackageManager.GET_SIGNING_CERTIFICATES)
                 val signingInfo = packageInfo.signingInfo ?: return false
                 if (signingInfo.hasMultipleSigners()) {
                     signingInfo.apkContentsSigners.map { it.toByteArray() }
                 } else {
-                    signingInfo.signingCertificateHistory.map { it.toByteArray() }
+                    listOfNotNull(signingInfo.signingCertificateHistory.lastOrNull()?.toByteArray())
                 }
             } else {
                 @Suppress("DEPRECATION")
@@ -290,19 +340,15 @@ class UpdateProgressActivity : BaseActivity() {
                 packageInfo.signatures?.map { it.toByteArray() }
             }
 
-            if (installedSignatures.isNullOrEmpty()) {
-                Log.e(TAG, "Firma dell'app installata non trovata.")
-                return false
-            }
+            if (installedSignatures.isNullOrEmpty()) return false
 
-            // Firme dell'APK scaricato
             val archiveSignatures = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
                 val archiveInfo = pm.getPackageArchiveInfo(apkFile.absolutePath, PackageManager.GET_SIGNING_CERTIFICATES)
                 val signingInfo = archiveInfo?.signingInfo ?: return false
                 if (signingInfo.hasMultipleSigners()) {
                     signingInfo.apkContentsSigners.map { it.toByteArray() }
                 } else {
-                    signingInfo.signingCertificateHistory.map { it.toByteArray() }
+                    listOfNotNull(signingInfo.signingCertificateHistory.lastOrNull()?.toByteArray())
                 }
             } else {
                 @Suppress("DEPRECATION")
@@ -310,38 +356,26 @@ class UpdateProgressActivity : BaseActivity() {
                 archiveInfo?.signatures?.map { it.toByteArray() }
             }
 
-            if (archiveSignatures.isNullOrEmpty()) {
-                Log.e(TAG, "Firma dell'APK scaricato non trovata o archivio non valido.")
-                return false
-            }
+            if (archiveSignatures.isNullOrEmpty()) return false
 
-            // Confronto di uguaglianza delle firme crittografiche
-            val isMatched = archiveSignatures.any { archiveSig ->
-                installedSignatures.any { installedSig ->
-                    archiveSig.contentEquals(installedSig)
-                }
+            archiveSignatures.any { archiveSig ->
+                installedSignatures.any { installedSig -> archiveSig.contentEquals(installedSig) }
             }
-
-            if (!isMatched) {
-                Log.e(TAG, "ALLARME SICUREZZA: La firma dell'aggiornamento APK non corrisponde all'app installata!")
-            }
-            isMatched
         } catch (e: Exception) {
-            Log.e(TAG, "Errore durante la verifica della firma APK", e)
+            Log.e(TAG, "Errore durante la verifica della firma APK (${e.javaClass.simpleName})")
             false
         }
     }
 
     private fun installApk(context: Context) {
-        val apkFile = File(context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS), FINAL_APK_NAME)
+        val apkFile = File(getUpdatesDir(context), FINAL_APK_NAME)
         if (!apkFile.exists() || apkFile.length() == 0L) {
             Toast.makeText(context, context.getString(R.string.update_apk_missing_toast), Toast.LENGTH_LONG).show()
             updateUiForFailed(context.getString(R.string.update_apk_missing))
             return
         }
 
-        // Verifica crittografica anti-manomissione della firma APK
-        if (!verifyApkSignature(context, apkFile)) {
+        if (!verifyDownloadedApkMetadataAndIntegrity(context, apkFile, expectedSha256)) {
             PanicHelper.secureDelete(apkFile)
             Toast.makeText(context, context.getString(R.string.update_sig_error_toast), Toast.LENGTH_LONG).show()
             updateUiForFailed(context.getString(R.string.update_sig_error_status))
@@ -357,7 +391,7 @@ class UpdateProgressActivity : BaseActivity() {
 
         try {
             context.startActivity(installIntent)
-        } catch (e: Exception) {
+        } catch (_: Exception) {
             Toast.makeText(context, context.getString(R.string.update_install_start_failed), Toast.LENGTH_LONG).show()
         }
     }

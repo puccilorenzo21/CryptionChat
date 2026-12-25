@@ -184,13 +184,16 @@ open class BaseActivity : AppCompatActivity() {
 
     private fun setupMaintenanceCheck() {
         maintenanceCheckRunnable = Runnable {
-            checkForMaintenance()
-            maintenanceHandler.postDelayed(maintenanceCheckRunnable, MAINTENANCE_CHECK_INTERVAL)
+            if (getBaseNetworkStatus() != NetworkQualityMonitor.NetworkStatus.DISCONNECTED) {
+                checkForMaintenance()
+                maintenanceHandler.postDelayed(maintenanceCheckRunnable, MAINTENANCE_CHECK_INTERVAL)
+            }
         }
     }
 
     private fun checkForMaintenance() {
         if (this is MaintenanceActivity || isFinishing || isDestroyed) return
+        if (getBaseNetworkStatus() == NetworkQualityMonitor.NetworkStatus.DISCONNECTED) return
         if (!MaintenanceChecker.shouldCheck()) return
 
         val prefs = SecurePrefs.get(this@BaseActivity)
@@ -431,7 +434,8 @@ open class BaseActivity : AppCompatActivity() {
 
             if (!html.isNullOrBlank()) {
                 val cleanHtml = ChangelogHtmlFormatter.prepareForAndroidHtml(html)
-                changelogTextView.text = HtmlCompat.fromHtml(cleanHtml, HtmlCompat.FROM_HTML_MODE_LEGACY)
+                val spanned = HtmlCompat.fromHtml(cleanHtml, HtmlCompat.FROM_HTML_MODE_LEGACY)
+                changelogTextView.text = ChangelogHtmlFormatter.sanitizeSpannedLinks(spanned)
             } else {
                 val torBlocked = withContext(Dispatchers.IO) {
                     OrbotHelper.isTorEnforcedAndUnavailable(this@BaseActivity)
@@ -511,7 +515,10 @@ open class BaseActivity : AppCompatActivity() {
             }
 
             if (::maintenanceCheckRunnable.isInitialized) {
-                maintenanceHandler.post(maintenanceCheckRunnable)
+                maintenanceHandler.removeCallbacks(maintenanceCheckRunnable)
+                if (getBaseNetworkStatus() != NetworkQualityMonitor.NetworkStatus.DISCONNECTED) {
+                    maintenanceHandler.post(maintenanceCheckRunnable)
+                }
             }
 
             val updateMgr = AutoUpdateManager.getInstance(this)
@@ -524,26 +531,26 @@ open class BaseActivity : AppCompatActivity() {
         }
     }
 
-    // --- OVERRIDES PER BYPASS AUTOMATICO DEL BLOCCO ---
+    // --- OVERRIDES PER NAVIGAZIONE INTERNA (MAI BYPASS SU INTENT ESTERNI) ---
     override fun startActivity(intent: Intent?) {
-        AppLifecycleManager.tempBypassLock = true
+        AppLifecycleManager.markInternalNavigation(intent, packageName)
         super.startActivity(intent)
     }
 
     override fun startActivity(intent: Intent?, options: Bundle?) {
-        AppLifecycleManager.tempBypassLock = true
+        AppLifecycleManager.markInternalNavigation(intent, packageName)
         super.startActivity(intent, options)
     }
 
     @Deprecated("Deprecated in Java")
     override fun startActivityForResult(intent: Intent, requestCode: Int) {
-        AppLifecycleManager.tempBypassLock = true
+        AppLifecycleManager.markInternalNavigation(intent, packageName)
         super.startActivityForResult(intent, requestCode)
     }
 
     @Deprecated("Deprecated in Java")
     override fun startActivityForResult(intent: Intent, requestCode: Int, options: Bundle?) {
-        AppLifecycleManager.tempBypassLock = true
+        AppLifecycleManager.markInternalNavigation(intent, packageName)
         super.startActivityForResult(intent, requestCode, options)
     }
 
@@ -557,7 +564,7 @@ open class BaseActivity : AppCompatActivity() {
         extraFlags: Int,
         options: Bundle?
     ) {
-        AppLifecycleManager.tempBypassLock = true
+        AppLifecycleManager.tempBypassLock = false
         super.startIntentSenderForResult(
             intent,
             requestCode,

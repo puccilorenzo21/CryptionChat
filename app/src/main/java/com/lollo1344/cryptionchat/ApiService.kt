@@ -16,7 +16,8 @@ interface ApiService {
         @Field("last_timestamp") lastTimestamp: String,
         @Field("active_call_id") activeCallId: Int? = null,
         @Field("device_id") deviceId: String,
-        @Field("last_message_id") lastMessageId: Int = 0
+        @Field("last_message_id") lastMessageId: Int = 0,
+        @Field("last_dist_id") lastDistId: Long = 0L
     ): Call<ApiResponse<UnifiedPollData>>
 
     @FormUrlEncoded
@@ -490,6 +491,7 @@ interface ApiService {
         @Field("identity_sign_key") identitySignKey: String,
         @Field("identity_dh_key") identityDhKey: String,
         @Field("identity_dh_sig") identityDhSig: String,
+        @Field("identity_dh_sig_v2") identityDhSigV2: String? = null,
         @Field("spk_id") spkId: Int,
         @Field("spk_pub") spkPub: String,
         @Field("spk_sig") spkSig: String,

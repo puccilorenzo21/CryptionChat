@@ -1,0 +1,198 @@
+/* CryptionChat Web — Theme Definitions (Light / Dark / OLED Black) */
+/* Strictly aligned with Android values/colors.xml, values-night/colors.xml & SPEC-UI.md §3.1 */
+
+:root,
+[data-theme='dark'] {
+  color-scheme: dark;
+
+  --color-primary: #AEC6FF;
+  --color-on-primary: #002E6C;
+  --color-primary-container: #004494;
+  --color-on-primary-container: #D4E3FF;
+  --color-accent: #2DD4BF;
+
+  --color-secondary: #BCC7D1;
+  --color-on-secondary: #263841;
+  --color-secondary-container: #3C505D;
+  --color-on-secondary-container: #DAE2E9;
+
+  --color-tertiary: #B0BEC5;
+  --color-tertiary-container: #2F424C;
+
+  --color-error: #FFB4AB;
+  --color-on-error: #690005;
+  --color-error-container: #93000A;
+  --color-on-error-container: #FFDAD6;
+
+  --color-warning-container: #433400;
+  --color-on-warning-container: #FFECB3;
+
+  --color-background: #0B141A;
+  --color-surface: #121212;
+  --color-surface-lowest: #0D0E10;
+  --color-surface-low: #17181B;
+  --color-surface-container: #1D1F24;
+  --color-surface-high: #25272C;
+  --color-surface-highest: #303037;
+
+  --color-on-surface: #E2E2E6;
+  --color-on-surface-variant: #C4C6CF;
+  --color-outline: #8E9099;
+  --color-outline-variant: #343841;
+
+  --color-inverse-surface: #E2E2E6;
+  --color-inverse-on-surface: #2F3033;
+
+  --color-bubble-sent: #AEC6FF;
+  --color-bubble-sent-text: #002E6C;
+  --color-bubble-sent-rgb: 174, 198, 255;
+  --color-bubble-received: #3C505D;
+  --color-bubble-received-text: #DAE2E9;
+  --color-bubble-received-rgb: 60, 80, 93;
+
+  --color-surface-rgb: 29, 31, 36;
+  --color-chrome-rgb: 18, 20, 24;
+  --color-input-rgb: 37, 39, 44;
+  --cc-highlight-bg: rgba(174, 198, 255, 0.22);
+  --cc-scrim: rgba(0, 0, 0, 0.65);
+  --cc-glass-stroke: rgba(255, 255, 255, 0.11);
+  --cc-update-track: rgba(255, 255, 255, 0.15);
+  --cc-beta-text: #FFB74D;
+  --cc-stable-text: #70B1FF;
+  --cc-danger-card-bg: #8C0009;
+  --cc-danger-card-border: #FF6B6B;
+  --cc-scrollbar: rgba(255, 255, 255, 0.16);
+  --cc-scrollbar-hover: rgba(255, 255, 255, 0.28);
+  --cc-hover-overlay: rgba(255, 255, 255, 0.06);
+  --cc-active-overlay: rgba(174, 198, 255, 0.14);
+}
+
+[data-theme='oled'] {
+  color-scheme: dark;
+
+  --color-primary: #AEC6FF;
+  --color-on-primary: #002E6C;
+  --color-primary-container: #004494;
+  --color-on-primary-container: #D4E3FF;
+  --color-accent: #2DD4BF;
+
+  --color-secondary: #BCC7D1;
+  --color-on-secondary: #263841;
+  --color-secondary-container: #3C505D;
+  --color-on-secondary-container: #DAE2E9;
+
+  --color-tertiary: #B0BEC5;
+  --color-tertiary-container: #2F424C;
+
+  --color-error: #FFB4AB;
+  --color-on-error: #690005;
+  --color-error-container: #93000A;
+  --color-on-error-container: #FFDAD6;
+
+  --color-warning-container: #433400;
+  --color-on-warning-container: #FFECB3;
+
+  --color-background: #000000;
+  --color-surface: #000000;
+  --color-surface-lowest: #000000;
+  --color-surface-low: #090A0D;
+  --color-surface-container: #13151B;
+  --color-surface-high: #1A1D24;
+  --color-surface-highest: #232730;
+
+  --color-on-surface: #E2E2E6;
+  --color-on-surface-variant: #C4C6CF;
+  --color-outline: #8E9099;
+  --color-outline-variant: #2A2E38;
+
+  --color-inverse-surface: #E2E2E6;
+  --color-inverse-on-surface: #1A1D24;
+
+  --color-bubble-sent: #AEC6FF;
+  --color-bubble-sent-text: #002E6C;
+  --color-bubble-sent-rgb: 174, 198, 255;
+  --color-bubble-received: #3C505D;
+  --color-bubble-received-text: #DAE2E9;
+  --color-bubble-received-rgb: 60, 80, 93;
+
+  --color-surface-rgb: 16, 18, 24;
+  --color-chrome-rgb: 0, 0, 0;
+  --color-input-rgb: 22, 25, 32;
+  --cc-highlight-bg: rgba(174, 198, 255, 0.24);
+  --cc-scrim: rgba(0, 0, 0, 0.78);
+  --cc-glass-stroke: rgba(255, 255, 255, 0.09);
+  --cc-update-track: rgba(255, 255, 255, 0.14);
+  --cc-beta-text: #FFB74D;
+  --cc-stable-text: #70B1FF;
+  --cc-danger-card-bg: #7A0008;
+  --cc-danger-card-border: #FF6B6B;
+  --cc-scrollbar: rgba(255, 255, 255, 0.14);
+  --cc-scrollbar-hover: rgba(255, 255, 255, 0.26);
+  --cc-hover-overlay: rgba(255, 255, 255, 0.05);
+  --cc-active-overlay: rgba(174, 198, 255, 0.14);
+}
+
+[data-theme='light'] {
+  color-scheme: light;
+
+  --color-primary: #0D47A1;
+  --color-on-primary: #FFFFFF;
+  --color-primary-container: #D4E3FF;
+  --color-on-primary-container: #001C3A;
+  --color-accent: #0F766E;
+
+  --color-secondary: #546E7A;
+  --color-on-secondary: #FFFFFF;
+  --color-secondary-container: #DAE2E9;
+  --color-on-secondary-container: #121F26;
+
+  --color-tertiary: #455A64;
+  --color-tertiary-container: #CFD8DC;
+
+  --color-error: #BA1A1A;
+  --color-on-error: #FFFFFF;
+  --color-error-container: #FFDAD6;
+  --color-on-error-container: #410002;
+
+  --color-warning-container: #FFECB3;
+  --color-on-warning-container: #212121;
+
+  --color-background: #F8FAFC;
+  --color-surface: #F8F9FA;
+  --color-surface-lowest: #FFFFFF;
+  --color-surface-low: #F2F3F6;
+  --color-surface-container: #ECEDF0;
+  --color-surface-high: #E6E8EC;
+  --color-surface-highest: #E0E2E5;
+
+  --color-on-surface: #191C20;
+  --color-on-surface-variant: #44474E;
+  --color-outline: #74777F;
+  --color-outline-variant: #C4C6CF;
+
+  --color-inverse-surface: #2F3033;
+  --color-inverse-on-surface: #F1F0F4;
+
+  --color-bubble-sent: #0D47A1;
+  --color-bubble-sent-text: #FFFFFF;
+  --color-bubble-sent-rgb: 13, 71, 161;
+  --color-bubble-received: #E4EAF0;
+  --color-bubble-received-text: #121F26;
+  --color-bubble-received-rgb: 228, 234, 240;
+
+  --color-surface-rgb: 255, 255, 255;
+  --color-chrome-rgb: 248, 250, 252;
+  --color-input-rgb: 255, 255, 255;
+  --cc-highlight-bg: rgba(13, 71, 161, 0.2);
+  --cc-scrim: rgba(15, 23, 42, 0.45);
+  --cc-glass-stroke: rgba(15, 23, 42, 0.10);
+  --cc-update-track: rgba(0, 0, 0, 0.12);
+  --cc-beta-text: #E65100;
+  --cc-stable-text: #005BBF;
+  --cc-danger-card-bg: #FFDAD6;
+  --cc-danger-card-border: #BA1A1A;
+  --cc-scrollbar: rgba(0, 0, 0, 0.16);
+  --cc-scrollbar-hover: rgba(0, 0, 0, 0.28);
+  --cc-hover-overlay: rgba(0, 0, 0, 0.045);
+  --cc-active-overlay: rgba(13, 71, 161, 0.10);
+}

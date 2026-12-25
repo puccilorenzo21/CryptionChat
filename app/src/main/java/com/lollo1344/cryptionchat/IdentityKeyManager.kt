@@ -5,6 +5,7 @@ import android.util.Log
 import com.google.gson.Gson
 import com.google.gson.annotations.SerializedName
 import java.security.KeyFactory
+import java.security.spec.PKCS8EncodedKeySpec
 import java.security.spec.X509EncodedKeySpec
 import java.util.Base64
 import java.util.concurrent.ConcurrentHashMap
@@ -24,6 +25,9 @@ object IdentityKeyManager {
     private const val MIN_VALID_PROD_SPK_ID = 10_000_000
     private const val MAX_SPK_HISTORY = 30
     private const val MAX_ARCHIVED_OPKS = 250
+    private const val MAX_SPK_HISTORY_AGE_MS = 30L * 24L * 60L * 60L * 1000L
+    private const val MAX_OPK_ARCHIVE_AGE_MS = 30L * 24L * 60L * 60L * 1000L
+    private const val MAX_REJECTED_PEER_KEYS = 10
 
     private const val KEY_ACTIVE_USER_ID = "ikm_active_user_id"
 
@@ -199,7 +203,8 @@ object IdentityKeyManager {
         @SerializedName("ik_sign_pub") val ikSignPubB64: String,
         @SerializedName("ik_dh_priv") val ikDhPrivB64: String,
         @SerializedName("ik_dh_pub") val ikDhPubB64: String,
-        @SerializedName("ik_dh_sig") val ikDhSigB64: String
+        @SerializedName("ik_dh_sig") val ikDhSigB64: String,
+        @SerializedName("ik_dh_sig_v2") val ikDhSigV2B64: String? = null
     )
 
     data class SignedPreKeyRecord(
@@ -213,7 +218,8 @@ object IdentityKeyManager {
     data class OneTimePreKeyRecord(
         @SerializedName("opk_id") val opkId: Int,
         @SerializedName("priv") val privB64: String,
-        @SerializedName("pub") val pubB64: String
+        @SerializedName("pub") val pubB64: String,
+        @SerializedName("archived_at") val archivedAt: Long = 0L
     )
 
     data class OneTimePreKeyUploadDto(
@@ -226,6 +232,19 @@ object IdentityKeyManager {
         @SerializedName("keys") val keys: MutableMap<Int, OneTimePreKeyRecord> = mutableMapOf()
     )
 
+    private data class PendingOpkBatchWrapper(
+        @SerializedName("keys") val keys: MutableList<OneTimePreKeyRecord> = mutableListOf()
+    )
+
+    private data class RejectedKeyListWrapper(
+        @SerializedName("hashes") val hashes: MutableList<String> = mutableListOf()
+    )
+
+    private data class PreviousPeerKeyRecord(
+        @SerializedName("ik_sign") val ikSignPubB64: String,
+        @SerializedName("ik_dh") val ikDhPubB64: String
+    )
+
     private data class SpkHistoryWrapper(
         @SerializedName("records") val records: MutableMap<Int, SignedPreKeyRecord> = mutableMapOf()
     )
@@ -235,6 +254,7 @@ object IdentityKeyManager {
         val ikSignPubB64: String,
         val ikDhPubB64: String,
         val ikDhSigB64: String,
+        val ikDhSigV2B64: String? = null,
         val spkId: Int,
         val spkPubB64: String,
         val spkSigB64: String,
@@ -248,6 +268,7 @@ object IdentityKeyManager {
         val ikSignPubB64: String,
         val ikDhPubB64: String,
         val ikDhSigB64: String,
+        val ikDhSigV2B64: String? = null,
         val spkId: Int,
         val spkPubB64: String,
         val spkSigB64: String,
@@ -275,6 +296,10 @@ object IdentityKeyManager {
     @Volatile
     private var isTestBackend: Boolean = false
 
+    private val validatedIdentityTokens = ConcurrentHashMap<Int, String>()
+    private val validatedSpkTokens = ConcurrentHashMap<Int, String>()
+    private val SELF_TEST_PROBE = "CC-KEYPAIR-SELF-TEST-v1".toByteArray(Charsets.UTF_8)
+
     fun init(context: Context) {
         synchronized(lock) {
             val appCtx = context.applicationContext
@@ -292,6 +317,8 @@ object IdentityKeyManager {
             keyStorage = keyBackend
             identityStore = identityBackend
             isTestBackend = true
+            validatedIdentityTokens.clear()
+            validatedSpkTokens.clear()
         }
     }
 
@@ -316,7 +343,19 @@ object IdentityKeyManager {
     private fun spkHistoryPref(userId: Int) = "ikm_spk_history_$userId"
     private fun spkNextIdPref(userId: Int) = "ikm_spk_next_id_$userId"
     private fun opkStorePref(userId: Int) = "ikm_opk_store_$userId"
+    private fun opkPendingPref(userId: Int) = "ikm_opk_pending_$userId"
     private fun opkArchivePref(userId: Int) = "ikm_opk_archive_$userId"
+    private fun peerResolvedAtPref(peerUserId: Int) = "ikm_peer_resolved_at_$peerUserId"
+    private fun peerRejectedKeysPref(peerUserId: Int) = "ikm_peer_rejected_ik_$peerUserId"
+    private fun peerPrevKeyPref(peerUserId: Int) = "ikm_peer_prev_ik_$peerUserId"
+
+    private fun peerIdentityHash(ikSignPubB64: String, ikDhPubB64: String): String =
+        DoubleRatchetHelper.sha256Hex("$ikSignPubB64|$ikDhPubB64")
+
+    fun clearRuntimeCaches() {
+        validatedIdentityTokens.clear()
+        validatedSpkTokens.clear()
+    }
 
     private fun defaultInitialSpkId(): Int =
         (((System.currentTimeMillis() / 1000L) % 10_000_000L).toInt().coerceAtLeast(1) * 10) + 1
@@ -332,10 +371,15 @@ object IdentityKeyManager {
 
     private fun saveToSpkHistory(userId: Int, vararg records: SignedPreKeyRecord?) {
         val history = loadSpkHistory(userId)
+        val now = System.currentTimeMillis()
         for (rec in records) {
             if (rec != null) {
                 history.records[rec.spkId] = rec
             }
+        }
+        val activeIds = records.filterNotNull().map { it.spkId }.toSet()
+        history.records.entries.removeIf { (id, rec) ->
+            !activeIds.contains(id) && rec.createdAt > 0L && (now - rec.createdAt) > MAX_SPK_HISTORY_AGE_MS
         }
         if (history.records.size > MAX_SPK_HISTORY) {
             val toRemove = history.records.values
@@ -348,18 +392,30 @@ object IdentityKeyManager {
 
     private fun loadOpkArchive(userId: Int): OpkStoreWrapper {
         val json = keyStorage.getString(opkArchivePref(userId)) ?: return OpkStoreWrapper()
-        return try {
+        val loaded = try {
             gson.fromJson(json, OpkStoreWrapper::class.java) ?: OpkStoreWrapper()
         } catch (_: Exception) {
             OpkStoreWrapper()
         }
+        val now = System.currentTimeMillis()
+        val removed = loaded.keys.entries.removeIf { (_, rec) ->
+            rec.archivedAt > 0L && (now - rec.archivedAt) > MAX_OPK_ARCHIVE_AGE_MS
+        }
+        if (removed) {
+            keyStorage.putString(opkArchivePref(userId), gson.toJson(loaded))
+        }
+        return loaded
     }
 
     private fun archiveOpks(userId: Int, records: Collection<OneTimePreKeyRecord>) {
         if (records.isEmpty()) return
+        val now = System.currentTimeMillis()
         val archive = loadOpkArchive(userId)
         for (rec in records) {
-            archive.keys[rec.opkId] = rec
+            archive.keys[rec.opkId] = rec.copy(archivedAt = if (rec.archivedAt > 0L) rec.archivedAt else now)
+        }
+        archive.keys.entries.removeIf { (_, rec) ->
+            rec.archivedAt > 0L && (now - rec.archivedAt) > MAX_OPK_ARCHIVE_AGE_MS
         }
         if (archive.keys.size > MAX_ARCHIVED_OPKS) {
             val toRemove = archive.keys.keys.sorted().take(archive.keys.size - MAX_ARCHIVED_OPKS)
@@ -373,56 +429,192 @@ object IdentityKeyManager {
         return keyStorage.getInt(KEY_ACTIVE_USER_ID, 0)
     }
 
-    private fun isValidEcPublicKey(pubB64: String): Boolean {
-        if (pubB64.isBlank()) return false
-        return try {
-            val bytes = SafeBase64.decodeStandard(pubB64)
-            KeyFactory.getInstance("EC").generatePublic(X509EncodedKeySpec(bytes))
-            true
-        } catch (_: Exception) {
-            false
+    private fun isValidEcPublicKey(pubB64: String): Boolean =
+        EcdhHelper.isValidP256PublicKey(pubB64)
+
+    private fun isValidEcPrivateKey(privB64: String): Boolean =
+        EcdhHelper.isValidP256PrivateKey(privB64)
+
+    private fun verifySignKeyPairMatch(privB64: String, pubB64: String): Boolean {
+        if (!isValidEcPrivateKey(privB64) || !isValidEcPublicKey(pubB64)) return false
+        val sig = EcdhHelper.signData(privB64, SELF_TEST_PROBE) ?: return false
+        return EcdhHelper.verifySignature(pubB64, SELF_TEST_PROBE, sig)
+    }
+
+    private fun verifyDhKeyPairMatch(privB64: String, pubB64: String): Boolean {
+        if (!isValidEcPrivateKey(privB64) || !isValidEcPublicKey(pubB64)) return false
+        val refPair = EcdhHelper.generateKeyPair() ?: return true // avoid false corruption on transient provider error
+        val s1 = EcdhHelper.computeRawSharedSecret(privB64, refPair.second) ?: return false
+        val s2 = EcdhHelper.computeRawSharedSecret(refPair.first, pubB64) ?: run {
+            s1.fill(0)
+            return false
         }
+        return try {
+            java.security.MessageDigest.isEqual(s1, s2)
+        } finally {
+            s1.fill(0)
+            s2.fill(0)
+        }
+    }
+
+    private fun identityToken(id: LocalIdentityKeys): String =
+        DoubleRatchetHelper.sha256Hex(
+            "${id.userId}|${id.ikSignPrivB64}|${id.ikSignPubB64}|${id.ikDhPrivB64}|${id.ikDhPubB64}|${id.ikDhSigB64}|${id.ikDhSigV2B64 ?: ""}"
+        )
+
+    private fun spkToken(userId: Int, spk: SignedPreKeyRecord, ikSignPubB64: String): String =
+        DoubleRatchetHelper.sha256Hex(
+            "$userId|${spk.spkId}|${spk.privB64}|${spk.pubB64}|${spk.sigB64}|${spk.createdAt}|$ikSignPubB64"
+        )
+
+    private fun createFreshLocalIdentity(userId: Int): LocalIdentityKeys {
+        val signPair = EcdhHelper.generateKeyPair()
+            ?: throw IllegalStateException("Impossibile generare coppia IK_sign secp256r1")
+        val dhPair = EcdhHelper.generateKeyPair()
+            ?: throw IllegalStateException("Impossibile generare coppia IK_dh secp256r1")
+        val ikDhSig = EcdhHelper.signData(signPair.first, buildIkDhSignedData(dhPair.second))
+            ?: throw IllegalStateException("Impossibile firmare IK_dh con IK_sign")
+        val ikDhSigV2 = EcdhHelper.signData(signPair.first, buildIkDhSignedDataV2(userId, dhPair.second))
+
+        val created = LocalIdentityKeys(
+            userId = userId,
+            ikSignPrivB64 = signPair.first,
+            ikSignPubB64 = signPair.second,
+            ikDhPrivB64 = dhPair.first,
+            ikDhPubB64 = dhPair.second,
+            ikDhSigB64 = ikDhSig,
+            ikDhSigV2B64 = ikDhSigV2
+        )
+        keyStorage.putString(identityKeyPref(userId), gson.toJson(created))
+        validatedIdentityTokens[userId] = identityToken(created)
+        validatedSpkTokens.remove(userId)
+        return created
     }
 
     fun buildIkDhSignedData(ikDhPubB64: String): ByteArray {
         return "CC-IKDH-v1|$ikDhPubB64".toByteArray(Charsets.UTF_8)
     }
 
+    fun buildIkDhSignedDataV2(userId: Int, ikDhPubB64: String): ByteArray {
+        return "CC-IKDH-v2|$userId|$ikDhPubB64".toByteArray(Charsets.UTF_8)
+    }
+
+    /**
+     * Backward-compatible IK_dh signature verification:
+     * - If `ikDhSigV2B64` is present, strictly enforces `CC-IKDH-v2|$userId|$ikDhPubB64` (domain bound to userId).
+     * - Otherwise falls back to legacy `CC-IKDH-v1|$ikDhPubB64` (for <=79.3 peers; bundle callers also check `spk_sig`).
+     */
+    fun verifyIkDhSignature(
+        userId: Int,
+        ikSignPubB64: String,
+        ikDhPubB64: String,
+        ikDhSigV1B64: String,
+        ikDhSigV2B64: String? = null
+    ): Boolean {
+        if (userId <= 0 || !isValidEcPublicKey(ikSignPubB64) || !isValidEcPublicKey(ikDhPubB64)) return false
+        if (!ikDhSigV2B64.isNullOrBlank()) {
+            val v2Ok = EcdhHelper.verifySignature(
+                pubB64 = ikSignPubB64,
+                dataBytes = buildIkDhSignedDataV2(userId, ikDhPubB64),
+                sigB64 = ikDhSigV2B64
+            )
+            if (!v2Ok) return false
+            if (ikDhSigV1B64.isNotBlank()) {
+                return EcdhHelper.verifySignature(
+                    pubB64 = ikSignPubB64,
+                    dataBytes = buildIkDhSignedData(ikDhPubB64),
+                    sigB64 = ikDhSigV1B64
+                )
+            }
+            return true
+        }
+        return EcdhHelper.verifySignature(
+            pubB64 = ikSignPubB64,
+            dataBytes = buildIkDhSignedData(ikDhPubB64),
+            sigB64 = ikDhSigV1B64
+        )
+    }
+
     fun buildSpkSignedData(userId: Int, spkId: Int, spkPubB64: String, createdAt: Long): ByteArray {
         return "CC-SPK-v1|$userId|$spkId|$spkPubB64|$createdAt".toByteArray(Charsets.UTF_8)
     }
 
-    fun ensureLocalIdentity(context: Context? = null, userId: Int): LocalIdentityKeys {
+    /**
+     * Verifica l'integrità crittografica della Identity Key locale e la ripara se corrotta:
+     * - Se le coppie IK_sign/IK_dh sono valide ma `ik_dh_sig` è corrotta, rifirma in place (stesso Safety Number).
+     * - Se le chiavi stesse sono corrotte/incoerenti, rigenera una nuova identità valida.
+     *
+     * @return Pair(identity, wasRepairedOrRegenerated)
+     */
+    fun verifyAndRepairLocalIdentity(context: Context? = null, userId: Int): Pair<LocalIdentityKeys, Boolean> {
         require(userId > 0) { "userId non valido: $userId" }
         synchronized(lock) {
             ensureAndroidStores(context)
             keyStorage.putInt(KEY_ACTIVE_USER_ID, userId)
 
-            keyStorage.getString(identityKeyPref(userId))?.let { json ->
-                val existing = try { gson.fromJson(json, LocalIdentityKeys::class.java) } catch (_: Exception) { null }
-                if (existing != null && existing.userId == userId && existing.ikSignPubB64.isNotBlank() && existing.ikDhPubB64.isNotBlank()) {
-                    return existing
-                }
+            val rawJson = keyStorage.getString(identityKeyPref(userId))
+            val existing = rawJson?.let {
+                try { gson.fromJson(it, LocalIdentityKeys::class.java) } catch (_: Exception) { null }
             }
 
-            val signPair = EcdhHelper.generateKeyPair()
-                ?: throw IllegalStateException("Impossibile generare coppia IK_sign secp256r1")
-            val dhPair = EcdhHelper.generateKeyPair()
-                ?: throw IllegalStateException("Impossibile generare coppia IK_dh secp256r1")
-            val ikDhSig = EcdhHelper.signData(signPair.first, buildIkDhSignedData(dhPair.second))
-                ?: throw IllegalStateException("Impossibile firmare IK_dh con IK_sign")
+            if (existing != null && existing.userId == userId) {
+                val token = identityToken(existing)
+                if (validatedIdentityTokens[userId] == token) {
+                    return Pair(existing, false)
+                }
 
-            val created = LocalIdentityKeys(
-                userId = userId,
-                ikSignPrivB64 = signPair.first,
-                ikSignPubB64 = signPair.second,
-                ikDhPrivB64 = dhPair.first,
-                ikDhPubB64 = dhPair.second,
-                ikDhSigB64 = ikDhSig
-            )
-            keyStorage.putString(identityKeyPref(userId), gson.toJson(created))
-            return created
+                val signOk = verifySignKeyPairMatch(existing.ikSignPrivB64, existing.ikSignPubB64)
+                val dhOk = signOk && verifyDhKeyPairMatch(existing.ikDhPrivB64, existing.ikDhPubB64)
+                if (signOk && dhOk) {
+                    val sigOk = EcdhHelper.verifySignature(
+                        existing.ikSignPubB64,
+                        buildIkDhSignedData(existing.ikDhPubB64),
+                        existing.ikDhSigB64
+                    )
+                    val sigV2Ok = !existing.ikDhSigV2B64.isNullOrBlank() && EcdhHelper.verifySignature(
+                        existing.ikSignPubB64,
+                        buildIkDhSignedDataV2(userId, existing.ikDhPubB64),
+                        existing.ikDhSigV2B64
+                    )
+                    if (sigOk && sigV2Ok) {
+                        validatedIdentityTokens[userId] = token
+                        return Pair(existing, false)
+                    }
+                    // Solo firma v1/v2 mancante o corrotta: rifirma in-place preservando il Safety Number
+                    val newV1 = if (sigOk) existing.ikDhSigB64 else EcdhHelper.signData(existing.ikSignPrivB64, buildIkDhSignedData(existing.ikDhPubB64))
+                    val newV2 = if (sigV2Ok) existing.ikDhSigV2B64 else EcdhHelper.signData(existing.ikSignPrivB64, buildIkDhSignedDataV2(userId, existing.ikDhPubB64))
+                    if (newV1 != null) {
+                        val repaired = existing.copy(ikDhSigB64 = newV1, ikDhSigV2B64 = newV2)
+                        keyStorage.putString(identityKeyPref(userId), gson.toJson(repaired))
+                        validatedIdentityTokens[userId] = identityToken(repaired)
+                        return Pair(repaired, !sigOk)
+                    }
+                }
+                // Evita di distruggere un'identità strutturalmente valida su un errore transitorio del provider JCA
+                if (isValidEcPrivateKey(existing.ikSignPrivB64) &&
+                    isValidEcPublicKey(existing.ikSignPubB64) &&
+                    isValidEcPrivateKey(existing.ikDhPrivB64) &&
+                    isValidEcPublicKey(existing.ikDhPubB64) &&
+                    !signOk && EcdhHelper.signData(existing.ikSignPrivB64, SELF_TEST_PROBE) == null
+                ) {
+                    logError("Provider JCA non disponibile durante verifica IK per userId=$userId; identità preservata.")
+                    return Pair(existing, false)
+                }
+                logError("Identity Key locale corrotta o incoerente per userId=$userId: rigenerazione automatica.")
+                // Se l'identità cambia completamente, rimuovi anche la SPK firmata con la vecchia chiave
+                keyStorage.remove(spkCurrentPref(userId))
+                keyStorage.remove(spkPreviousPref(userId))
+                validatedIdentityTokens.remove(userId)
+                validatedSpkTokens.remove(userId)
+            }
+
+            val created = createFreshLocalIdentity(userId)
+            return Pair(created, rawJson != null)
         }
+    }
+
+    fun ensureLocalIdentity(context: Context? = null, userId: Int): LocalIdentityKeys {
+        return verifyAndRepairLocalIdentity(context, userId).first
     }
 
     fun getLocalIdentity(context: Context? = null, userId: Int? = null): LocalIdentityKeys? {
@@ -454,12 +646,34 @@ object IdentityKeyManager {
             }
 
             val needsProdIdUpgrade = !isTestBackend && current != null && current.spkId < MIN_VALID_PROD_SPK_ID
-            if (!forceRotate && !needsProdIdUpgrade && current != null && (nowMillis - current.createdAt) < SPK_ROTATION_INTERVAL_MS) {
+            val currentSpkHealthy = if (current != null) {
+                val tok = spkToken(userId, current, identity.ikSignPubB64)
+                if (validatedSpkTokens[userId] == tok) {
+                    true
+                } else {
+                    val ok = verifyDhKeyPairMatch(current.privB64, current.pubB64) &&
+                        EcdhHelper.verifySignature(
+                            identity.ikSignPubB64,
+                            buildSpkSignedData(userId, current.spkId, current.pubB64, current.createdAt),
+                            current.sigB64
+                        )
+                    if (ok) {
+                        validatedSpkTokens[userId] = tok
+                    } else {
+                        logError("SignedPreKey ${current.spkId} corrotta o firma non valida per userId=$userId: rotazione automatica.")
+                    }
+                    ok
+                }
+            } else {
+                false
+            }
+
+            if (!forceRotate && !needsProdIdUpgrade && current != null && currentSpkHealthy && (nowMillis - current.createdAt) < SPK_ROTATION_INTERVAL_MS) {
                 saveToSpkHistory(userId, current)
                 return Pair(current, false)
             }
 
-            if (current != null) {
+            if (current != null && currentSpkHealthy) {
                 keyStorage.putString(spkPreviousPref(userId), gson.toJson(current))
                 saveToSpkHistory(userId, current)
             }
@@ -483,6 +697,7 @@ object IdentityKeyManager {
                 createdAt = nowMillis
             )
             keyStorage.putString(spkCurrentPref(userId), gson.toJson(fresh))
+            validatedSpkTokens[userId] = spkToken(userId, fresh, identity.ikSignPubB64)
             saveToSpkHistory(userId, fresh)
             return Pair(fresh, true)
         }
@@ -532,7 +747,7 @@ object IdentityKeyManager {
     }
 
     private fun defaultInitialOpkId(): Int =
-        MIN_VALID_OPK_ID + (((System.currentTimeMillis() / 1000L) % 10_000_000L).toInt().coerceAtLeast(1) * 100) + 1
+        MIN_VALID_OPK_ID + (((System.currentTimeMillis() / 1000L) % 5_000_000L).toInt().coerceAtLeast(1) * 100) + 1
 
     private fun loadOpkStore(userId: Int): OpkStoreWrapper {
         val json = keyStorage.getString(opkStorePref(userId)) ?: return OpkStoreWrapper(nextOpkId = defaultInitialOpkId())
@@ -541,12 +756,17 @@ object IdentityKeyManager {
         } catch (_: Exception) {
             OpkStoreWrapper(nextOpkId = defaultInitialOpkId())
         }
-        if (loaded.nextOpkId < MIN_VALID_OPK_ID) {
-            if (loaded.keys.isNotEmpty()) {
+        if (loaded.nextOpkId < MIN_VALID_OPK_ID || loaded.nextOpkId > Int.MAX_VALUE - 10_000) {
+            if (loaded.keys.isNotEmpty() && loaded.nextOpkId < MIN_VALID_OPK_ID && loaded.nextOpkId >= 0) {
                 archiveOpks(userId, loaded.keys.values)
                 loaded.keys.clear()
             }
-            loaded.nextOpkId = defaultInitialOpkId()
+            var candidate = defaultInitialOpkId()
+            val maxExisting = loaded.keys.keys.maxOrNull() ?: 0
+            if (maxExisting in MIN_VALID_OPK_ID..(Int.MAX_VALUE - 10_000)) {
+                candidate = maxOf(candidate, maxExisting + 1)
+            }
+            loaded.nextOpkId = candidate
             saveOpkStore(userId, loaded)
         }
         return loaded
@@ -554,6 +774,29 @@ object IdentityKeyManager {
 
     private fun saveOpkStore(userId: Int, wrapper: OpkStoreWrapper) {
         keyStorage.putString(opkStorePref(userId), gson.toJson(wrapper))
+    }
+
+    private fun loadPendingOpkBatch(userId: Int): MutableList<OneTimePreKeyRecord> {
+        val json = keyStorage.getString(opkPendingPref(userId)) ?: return mutableListOf()
+        return try {
+            (gson.fromJson(json, PendingOpkBatchWrapper::class.java)?.keys ?: emptyList())
+                .filter { isValidEcPrivateKey(it.privB64) && isValidEcPublicKey(it.pubB64) }
+                .take(DEFAULT_OPK_BATCH_SIZE)
+                .toMutableList()
+        } catch (_: Exception) {
+            mutableListOf()
+        }
+    }
+
+    private fun savePendingOpkBatch(userId: Int, batch: List<OneTimePreKeyRecord>) {
+        if (batch.isEmpty()) {
+            keyStorage.remove(opkPendingPref(userId))
+        } else {
+            keyStorage.putString(
+                opkPendingPref(userId),
+                gson.toJson(PendingOpkBatchWrapper(batch.take(DEFAULT_OPK_BATCH_SIZE).toMutableList()))
+            )
+        }
     }
 
     fun generateOneTimePreKeys(
@@ -570,6 +813,12 @@ object IdentityKeyManager {
             val store = loadOpkStore(userId)
             val generated = ArrayList<OneTimePreKeyRecord>(count)
             for (i in 0 until count) {
+                if (store.nextOpkId >= Int.MAX_VALUE - 100 || store.nextOpkId < MIN_VALID_OPK_ID) {
+                    store.nextOpkId = defaultInitialOpkId()
+                }
+                while (store.keys.containsKey(store.nextOpkId)) {
+                    store.nextOpkId = if (store.nextOpkId >= Int.MAX_VALUE - 10) defaultInitialOpkId() else store.nextOpkId + 1
+                }
                 val opkId = store.nextOpkId++
                 val pair = EcdhHelper.generateKeyPair()
                     ?: throw IllegalStateException("Impossibile generare OPK #$opkId")
@@ -579,6 +828,51 @@ object IdentityKeyManager {
             }
             saveOpkStore(userId, store)
             return generated
+        }
+    }
+
+    /**
+     * Restituisce un batch pendente (max DEFAULT_OPK_BATCH_SIZE) da caricare tramite `upload_prekeys`.
+     * Se il precedente upload non è andato a buon fine, riusa lo STESSO batch invece di accumulare OPK all'infinito.
+     */
+    fun getOrCreatePendingOpkBatch(
+        userId: Int,
+        serverCount: Int,
+        targetCount: Int = DEFAULT_OPK_BATCH_SIZE,
+        minThreshold: Int = LOW_OPK_THRESHOLD,
+        context: Context? = null
+    ): List<OneTimePreKeyRecord> {
+        require(userId > 0) { "userId non valido: $userId" }
+        synchronized(lock) {
+            ensureAndroidStores(context)
+            val pending = loadPendingOpkBatch(userId)
+            if (pending.isNotEmpty()) {
+                return pending
+            }
+            val store = loadOpkStore(userId)
+            val localCount = store.keys.size
+            val effectiveCount = minOf(localCount, serverCount.coerceAtLeast(0))
+            if (localCount > 0 && effectiveCount >= minThreshold) {
+                return emptyList()
+            }
+            val missing = (targetCount - effectiveCount).coerceIn(1, DEFAULT_OPK_BATCH_SIZE)
+            val created = generateOneTimePreKeys(userId, missing, context)
+            savePendingOpkBatch(userId, created)
+            return created
+        }
+    }
+
+    fun markPendingOpkBatchUploaded(
+        userId: Int,
+        uploadedOpkIds: Collection<Int>,
+        context: Context? = null
+    ) {
+        if (userId <= 0 || uploadedOpkIds.isEmpty()) return
+        synchronized(lock) {
+            ensureAndroidStores(context)
+            val idSet = uploadedOpkIds.toSet()
+            val remaining = loadPendingOpkBatch(userId).filterNot { idSet.contains(it.opkId) }
+            savePendingOpkBatch(userId, remaining)
         }
     }
 
@@ -600,6 +894,22 @@ object IdentityKeyManager {
             }
             val missing = maxOf(1, targetCount - effectiveCount)
             return generateOneTimePreKeys(userId, missing, context)
+        }
+    }
+
+    fun peekOneTimePreKey(
+        opkId: Int,
+        userId: Int? = null,
+        context: Context? = null
+    ): OneTimePreKeyRecord? {
+        synchronized(lock) {
+            ensureAndroidStores(context)
+            val uid = resolveUserId(userId)
+            if (uid <= 0) return null
+            val store = loadOpkStore(uid)
+            store.keys[opkId]?.let { return it }
+            val archive = loadOpkArchive(uid)
+            return archive.keys[opkId]
         }
     }
 
@@ -648,19 +958,32 @@ object IdentityKeyManager {
         return gson.toJson(dtos)
     }
 
-    fun ensureLocalBundle(
+    fun verifyAndRepairLocalBundle(
         context: Context? = null,
         userId: Int,
         nowMillis: Long = System.currentTimeMillis(),
         forceRotate: Boolean = false
-    ): LocalKeyBundleUpload {
+    ): Pair<LocalKeyBundleUpload, Boolean> {
         synchronized(lock) {
-            val identity = ensureLocalIdentity(context, userId)
-            val (spk, _) = ensureSignedPreKey(context, userId, nowMillis, forceRotate = forceRotate)
+            val (identity, idRepaired) = verifyAndRepairLocalIdentity(context, userId)
+            val (spk, spkRotated) = ensureSignedPreKey(context, userId, nowMillis, forceRotate = forceRotate)
             val opkStore = loadOpkStore(userId)
+
+            // Rimuove eventuali OPK corrotte dal pool locale
+            val invalidOpkIds = opkStore.keys.entries
+                .filter { (_, rec) -> !isValidEcPrivateKey(rec.privB64) || !isValidEcPublicKey(rec.pubB64) }
+                .map { it.key }
+            var opksRepaired = false
+            if (invalidOpkIds.isNotEmpty()) {
+                invalidOpkIds.forEach { opkStore.keys.remove(it) }
+                saveOpkStore(userId, opkStore)
+                opksRepaired = true
+            }
+
             val opks = if (opkStore.keys.isEmpty()) {
+                opksRepaired = true
                 generateOneTimePreKeys(userId, DEFAULT_OPK_BATCH_SIZE, context)
-            } else if (forceRotate && opkStore.keys.size < DEFAULT_OPK_BATCH_SIZE) {
+            } else if ((forceRotate || opksRepaired) && opkStore.keys.size < DEFAULT_OPK_BATCH_SIZE) {
                 replenishOneTimePreKeysIfNeeded(
                     userId = userId,
                     serverCount = opkStore.keys.size,
@@ -672,19 +995,31 @@ object IdentityKeyManager {
             } else {
                 opkStore.keys.values.sortedBy { it.opkId }
             }
-            return LocalKeyBundleUpload(
+            val uploadOpks = opks.takeLast(DEFAULT_OPK_BATCH_SIZE)
+            val upload = LocalKeyBundleUpload(
                 userId = userId,
                 ikSignPubB64 = identity.ikSignPubB64,
                 ikDhPubB64 = identity.ikDhPubB64,
                 ikDhSigB64 = identity.ikDhSigB64,
+                ikDhSigV2B64 = identity.ikDhSigV2B64,
                 spkId = spk.spkId,
                 spkPubB64 = spk.pubB64,
                 spkSigB64 = spk.sigB64,
                 spkCreatedAt = spk.createdAt,
-                oneTimePreKeys = opks,
-                opksJson = toOpksUploadJson(opks)
+                oneTimePreKeys = uploadOpks,
+                opksJson = toOpksUploadJson(uploadOpks)
             )
+            return Pair(upload, idRepaired || spkRotated || opksRepaired)
         }
+    }
+
+    fun ensureLocalBundle(
+        context: Context? = null,
+        userId: Int,
+        nowMillis: Long = System.currentTimeMillis(),
+        forceRotate: Boolean = false
+    ): LocalKeyBundleUpload {
+        return verifyAndRepairLocalBundle(context, userId, nowMillis, forceRotate).first
     }
 
     fun verifyRemoteBundle(bundle: RemotePreKeyBundle): Boolean {
@@ -697,7 +1032,8 @@ object IdentityKeyManager {
             spkPubB64 = bundle.spkPubB64,
             spkSigB64 = bundle.spkSigB64,
             spkCreatedAt = bundle.spkCreatedAt,
-            opkPubB64 = bundle.opkPubB64
+            opkPubB64 = bundle.opkPubB64,
+            ikDhSigV2B64 = bundle.ikDhSigV2B64
         )
     }
 
@@ -710,18 +1046,21 @@ object IdentityKeyManager {
         spkPubB64: String,
         spkSigB64: String,
         spkCreatedAt: Long,
-        opkPubB64: String? = null
+        opkPubB64: String? = null,
+        ikDhSigV2B64: String? = null
     ): Boolean {
-        if (userId <= 0) return false
+        if (userId <= 0 || spkId <= 0 || spkCreatedAt < 0L) return false
         if (!isValidEcPublicKey(ikSignPubB64)) return false
         if (!isValidEcPublicKey(ikDhPubB64)) return false
         if (!isValidEcPublicKey(spkPubB64)) return false
         if (!opkPubB64.isNullOrBlank() && !isValidEcPublicKey(opkPubB64)) return false
 
-        val ikDhOk = EcdhHelper.verifySignature(
-            pubB64 = ikSignPubB64,
-            dataBytes = buildIkDhSignedData(ikDhPubB64),
-            sigB64 = ikDhSigB64
+        val ikDhOk = verifyIkDhSignature(
+            userId = userId,
+            ikSignPubB64 = ikSignPubB64,
+            ikDhPubB64 = ikDhPubB64,
+            ikDhSigV1B64 = ikDhSigB64,
+            ikDhSigV2B64 = ikDhSigV2B64
         )
         if (!ikDhOk) return false
 
@@ -789,7 +1128,16 @@ object IdentityKeyManager {
                 )
             }
 
-            // Chiave cambiata: Fail-Closed -> blocca invii automatici finché l'utente non conferma esplicitamente
+            // Chiave cambiata: Fail-Closed -> salva la vecchia chiave sostituita e blocca finché l'utente non conferma
+            if (existing.trustState != TrustedIdentityEntity.STATE_KEY_CHANGED) {
+                keyStorage.putString(
+                    peerPrevKeyPref(peerUserId),
+                    gson.toJson(PreviousPeerKeyRecord(existing.ikSignPubB64, existing.ikDhPubB64))
+                )
+            } else {
+                // Se un'altra chiave arriva mentre siamo già in STATE_KEY_CHANGED, traccia quella scartata nella denylist
+                recordRejectedPeerIdentityLocked(peerUserId, existing.ikSignPubB64, existing.ikDhPubB64)
+            }
             val changed = existing.copy(
                 ikSignPubB64 = ikSignPubB64,
                 ikDhPubB64 = ikDhPubB64,
@@ -807,6 +1155,56 @@ object IdentityKeyManager {
                 fingerprintHex = fpHex,
                 entity = changed
             )
+        }
+    }
+
+    private fun loadRejectedKeyHashesLocked(peerUserId: Int): MutableList<String> {
+        val json = keyStorage.getString(peerRejectedKeysPref(peerUserId)) ?: return mutableListOf()
+        return try {
+            gson.fromJson(json, RejectedKeyListWrapper::class.java)?.hashes?.toMutableList() ?: mutableListOf()
+        } catch (_: Exception) {
+            mutableListOf()
+        }
+    }
+
+    private fun recordRejectedPeerIdentityLocked(peerUserId: Int, ikSignPubB64: String, ikDhPubB64: String) {
+        if (ikSignPubB64.isBlank() || ikDhPubB64.isBlank()) return
+        val hash = peerIdentityHash(ikSignPubB64, ikDhPubB64)
+        val hashes = loadRejectedKeyHashesLocked(peerUserId)
+        hashes.remove(hash)
+        hashes.add(hash)
+        while (hashes.size > MAX_REJECTED_PEER_KEYS) {
+            hashes.removeAt(0)
+        }
+        keyStorage.putString(peerRejectedKeysPref(peerUserId), gson.toJson(RejectedKeyListWrapper(hashes)))
+    }
+
+    private fun promotePreviousKeyToRejectedLocked(peerUserId: Int, acceptedSign: String, acceptedDh: String) {
+        val prevJson = keyStorage.getString(peerPrevKeyPref(peerUserId)) ?: return
+        val prev = try { gson.fromJson(prevJson, PreviousPeerKeyRecord::class.java) } catch (_: Exception) { null }
+        if (prev != null && (prev.ikSignPubB64 != acceptedSign || prev.ikDhPubB64 != acceptedDh)) {
+            recordRejectedPeerIdentityLocked(peerUserId, prev.ikSignPubB64, prev.ikDhPubB64)
+        }
+        keyStorage.remove(peerPrevKeyPref(peerUserId))
+        // Rimuovi dalla denylist la chiave appena accettata esplicitamente
+        val acceptedHash = peerIdentityHash(acceptedSign, acceptedDh)
+        val hashes = loadRejectedKeyHashesLocked(peerUserId)
+        if (hashes.remove(acceptedHash)) {
+            keyStorage.putString(peerRejectedKeysPref(peerUserId), gson.toJson(RejectedKeyListWrapper(hashes)))
+        }
+    }
+
+    fun isRejectedPeerIdentity(
+        context: Context? = null,
+        peerUserId: Int,
+        ikSignPubB64: String,
+        ikDhPubB64: String
+    ): Boolean {
+        if (peerUserId <= 0 || ikSignPubB64.isBlank() || ikDhPubB64.isBlank()) return false
+        synchronized(lock) {
+            ensureAndroidStores(context)
+            val hash = peerIdentityHash(ikSignPubB64, ikDhPubB64)
+            return loadRejectedKeyHashesLocked(peerUserId).contains(hash)
         }
     }
 
@@ -828,6 +1226,10 @@ object IdentityKeyManager {
             val existing = identityStore.getByPeerId(peerUserId)
             val signKey = ikSignPubB64?.takeIf { it.isNotBlank() } ?: existing?.ikSignPubB64 ?: return null
             val dhKey = ikDhPubB64?.takeIf { it.isNotBlank() } ?: existing?.ikDhPubB64 ?: return null
+            if (existing != null && (existing.ikSignPubB64 != signKey || existing.ikDhPubB64 != dhKey)) {
+                recordRejectedPeerIdentityLocked(peerUserId, existing.ikSignPubB64, existing.ikDhPubB64)
+            }
+            promotePreviousKeyToRejectedLocked(peerUserId, signKey, dhKey)
             val fpHex = EcdhHelper.computeIdentityFingerprint(peerUserId, signKey, dhKey)
 
             val updated = TrustedIdentityEntity(
@@ -840,6 +1242,7 @@ object IdentityKeyManager {
                 verifiedAt = now
             )
             identityStore.upsert(updated)
+            keyStorage.putLong(peerResolvedAtPref(peerUserId), now)
             return updated
         }
     }
@@ -862,6 +1265,10 @@ object IdentityKeyManager {
             val existing = identityStore.getByPeerId(peerUserId)
             val signKey = ikSignPubB64?.takeIf { it.isNotBlank() } ?: existing?.ikSignPubB64 ?: return null
             val dhKey = ikDhPubB64?.takeIf { it.isNotBlank() } ?: existing?.ikDhPubB64 ?: return null
+            if (existing != null && (existing.ikSignPubB64 != signKey || existing.ikDhPubB64 != dhKey)) {
+                recordRejectedPeerIdentityLocked(peerUserId, existing.ikSignPubB64, existing.ikDhPubB64)
+            }
+            promotePreviousKeyToRejectedLocked(peerUserId, signKey, dhKey)
             val fpHex = EcdhHelper.computeIdentityFingerprint(peerUserId, signKey, dhKey)
 
             val updated = TrustedIdentityEntity(
@@ -874,8 +1281,24 @@ object IdentityKeyManager {
                 verifiedAt = null
             )
             identityStore.upsert(updated)
+            keyStorage.putLong(peerResolvedAtPref(peerUserId), now)
             return updated
         }
+    }
+
+    fun getPeerIdentityResolvedAt(context: Context? = null, peerUserId: Int): Long {
+        synchronized(lock) {
+            ensureAndroidStores(context)
+            val stored = keyStorage.getLong(peerResolvedAtPref(peerUserId), 0L)
+            val verified = identityStore.getByPeerId(peerUserId)?.verifiedAt ?: 0L
+            return maxOf(stored, verified)
+        }
+    }
+
+    fun isOlderThanPeerResolution(context: Context? = null, peerUserId: Int, messageTs: Long): Boolean {
+        if (messageTs <= 0L) return false
+        val resolvedAt = getPeerIdentityResolvedAt(context, peerUserId)
+        return resolvedAt > 0L && messageTs < resolvedAt
     }
 
     fun getTrustedIdentity(context: Context? = null, peerUserId: Int): TrustedIdentityEntity? {
@@ -893,16 +1316,21 @@ object IdentityKeyManager {
         }
     }
 
-    fun clearUserKeys(context: Context? = null, userId: Int) {
+    fun clearUserKeys(context: Context? = null, userId: Int, purgeArchives: Boolean = false) {
         synchronized(lock) {
             ensureAndroidStores(context)
-            val currentSpk = getCurrentSignedPreKey(userId, context)
-            val prevSpk = getPreviousSignedPreKey(userId, context)
-            saveToSpkHistory(userId, currentSpk, prevSpk)
+            if (purgeArchives) {
+                keyStorage.remove(spkHistoryPref(userId))
+                keyStorage.remove(opkArchivePref(userId))
+            } else {
+                val currentSpk = getCurrentSignedPreKey(userId, context)
+                val prevSpk = getPreviousSignedPreKey(userId, context)
+                saveToSpkHistory(userId, currentSpk, prevSpk)
 
-            val existingOpkStore = loadOpkStore(userId)
-            if (existingOpkStore.keys.isNotEmpty()) {
-                archiveOpks(userId, existingOpkStore.keys.values)
+                val existingOpkStore = loadOpkStore(userId)
+                if (existingOpkStore.keys.isNotEmpty()) {
+                    archiveOpks(userId, existingOpkStore.keys.values)
+                }
             }
 
             val existingNextSpkId = keyStorage.getInt(spkNextIdPref(userId), 1)
@@ -917,6 +1345,9 @@ object IdentityKeyManager {
             keyStorage.remove(spkCurrentPref(userId))
             keyStorage.remove(spkPreviousPref(userId))
             keyStorage.remove(opkStorePref(userId))
+            keyStorage.remove(opkPendingPref(userId))
+            validatedIdentityTokens.remove(userId)
+            validatedSpkTokens.remove(userId)
             if (keyStorage.getInt(KEY_ACTIVE_USER_ID, 0) == userId) {
                 keyStorage.remove(KEY_ACTIVE_USER_ID)
             }
@@ -928,6 +1359,8 @@ object IdentityKeyManager {
             ensureAndroidStores(context)
             keyStorage.clearAll()
             identityStore.clearAll()
+            validatedIdentityTokens.clear()
+            validatedSpkTokens.clear()
         }
     }
 }

@@ -156,8 +156,22 @@ class GroupAdapter(
             }
 
             var displayUnreadCount = group.unreadCount
+            val pendingPreview = PendingMessageManager.getLatestPendingPreviewForGroup(itemView.context, group.id)
+            val shouldOverlayPending = pendingPreview != null &&
+                (group.lastMessageTimestamp.isNullOrBlank() || pendingPreview.timestamp >= group.lastMessageTimestamp)
+            var displayTimestamp = if (shouldOverlayPending) pendingPreview!!.timestamp else group.lastMessageTimestamp
 
-            if (!group.lastMessage.isNullOrBlank()) {
+            if (shouldOverlayPending && draftText.isNullOrEmpty()) {
+                itemView.context.theme.resolveAttribute(MaterialR.attr.colorOnSurfaceVariant, typedValue, true)
+                groupCodeTextView.setTextColor(typedValue.data)
+                groupCodeTextView.setTypeface(null, Typeface.NORMAL)
+                val fmtRes = if (pendingPreview!!.isSentAwaitingSync) {
+                    R.string.chat_sent_sync_prefix
+                } else {
+                    R.string.chat_pending_prefix
+                }
+                groupCodeTextView.text = itemView.context.getString(fmtRes, pendingPreview.previewText)
+            } else if (!group.lastMessage.isNullOrBlank()) {
                 val isZk = prefs.getBoolean("is_zk_${group.id}", false)
                 val key = if (isZk) prefs.getString("zk_key_${group.id}", null) else prefs.getString("key_${group.id}", null)
                 val iv = if (isZk) prefs.getString("zk_iv_${group.id}", null) else prefs.getString("iv_${group.id}", null)
@@ -236,7 +250,7 @@ class GroupAdapter(
                 }
             }
 
-            timeTextView.text = group.lastMessageTimestamp?.let { TimeUtils.formatReadTimestamp(it) } ?: ""
+            timeTextView.text = displayTimestamp?.let { TimeUtils.formatReadTimestamp(it) } ?: ""
             unreadCountTextView.visibility = if (displayUnreadCount > 0) View.VISIBLE else View.GONE
             unreadCountTextView.text = displayUnreadCount.toString()
 

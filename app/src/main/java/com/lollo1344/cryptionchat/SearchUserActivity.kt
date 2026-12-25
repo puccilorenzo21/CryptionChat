@@ -174,6 +174,9 @@ class SearchUserActivity : BaseActivity() {
                             putExtra("USER_ID", currentUserId)
                             putExtra("USERNAME", currentUsername)
                             putExtra("IS_PRIVATE_CHAT", chatInfo.isPrivateChat)
+                            putExtra("E2EE_VERSION", chatInfo.e2eeVersion)
+                            putExtra("MEMBERSHIP_EPOCH", chatInfo.membershipEpoch)
+                            putExtra("AUTO_REALIGN_ON_OPEN", true)
                         }
                         startActivity(intent)
                         finish() // Chiude la schermata di ricerca dopo aver avviato la chat

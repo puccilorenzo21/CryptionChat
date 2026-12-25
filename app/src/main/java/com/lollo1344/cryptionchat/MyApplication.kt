@@ -52,8 +52,13 @@ class MyApplication : Application() {
         // NECESSARIO per le nuove funzioni di sicurezza
         ApiClient.init(this)
 
-        // 4.5 Pulizia asincrona all'avvio di eventuali APK di aggiornamento già installati o obsoleti
+        // 4.5 Ripristino coda messaggi offline + pulizia asincrona APK obsoleti all'avvio
         CoroutineScope(Dispatchers.IO).launch {
+            try {
+                PendingMessageManager.init(this@MyApplication)
+            } catch (e: Exception) {
+                Log.w("MyApplication", "Errore caricamento coda offline all'avvio: ${e.message}")
+            }
             try {
                 AutoUpdateManager.getInstance(this@MyApplication).cleanupIfUpdatedOrObsolete()
             } catch (e: Exception) {
@@ -91,28 +96,22 @@ class MyApplication : Application() {
                         apply()
                     }
 
-                    // Svuota e cancella le vecchie SharedPreferences non sicure
-                    with(oldPrefs.edit()) {
-                        clear()
-                        apply()
-                    }
+                    // Svuota e cancella fisicamente le vecchie SharedPreferences non sicure
+                    oldPrefs.edit().clear().commit()
+                    context.deleteSharedPreferences(oldPrefsName)
                     Log.i("DataMigration", "Migrazione completata con successo. Le vecchie preferenze sono state cancellate.")
                 } else {
                     Log.w("DataMigration", "Le vecchie preferenze sono state trovate ma i dati erano incompleti. Le cancello.")
-                    with(oldPrefs.edit()) {
-                        clear()
-                        apply()
-                    }
+                    oldPrefs.edit().clear().commit()
+                    context.deleteSharedPreferences(oldPrefsName)
                 }
             } catch (e: Exception) {
                 // Se si verifica un errore di crittografia durante la migrazione
                 // (come l'AEADBadTagException), catturiamo l'eccezione e cancelliamo le vecchie
                 // preferenze per impedire all'app di entrare in un ciclo di crash.
                 Log.e("DataMigration", "Errore critico durante la migrazione. Cancello le vecchie preferenze per consentire l'avvio.", e)
-                with(oldPrefs.edit()) {
-                    clear()
-                    apply()
-                }
+                oldPrefs.edit().clear().commit()
+                context.deleteSharedPreferences(oldPrefsName)
             }
         } else {
             Log.i("DataMigration", "Nessuna vecchia SharedPreferences da migrare.")

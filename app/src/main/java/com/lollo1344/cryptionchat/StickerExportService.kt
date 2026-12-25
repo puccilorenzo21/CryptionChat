@@ -181,7 +181,12 @@ class StickerExportService : Service() {
                     tempZipFile.delete()
                     showFinishedNotification(getString(R.string.sticker_export_done_count, totalFiles), publicUri)
                 } else {
-                    showFinishedNotification(getString(R.string.sticker_export_done), Uri.fromFile(tempZipFile))
+                    val sharedDir = File(cacheDir, "shared").apply { mkdirs() }
+                    val sharedZip = File(sharedDir, FIXED_ZIP_NAME)
+                    tempZipFile.copyTo(sharedZip, overwrite = true)
+                    tempZipFile.delete()
+                    val safeUri = androidx.core.content.FileProvider.getUriForFile(this@StickerExportService, "$packageName.provider", sharedZip)
+                    showFinishedNotification(getString(R.string.sticker_export_done), safeUri)
                 }
 
             } catch (e: Exception) {
@@ -202,7 +207,7 @@ class StickerExportService : Service() {
             .setOngoing(true)
             .setOnlyAlertOnce(true)
             .setPriority(NotificationCompat.PRIORITY_DEFAULT)
-            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+            .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
             .build()
     }
 
@@ -222,7 +227,7 @@ class StickerExportService : Service() {
             .setContentText(text)
             .setAutoCancel(true)
             .setPriority(NotificationCompat.PRIORITY_HIGH)
-            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+            .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
 
         if (fileUri != null) {
             val shareIntent = Intent(Intent.ACTION_SEND).apply {
